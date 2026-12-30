@@ -26,7 +26,9 @@ pub struct Cli {
     pub max_turns: Option<u64>,
     @cli.Command(long: "check", help: "With 'update': only report the current and latest version")
     pub check: bool,
-    @cli.Command(positional: true, value_name: "COMMAND", help: "Optional subcommand: endpoints, update")
+    @cli.Command(long: "force", help: "With 'skills install': overwrite an existing skill")
+    pub force: bool,
+    @cli.Command(positional: true, value_name: "COMMAND", help: "Optional subcommand: endpoints, update, skills")
     pub command: Vec<str>,
 }
 
@@ -67,6 +69,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
         .None => std.sys.cwd() ?? ".",
     }
     let want_check = args.check
+    let want_force = args.force
     let env = std.sys.Env.snapshot()
     let project_text = config_read_project(cwd)
     let global_text = config_read_global(env)
@@ -79,6 +82,34 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
         }
         if options.command[0] == "update" {
             return update_run(env, want_check)
+        }
+        if options.command[0] == "skills" {
+            let home = skills_home(std.sys.Env.snapshot())
+            if options.command.len() >= 2 && options.command[1] == "list" {
+                let skills = skills_discover(cwd.clone(), home)
+                std.sys.Stdio.write_out(skills_listing(skills))?
+                return 0
+            }
+            if options.command.len() >= 3 && options.command[1] == "install" {
+                let src = options.command[2].clone()
+                let res: Result<str, str> = if src == "blood" || src == "blood:blood" {
+                    skills_install_blood(cwd.clone(), "v0.0.26".clone(), want_force)
+                } else {
+                    skills_install_dir(cwd.clone(), src, want_force)
+                }
+                match res {
+                    .Ok(msg) => {
+                        std.sys.Stdio.write_out("$msg\n")?
+                        return 0
+                    },
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("plasma: $msg")
+                        return 1
+                    },
+                }
+            }
+            std.sys.Stdio.eprintln("usage: plasma skills list | plasma skills install <dir|blood> [--force]")
+            return 2
         }
         std.sys.Stdio.eprintln("plasma: unknown command '${options.command[0]}' (try: plasma endpoints, plasma update)")
         return 2

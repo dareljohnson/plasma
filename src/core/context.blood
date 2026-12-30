@@ -117,6 +117,7 @@ priv fn context_system_prompt(workspace: str) -> str needs { std.sys.Fs, std.sys
     let out: str = context_base_prompt()
     out.push(context_instruction_files(workspace.clone()))
     out.push(memory_section(join_path(workspace.clone(), ".plasma"), config_global_dir(std.sys.Env.snapshot())))
+    out.push(skills_section(skills_discover(workspace.clone(), skills_home(std.sys.Env.snapshot()))))
     if context_git_branch(workspace.clone()) is .Some(branch) {
         out.push("\n# Git\nBranch: ")
         out.push(branch)
