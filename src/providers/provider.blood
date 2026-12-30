@@ -587,10 +587,14 @@ priv fn provider_stream_attempt(settings: Settings, body: str, on_text: str -> (
     stream_finish(acc)?
 }
 
-/// Stream one model turn: retries retryable failures (up to 4 attempts) before any text was emitted.
-priv fn provider_stream(settings: Settings, move req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken) -> TurnResult
+/// Attempts + retries for one request body (built from `req` with or without its tool definitions).
+priv fn provider_attempt_loop(settings: Settings, req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken, with_tools: bool) -> TurnResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ProviderError } {
-    let body = provider_request_body(settings, move req)
+    let outgoing = req.clone()
+    if !with_tools {
+        outgoing.tools = []
+    }
+    let body = provider_request_body(settings, move outgoing)
     let emitted: bool = false
     loop (attempt: u64 = 1) {
         let res = try { provider_stream_attempt(settings, body, on_text, cancel, mut emitted)? }
@@ -605,6 +609,27 @@ priv fn provider_stream(settings: Settings, move req: ChatRequest, on_text: str 
                 fail err
             },
         }
+    }
+}
+
+/// Stream one model turn: retries retryable failures (up to 4 attempts) before any text was emitted, and
+/// retries once without tools when an OpenAI-compatible server answers HTTP 400 "does not support tools".
+priv fn provider_stream(settings: Settings, move req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken) -> TurnResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ProviderError } {
+    let first = try { provider_attempt_loop(settings.clone(), req.clone(), on_text, cancel, true)? }
+    match move first {
+        .Ok(turn) => turn,
+        .Err(err) => {
+            if err.status == 400 && err.message.contains("does not support tools") {
+                let retry = try { provider_attempt_loop(settings, req, on_text, cancel, false)? }
+                match move retry {
+                    .Ok(turn) => turn,
+                    .Err(e2) => fail e2,
+                }
+            } else {
+                fail err
+            }
+        },
     }
 }
 

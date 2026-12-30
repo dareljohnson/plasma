@@ -25,13 +25,11 @@ test "agent streams text, runs the tool, feeds the result back and finishes" {
         let approvals: Vec<str> = []
         let ran: Vec<str> = []
         let outcome = scope {
-            let cancel = std.tasks.scope_token()
             agent_run_turn(
                 mut state,
                 agent_cfg(10),
                 "what is in a.txt?",
-                { req, on_text, _c => try { fake_stream(mut fake, req, on_text)? } },
-                cancel,
+                { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
                 { req => {
                     approvals.push(req.tool.clone())
                     .AllowOnce
@@ -79,14 +77,12 @@ test "agent stops at max turns" {
         ])
         let state = agent_state_new()
         let res: Result<TurnOutcome, AgentError> = scope {
-            let cancel = std.tasks.scope_token()
             try {
                 agent_run_turn(
                     mut state,
                     agent_cfg(1),
                     "loop forever",
-                    { req, on_text, _c => try { fake_stream(mut fake, req, on_text)? } },
-                    cancel,
+                    { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
                     { _req => .AllowOnce },
                     { _call => ToolOutcome { content: "ok", is_error: false } },
                     { _ev => () },
@@ -111,13 +107,11 @@ test "agent records a denied tool call and lets the model continue" {
         let state = agent_state_new()
         let ran: Vec<str> = []
         let outcome = scope {
-            let cancel = std.tasks.scope_token()
             agent_run_turn(
                 mut state,
                 agent_cfg(10),
                 "read it",
-                { req, on_text, _c => try { fake_stream(mut fake, req, on_text)? } },
-                cancel,
+                { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
                 { _req => .Deny },
                 { call => {
                     ran.push(call.name.clone())
@@ -139,27 +133,20 @@ test "agent records a denied tool call and lets the model continue" {
     }
 }
 
-test "agent stops when cancelled before the first call" {
+test "agent reports cancellation when the stream is cancelled" {
     provide { http.Client.Host, http.tls.Live } {
-        let fake = fake_provider([fake_text_turn("never sent")])
         let state = agent_state_new()
-        let outcome = scope {
-            let cancel = std.tasks.scope_token()
-            std.tasks.CancelToken.cancel(cancel)
-            agent_run_turn(
-                mut state,
-                agent_cfg(10),
-                "hello",
-                { req, on_text, _c => try { fake_stream(mut fake, req, on_text)? } },
-                cancel,
-                { _req => .AllowOnce },
-                { _call => ToolOutcome { content: "", is_error: false } },
-                { _ev => () },
-            )?
-        }
+        let outcome = agent_run_turn(
+            mut state,
+            agent_cfg(10),
+            "hello",
+            { _req, _on_text => Result.Err(ProviderError { message: "request cancelled", retryable: false }) },
+            { _req => .AllowOnce },
+            { _call => ToolOutcome { content: "", is_error: false } },
+            { _ev => () },
+        )?
         assert outcome.stop_reason is .Cancelled
         assert outcome.turns == 0
-        assert fake.requests.len() == 0
         assert state.messages.len() == 1
     }
 }

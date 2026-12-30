@@ -1,0 +1,218 @@
+name: release
+
+# Release GATE (DevOps): a merged PR never publishes a release. Only a version tag `vX.Y.Z`
+# (or a manual dispatch with a tag) starts this workflow, and the `release` job runs in the
+# protected GitHub Environment `release`, which requires a reviewer's approval before the
+# archives are published as a GitHub Release. Installed Plasma clients pick up that Release
+# automatically on their next start (plasma update / PLASMA_AUTO_UPDATE=0 to opt out).
+#
+# Grouping: all PRs merged between the previous release tag and this tag are grouped into this
+# release (listed in the release notes and in the release-manifest.json asset together with the
+# build run). A manual dispatch may name extra PR numbers to include in the group.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (vX.Y.Z); must match version in package.blood"
+        required: true
+      pull_requests:
+        description: "Extra PR numbers to group into this release (comma-separated, e.g. 12,15)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            bin: plasma.exe
+          - os: macos-15
+            target: macos-arm64
+            bin: plasma
+          - os: ubuntu-24.04
+            target: linux-x64
+            bin: plasma
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            bin: plasma
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Blood 0.0.26 (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood 0.0.26 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          pwsh -NoProfile -File "$env:RUNNER_TEMP\install-blood.ps1"
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify the tag matches package.blood
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          ver="${TAG#v}"
+          if [ "$ver" = "$TAG" ]; then echo "tag must start with v (got $TAG)"; exit 1; fi
+          grep -q "version: \"$ver\"" package.blood || { echo "tag $TAG does not match the version in package.blood"; exit 1; }
+
+      - name: Check, lint, test
+        shell: bash
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build
+        shell: bash
+        run: blood build plasma.main -o "${{ matrix.bin }}"
+
+      - name: Package archive
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          ver="${TAG#v}"
+          name="plasma-${ver}-${TARGET}"
+          mkdir -p "dist/$name"
+          cp "$BIN" README.md LICENSE "dist/$name/"
+          if [ "$TARGET" = "windows-x64" ]; then
+            (cd dist && zip -r "$name.zip" "$name")
+          else
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plasma-${{ matrix.target }}
+          path: dist/plasma-*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release (requires approval)
+    needs: build
+    runs-on: ubuntu-24.04
+    # The release gate: the `release` environment has required reviewers configured in the repo
+    # settings. The job waits for approval and never runs for a merged PR.
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: plasma-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum plasma-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Group the PRs and builds of this release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          EXTRA_PRS: ${{ github.event.inputs.pull_requests }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --quiet
+          prev="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          echo "previous release tag: ${prev:-none}"
+
+          prs_json="[]"
+          add_pr() {
+            local one
+            one=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/$1" --jq '{number, title, author: .user.login, url: .html_url, merged_at: .merged_at}')
+            prs_json=$(jq -n --argjson cur "$prs_json" --argjson one "$one" '$cur + [$one] | unique_by(.number) | sort_by(.number)')
+          }
+
+          # PRs merged between the previous release tag and this tag (any merge strategy).
+          if [ -n "$prev" ]; then
+            prev_date=$(git log -1 --format=%cs "$prev")
+            tag_date=$(git log -1 --format=%cs "$TAG")
+            for n in $(gh pr list --repo "${GITHUB_REPOSITORY}" --state merged --base main \
+                         --search "merged:${prev_date}..${tag_date}" --limit 200 --json number --jq '.[].number'); do
+              add_pr "$n"
+            done
+            commits=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${prev}...${TAG}" --jq '.commits[].commit.message')
+          else
+            commits=$(gh api "repos/${GITHUB_REPOSITORY}/commits?sha=${TAG}&per_page=100" --paginate --jq '.[].commit.message')
+          fi
+          # PRs named in merge commits ("Merge pull request #N ..."), covering the first release and unusual merges.
+          for n in $(printf '%s\n' "$commits" | grep -oE 'Merge pull request #[0-9]+' | grep -oE '[0-9]+' | sort -un || true); do
+            add_pr "$n"
+          done
+          # Extra PR numbers chosen for this release by a manual dispatch.
+          for n in $(printf '%s' "${EXTRA_PRS}" | tr ',' ' '); do
+            case "$n" in ''|*[!0-9]*) continue ;; esac
+            add_pr "$n"
+          done
+
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "## Pull requests grouped into ${TAG}"
+            echo
+            if [ "$(jq 'length' <<<"$prs_json")" = "0" ]; then
+              echo "_No pull requests were merged for this release._"
+            fi
+            jq -r '.[] | "- #\(.number) \(.title) (@\(.author)) — \(.url)"' <<<"$prs_json"
+            echo
+            echo "## Builds grouped into ${TAG}"
+            echo
+            echo "- Run ${run_url} — targets: windows-x64, macos-arm64, linux-x64, linux-arm64"
+            echo "- Commit ${GITHUB_SHA} (tag ${TAG})"
+            echo "- Release manifest: release-manifest.json (assets, PRs, build run)"
+          } > NOTES.md
+          cat NOTES.md
+
+          jq -n --arg tag "$TAG" --arg version "${TAG#v}" --arg prev "$prev" --arg repo "${GITHUB_REPOSITORY}" \
+            --arg commit "${GITHUB_SHA}" --arg run_id "${GITHUB_RUN_ID}" --arg run_url "$run_url" \
+            --argjson prs "$prs_json" \
+            '{tag: $tag, version: $version, previous_tag: (if $prev == "" then null else $prev end),
+              repository: $repo, commit: $commit,
+              builds: [{run_id: $run_id, url: $run_url, targets: ["windows-x64", "macos-arm64", "linux-x64", "linux-arm64"]}],
+              pull_requests: $prs}' > dist/release-manifest.json
+          cat dist/release-manifest.json
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file NOTES.md
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Plasma ${TAG}" --notes-file NOTES.md
+          fi

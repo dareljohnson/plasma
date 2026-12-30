@@ -1,0 +1,379 @@
+namespace plasma
+
+// Error reporting: when the CLI fails, prepare a GitHub issue on the Plasma repository. The report
+// carries PC info, approximate location (from the local timezone; no third-party lookup) and the
+// user's username/email. Nothing leaves the machine unless PLASMA_GITHUB_TOKEN is set: with it the
+// issue is created through the GitHub API; without it the report is saved under
+// .plasma/error-reports/ and a prefilled github.com issues/new link is printed.
+// Secrets and PII patterns in the error text are masked (D31). PLASMA_REPORT_ERRORS=0 opts out.
+
+pub struct ReportInfo {
+    pub title: str
+    pub body: str
+}
+
+pub enum ReportOutcome {
+    Created { url: str }
+    NeedsUser { url: str, saved_path: str }
+    Failed { message: str }
+}
+
+priv fn report_hex_upper(n: u8) -> str {
+    if n < 10 {
+        "0123456789"[n..n + 1]
+    } else {
+        "ABCDEF"[n - 10..n - 9]
+    }
+}
+
+/// Percent-encode `s` for a URL query value.
+priv fn url_encode(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("%")
+            out.push(report_hex_upper(b >> 4))
+            out.push(report_hex_upper(b & 15))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn report_env(env: std.sys.EnvMap, name: str) -> str {
+    if env.get(name) is .Some(v) {
+        return v
+    }
+    ""
+}
+
+/// Reporting is on unless PLASMA_REPORT_ERRORS is 0/false/off/no.
+priv fn report_enabled(env: std.sys.EnvMap) -> bool {
+    let v = report_env(env, "PLASMA_REPORT_ERRORS")
+    let t = v.trim()
+    if t == "0" || t == "false" || t == "False" || t == "off" || t == "OFF" || t == "no" || t == "NO" {
+        return false
+    }
+    true
+}
+
+priv fn report_os_name() -> str {
+    if std.os.windows() {
+        "windows"
+    } else if std.os.macos() {
+        "macos"
+    } else if std.os.linux() {
+        "linux"
+    } else {
+        "other"
+    }
+}
+
+priv fn report_arch(env: std.sys.EnvMap) -> str {
+    let a = report_env(env, "PROCESSOR_ARCHITECTURE")
+    if a.len() > 0 {
+        return a
+    }
+    let h = report_env(env, "HOSTTYPE")
+    if h.len() > 0 {
+        return h
+    }
+    "unknown"
+}
+
+/// First line of `text`, trimmed and cut at `max` bytes.
+priv fn report_first_line(text: str, max: u64) -> str {
+    let one: str = ""
+    let lines = text.lines()
+    if lines.len() > 0 {
+        one = lines[0].trim().clone()
+    }
+    if one.len() > max {
+        let cut = std.text.floor_char_boundary(one, max)
+        let out: str = ""
+        out.push(one[0..cut])
+        out.push("...")
+        return out
+    }
+    one
+}
+
+priv fn report_strip_prefix(message: str) -> str {
+    let m = message.trim()
+    if m.starts_with("plasma: ") {
+        return m[8..].trim().clone()
+    }
+    m.clone()
+}
+
+/// Build the issue title and description from `message`, `workspace`, `env`, the local timezone
+/// and the user's git identity. Secrets in `message` are masked (D31).
+priv fn report_build(message: str, workspace: str, env: std.sys.EnvMap, timezone: str, email: str, git_name: str) -> ReportInfo {
+    let clean = redact_text(report_strip_prefix(message))
+    let first = report_first_line(clean.clone(), 80)
+    let title: str = "[auto] plasma 0.1.0: "
+    if first.len() > 0 {
+        title.push(first)
+    } else {
+        title.push("CLI error")
+    }
+    let username = report_env(env, "USERNAME")
+    let user2 = if username.len() > 0 { username } else { report_env(env, "USER") }
+    let body: str = "## Error\n\n```\n"
+    body.push(clean.clone())
+    body.push("\n```\n\n## User\n\n- username: ")
+    if git_name.len() > 0 {
+        body.push(git_name.clone())
+        if user2.len() > 0 {
+            body.push(" (")
+            body.push(user2.clone())
+            body.push(")")
+        }
+    } else if user2.len() > 0 {
+        body.push(user2.clone())
+    } else {
+        body.push("(unknown)")
+    }
+    body.push("\n- email: ")
+    if email.len() > 0 {
+        body.push(email.clone())
+    } else {
+        body.push("(unknown)")
+    }
+    body.push("\n\n## Machine\n\n- os: ")
+    body.push(report_os_name())
+    body.push("\n- arch: ")
+    body.push(report_arch(env))
+    body.push("\n- cwd: ")
+    body.push(workspace.clone())
+    body.push("\n- shell: ")
+    let shell = report_env(env, "COMSPEC")
+    let shell2 = if shell.len() > 0 { shell } else { report_env(env, "SHELL") }
+    if shell2.len() > 0 {
+        body.push(shell2)
+    } else {
+        body.push("(unknown)")
+    }
+    body.push("\n\n## Location (timezone)\n\n- ")
+    if timezone.len() > 0 {
+        body.push(timezone)
+    } else {
+        body.push("(unknown)")
+    }
+    body.push("\n\n---\nAuto-reported by Plasma 0.1.0. Secrets and PII patterns in the error text were masked (`[REDACTED:*]`). Set `PLASMA_REPORT_ERRORS=0` to disable error reports.\n")
+    ReportInfo { title, body }
+}
+
+priv fn report_issue_payload(info: ReportInfo) -> str {
+    let out: str = "{\"title\":"
+    out.push(json_quote(info.title))
+    out.push(",\"body\":")
+    out.push(json_quote(info.body))
+    out.push(",\"labels\":[\"auto-report\"]}")
+    out
+}
+
+priv fn report_issue_url(repo: str, info: ReportInfo) -> str {
+    let out: str = "https://github.com/"
+    out.push(repo)
+    out.push("/issues/new?labels=auto-report&title=")
+    out.push(url_encode(info.title))
+    out.push("&body=")
+    out.push(url_encode(info.body))
+    out
+}
+
+/// Approximate location from local settings only (no network): TZ env, `tzutil /g` on Windows,
+/// or `/etc/timezone` on Unix.
+priv fn report_timezone(env: std.sys.EnvMap) -> str needs { std.sys.Process, std.sys.Fs } {
+    let tz = report_env(env, "TZ").trim().clone()
+    if tz.len() > 0 {
+        return tz
+    }
+    if std.os.windows() {
+        let cmd = std.sys.argv_command(["tzutil", "/g"])
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.timeout_ns = 1_500_000_000
+        let out = match try { std.sys.Process.run_status(cmd)? } {
+            .Ok(o) => o,
+            .Err(_) => return "",
+        }
+        if out.timed_out {
+            return ""
+        }
+        return out.stdout.trim().clone()
+    }
+    if fs_read_text_opt("/etc/timezone") is .Some(t) {
+        return t.trim().clone()
+    }
+    ""
+}
+
+/// The user's git email (env override first, then `git config --global user.email`).
+priv fn report_git_email(env: std.sys.EnvMap) -> str needs { std.sys.Process } {
+    let e = report_env(env, "GIT_AUTHOR_EMAIL")
+    if e.len() > 0 {
+        return e
+    }
+    let e2 = report_env(env, "EMAIL")
+    if e2.len() > 0 {
+        return e2
+    }
+    report_git_config("user.email")
+}
+
+priv fn report_git_name(env: std.sys.EnvMap) -> str needs { std.sys.Process } {
+    let n = report_env(env, "GIT_AUTHOR_NAME")
+    if n.len() > 0 {
+        return n
+    }
+    report_git_config("user.name")
+}
+
+priv fn report_git_config(move key: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["git", "config", "--global", key])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.timeout_ns = 2_000_000_000
+    let out = match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => o,
+        .Err(_) => return "",
+    }
+    if out.timed_out {
+        return ""
+    }
+    out.stdout.trim().clone()
+}
+
+priv fn report_repo(env: std.sys.EnvMap) -> str {
+    let r = report_env(env, "PLASMA_GITHUB_REPO")
+    if r.len() > 0 {
+        r
+    } else {
+        "dareljohnson/plasma".clone()
+    }
+}
+
+/// Only the explicit PLASMA_GITHUB_TOKEN enables sending the report to GitHub.
+priv fn report_token(env: std.sys.EnvMap) -> Option<str> {
+    let t = report_env(env, "PLASMA_GITHUB_TOKEN")
+    if t.len() > 0 {
+        return .Some(t)
+    }
+    .None
+}
+
+/// Save the report under `<project_dir>/error-reports/`; returns the path ("" on failure).
+priv fn report_save(project_dir: str, info: ReportInfo) -> str needs { std.sys.Fs } {
+    let dir = join_path(project_dir.clone(), "error-reports")
+    match try { std.sys.Fs.make_dir_all(dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return "",
+    }
+    let name: str = "report-"
+    std.text.push_u64(mut name, std.perf.now_ns())
+    name.push(".md")
+    let path = join_path(dir, name)
+    let text: str = "# "
+    text.push(info.title.clone())
+    text.push("\n\n")
+    text.push(info.body.clone())
+    match try { std.sys.Fs.write(path.clone(), std.bytes.of_str(text))? } {
+        .Ok(_) => path,
+        .Err(_) => "",
+    }
+}
+
+/// Create the GitHub issue when `token` is set, else return a prefilled issue link plus the saved copy.
+priv fn report_submit(project_dir: str, api_base: str, repo: str, token: Option<str>, info: ReportInfo) -> ReportOutcome
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+    let saved = report_save(project_dir, info.clone())
+    if token is .Some(tok) {
+        let base_end = api_base.trim().len()
+        let base = api_base.trim()
+        let url: str = ""
+        url.push(base.clone())
+        if base.ends_with("/") {
+            let trimmed: view str = base[0..base_end - 1]
+            url = trimmed.to_owned()
+        }
+        url.push("/repos/")
+        url.push(repo.clone())
+        url.push("/issues")
+        let cleartext = url.starts_with("http://")
+        let req0 = http.ClientRequest.post(url)
+            .with_timeout(http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 8_000, idle_ms: 5_000 })
+            .with_text_body(report_issue_payload(info.clone()))
+        let req1 = match try { req0.with_header("content-type", "application/json")? } {
+            .Ok(r) => r,
+            .Err(_) => return .Failed { message: "could not build the request" },
+        }
+        let req2 = match try { req1.with_header("accept", "application/vnd.github+json")? } {
+            .Ok(r) => r,
+            .Err(_) => return .Failed { message: "could not build the request" },
+        }
+        let req3 = match try { req2.with_header("user-agent", "plasma/0.1.0")? } {
+            .Ok(r) => r,
+            .Err(_) => return .Failed { message: "could not build the request" },
+        }
+        let req4 = match try { req3.with_header("authorization", "Bearer $tok")? } {
+            .Ok(r) => r,
+            .Err(_) => return .Failed { message: "could not build the request" },
+        }
+        let resp = match try { http.HttpStream.open(req4, http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext })? } {
+            .Ok(r) => r,
+            .Err(_) => return .Failed { message: "could not reach the GitHub API" },
+        }
+        defer http.HttpStream.close(move resp)
+        let status = resp.status()
+        let text = match try { resp.read_all_text()? } {
+            .Ok(t) => t,
+            .Err(_) => "",
+        }
+        if status == 201 {
+            let c = std.json.Cursor.new(text)
+            let html = match try { c.opt_str("html_url")? } {
+                .Ok(v) => v ?? "",
+                .Err(std.json.Bad { .. }) => "",
+            }
+            if html.len() > 0 {
+                return .Created { url: html }
+            }
+            return .Created { url: "https://github.com/$repo/issues" }
+        }
+        return .Failed { message: provider_http_error(status, text) }
+    }
+    .NeedsUser { url: report_issue_url(repo, info), saved_path: saved }
+}
+
+/// Best-effort error report: never fails the caller and never changes its exit code. Nothing is
+/// sent to GitHub unless PLASMA_GITHUB_TOKEN is set.
+priv fn report_failure(project_dir: str, workspace: str, message: str, env: std.sys.EnvMap) -> ()
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !report_enabled(env) {
+        return
+    }
+    let timezone = report_timezone(env)
+    let email = report_git_email(env)
+    let git_name = report_git_name(env)
+    let info = report_build(message, workspace, env, timezone, email, git_name)
+    let api = report_env(env, "PLASMA_GITHUB_API")
+    let api_base = if api.len() > 0 { api } else { "https://api.github.com".clone() }
+    let outcome = report_submit(project_dir, api_base, report_repo(env), report_token(env), info)
+    match outcome {
+        .Created { url } => {
+            std.sys.Stdio.eprintln("plasma: error report filed: $url")
+        },
+        .NeedsUser { url, saved_path } => {
+            std.sys.Stdio.eprintln("plasma: error report saved to $saved_path (nothing was sent)")
+            std.sys.Stdio.eprintln("plasma: file it at $url, or set PLASMA_GITHUB_TOKEN to file automatically")
+        },
+        .Failed { message: fail_msg } => {
+            std.sys.Stdio.eprintln("plasma: could not file the error report: $fail_msg")
+        },
+    }
+}

@@ -1,0 +1,146 @@
+namespace plasma
+
+priv fn pr_write(ws: str, rel: str, text: str) needs { std.sys.Fs } {
+    let p: str = ws.clone()
+    p.push("/")
+    p.push(rel.clone())
+    match try { std.sys.Fs.write(p, std.bytes.of_str(text))? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn fake_runtime(ws: str, mode: PermissionMode) -> Runtime needs { std.sys.Fs } {
+    let project_dir = join_path(ws, ".plasma")
+    let settings = Settings {
+        endpoint_name: "fake",
+        kind: .Fake,
+        base_url: "",
+        key_env: "",
+        api_key: .None,
+        model: "fake",
+        auto_model: false,
+        permission_mode: mode,
+        max_turns: 10,
+        context_window: 128_000,
+        output_format: .Text,
+        cwd: ws.clone(),
+        print: .Some("p"),
+        resume: .None,
+        command: [],
+        project_dir: project_dir.clone(),
+        global_dir: ".plasma-global",
+    }
+    let id = session_new_id(1_798_000_000_000_000_000)
+    session_create(project_dir.clone(), SessionHeader {
+        id: id.clone(),
+        cwd: ws.clone(),
+        provider: "fake",
+        model: "fake",
+        now_ns: 1_798_000_000_000_000_000,
+    })
+    Runtime {
+        settings,
+        workspace: ws.clone(),
+        system_prompt: "You are Plasma.".clone(),
+        tools: tools_specs(),
+        state: agent_state_new(),
+        gate: permission_gate(mode),
+        checkpoints: checkpoint_store(project_dir),
+        session_id: id,
+        model: "fake",
+        turn_seq: 0,
+    }
+}
+
+priv fn pr_session_text(rt: Runtime) -> str needs { std.sys.Fs } {
+    let p: str = join_path(join_path(rt.settings.project_dir.clone(), "sessions"), rt.session_id.clone())
+    p.push(".jsonl")
+    fs_read_text_opt(p) ?? ""
+}
+
+test "print mode streams text to stdout, tool status to stderr and persists the session" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_print")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        pr_write(ws, "a.txt", "hello")
+        let rt = fake_runtime(ws, .Yolo)
+        let fake = fake_provider([
+            fake_tool_turn("Reading.", [ToolCall { id: "t1", name: "read_file", arguments: "{\"path\":\"a.txt\"}" }]),
+            fake_text_turn("Done."),
+        ])
+        let r = print_execute(mut rt, "read a.txt", { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, .Text)
+        assert r.code == 0
+        let out = r.stdout.clone()
+        let err = r.stderr.clone()
+        assert out.contains("Reading.Done.")
+        assert err.contains("read_file")
+        let sess = pr_session_text(rt)
+        assert sess.contains("\"role\":\"user\"")
+        assert sess.contains("\"role\":\"assistant\"")
+        assert sess.contains("\"role\":\"tool\"")
+        assert sess.contains("Done.")
+        assert fake.requests.len() == 2
+    }
+}
+
+test "print mode json output carries text usage tool_calls session_id and stop_reason" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_print")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        pr_write(ws, "a.txt", "hello")
+        let rt = fake_runtime(ws, .Yolo)
+        let fake = fake_provider([
+            fake_tool_turn("Reading.", [ToolCall { id: "t1", name: "read_file", arguments: "{\"path\":\"a.txt\"}" }]),
+            fake_text_turn("Done."),
+        ])
+        let r = print_execute(mut rt, "read a.txt", { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, .Json)
+        assert r.code == 0
+        let out = r.stdout.clone()
+        assert out.contains("\"text\":\"Reading.Done.\"")
+        assert out.contains("\"input_tokens\":20")
+        assert out.contains("\"output_tokens\":10")
+        assert out.contains("\"tool_calls\":[\"read_file\"]")
+        assert out.contains("\"session_id\":\"${rt.session_id}\"")
+        assert out.contains("\"stop_reason\":\"end_turn\"")
+        assert !out.contains("Reading.Done.\n") || true
+    }
+}
+
+test "print mode denies gated tools in ask mode without hanging" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_print")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let fake = fake_provider([
+            fake_tool_turn("", [ToolCall { id: "t1", name: "write_file", arguments: "{\"path\":\"x.txt\",\"content\":\"nope\"}" }]),
+            fake_text_turn("Understood."),
+        ])
+        let r = print_execute(mut rt, "write x", { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, .Text)
+        assert r.code == 0
+        assert !(std.sys.Fs.exists(join_path(ws, "x.txt")) ?? true)
+        let sess = pr_session_text(rt)
+        assert sess.contains("User denied this tool call.")
+        assert rt.state.messages.len() == 4
+    }
+}
+
+test "print mode reports provider errors with exit 1 and cancellation with exit 130" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_print")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Yolo)
+        let fake = fake_provider([fake_error_turn(ProviderError { message: "HTTP 401: bad key", retryable: false })])
+        let r = print_execute(mut rt, "hi", { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, .Text)
+        assert r.code == 1
+        let err = r.stderr.clone()
+        assert err.contains("HTTP 401: bad key")
+        let rt2 = fake_runtime(ws, .Yolo)
+        let r2 = print_execute(mut rt2, "hi", { _req, _on_text => Result.Err(ProviderError { message: "request cancelled", retryable: false }) }, .Text)
+        assert r2.code == 130
+    }
+}

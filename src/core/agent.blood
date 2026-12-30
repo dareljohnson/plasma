@@ -92,22 +92,17 @@ priv fn agent_run_turn(
     mut state: AgentState,
     cfg: AgentConfig,
     move prompt: str,
-    stream: (ChatRequest, (str -> ()), std.tasks.CancelToken) -> Result<TurnResult, ProviderError>,
-    cancel: std.tasks.CancelToken,
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
     approve: ApprovalRequest -> ApprovalDecision,
     run_tool: ToolCall -> ToolOutcome,
     on_event: AgentEvent -> (),
-) -> TurnOutcome needs { std.tasks.Tasks } fails { AgentError } {
+) -> TurnOutcome fails { AgentError } {
     state.messages.push(Message.User { text: prompt })
     let total = usage_zero()
     let text: str = ""
     let turns: u64 = 0
     let stop: StopReason = .Other
     loop {
-        if cancel.is_cancelled() {
-            stop = .Cancelled
-            break
-        }
         if turns >= cfg.max_turns {
             fail AgentError { message: "reached the maximum of ${cfg.max_turns} model turns without finishing" }
         }
@@ -118,11 +113,11 @@ priv fn agent_run_turn(
             tools: cfg.tools.clone(),
             max_tokens: cfg.max_tokens,
         }
-        let res = stream(req, { delta => on_event(AgentEvent.TextDelta { text: delta.clone() }) }, cancel)
+        let res = stream(req, { delta => on_event(AgentEvent.TextDelta { text: delta.clone() }) })
         let turn = match res {
             .Ok(t) => t,
             .Err(err) => {
-                if cancel.is_cancelled() {
+                if err.message.contains("cancelled") {
                     stop = .Cancelled
                     break
                 }
@@ -145,10 +140,6 @@ priv fn agent_run_turn(
             break
         }
         for call in move turn.tool_calls {
-            if cancel.is_cancelled() {
-                stop = .Cancelled
-                break
-            }
             let approval = ApprovalRequest {
                 tool: call.name.clone(),
                 summary: agent_tool_summary(call),
