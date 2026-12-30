@@ -134,6 +134,9 @@ priv fn tools_kind(name: str) -> ToolKind {
         .Shell
     } else if name == "write_file" || name == "edit_file" || name == "memory" {
         .Mutating
+    } else if name.starts_with("mcp__") {
+        // External MCP servers can do anything; gate them like local edits.
+        .Mutating
     } else {
         .ReadOnly
     }

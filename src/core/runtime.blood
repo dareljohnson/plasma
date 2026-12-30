@@ -12,6 +12,7 @@ pub struct Runtime {
     pub session_id: str
     pub model: str
     pub turn_seq: u64
+    pub mcp: McpManager
 }
 
 /// Build a runtime: resolve the model, system prompt, tools, gate, checkpoints and session
@@ -24,7 +25,16 @@ priv fn runtime_new(settings: Settings) -> Runtime
     }
     let model = provider_resolve_model(settings.clone())?
     let system_prompt = context_system_prompt(workspace.clone())
+    // MCP servers (scn-17): connect each configured server; failures are isolated per server.
+    let mcp = mcp_manager_new()
+    let servers = mcp_servers_load(settings.project_dir.clone(), settings.global_dir.clone())
+    for s in servers {
+        mcp_manager_connect(mut mcp, s.clone())
+    }
     let tools = tools_specs()
+    for spec in mcp_manager_specs(mcp) {
+        tools.push(spec.clone())
+    }
     let gate = permission_gate(settings.permission_mode)
     let checkpoints = checkpoint_store(settings.project_dir.clone())
     let state = agent_state_new()
@@ -59,7 +69,7 @@ priv fn runtime_new(settings: Settings) -> Runtime
             now_ns: now,
         })
     }
-    Runtime { settings: settings.clone(), workspace, system_prompt, tools, state, gate, checkpoints, session_id, model, turn_seq: 0 }
+    Runtime { settings: settings.clone(), workspace, system_prompt, tools, state, gate, checkpoints, session_id, model, turn_seq: 0, mcp }
 }
 
 /// Run one prompt through the engine with an injected stream, persisting to the session and
@@ -100,7 +110,10 @@ priv fn runtime_run_with(
     let gate_for_sub = rt.gate.clone()
     let model_name = rt.model.clone()
     let sub_usage = usage_zero()
-    let outcome = agent_run_turn(
+    // Move the MCP manager beside the closures so tool calls can reach the servers.
+    let mcp_mgr = mcp_manager_new()
+    std.mem.swap(mut rt.mcp, mut mcp_mgr)
+    let outcome_res: Result<TurnOutcome, AgentError> = try { agent_run_turn(
             mut rt.state,
             cfg,
             prompt,
@@ -140,6 +153,9 @@ priv fn runtime_run_with(
                     sub_usage = usage_add(sub_usage, pair.1)
                     return pair.0
                 }
+                if name.starts_with("mcp__") {
+                    return mcp_manager_call(mcp_mgr, name.clone(), call.arguments.clone())
+                }
                 tools_run(workspace.clone(), call, ask)
             } },
             { ev => {
@@ -155,9 +171,11 @@ priv fn runtime_run_with(
                 }
                 emit(ev)
             } },
-        )?
+        )? }
+    std.mem.swap(mut rt.mcp, mut mcp_mgr)
     rt.checkpoints = checkpoints
     rt.gate = gate
+    let outcome = outcome_res?
     let mut_outcome = outcome
     if sub_usage.input_tokens + sub_usage.output_tokens > 0 {
         mut_outcome.usage = usage_add(mut_outcome.usage, sub_usage)
