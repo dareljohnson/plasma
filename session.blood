@@ -1,0 +1,274 @@
+namespace plasma
+
+/// Read a UTF-8 text file, `.None` when missing, unreadable or not valid UTF-8.
+priv fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Summary of one saved session for `/sessions` and `--resume latest`.
+pub struct SessionInfo {
+    pub id: str
+    pub title: str
+    pub model: str
+}
+
+priv fn session_dir(project_dir: str) -> str {
+    join_path(project_dir, "sessions")
+}
+
+priv fn session_hex(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let out: str = ""
+    let x = n
+    while x > 0 {
+        let d: u64 = x % 16
+        let ch: str = if d < 10 { "0123456789"[d..d + 1] } else { "abcdef"[d - 10..d - 9] }
+        out = "$ch$out"
+        x /= 16
+    }
+    out
+}
+
+/// Deterministic session id: `s<epoch seconds hex>-<hex ms mod 65536>`.
+priv fn session_new_id(now_ns: u64) -> str {
+    let out: str = "s"
+    out.push(session_hex(now_ns / 1_000_000_000))
+    out.push("-")
+    out.push(session_hex((now_ns / 1_000_000) % 65536))
+    out
+}
+
+priv fn session_path(project_dir: str, id: str) -> str {
+    let p: str = session_dir(project_dir)
+    p.push("/")
+    p.push(id.clone())
+    p.push(".jsonl")
+    p
+}
+
+priv fn session_append_line(project_dir: str, id: str, line: str) -> bool needs { std.sys.Fs } {
+    let path = session_path(project_dir, id)
+    let prev = fs_read_text_opt(path.clone()) ?? ""
+    let had = prev.len() > 0
+    prev.push(line)
+    prev.push("\n")
+    match try { std.sys.Fs.write(path, std.bytes.of_str(prev))? } {
+        .Ok(_) => had || true,
+        .Err(_) => false,
+    }
+}
+
+/// Header metadata for a new session file.
+pub struct SessionHeader {
+    pub id: str
+    pub cwd: str
+    pub provider: str
+    pub model: str
+    pub now_ns: u64
+}
+
+/// Create the session file with its header line (redacted: headers never hold secrets).
+priv fn session_create(project_dir: str, h: SessionHeader) -> () needs { std.sys.Fs } {
+    let dir = session_dir(project_dir)
+    match try { std.sys.Fs.make_dir_all(dir)? } {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let header: str = "{\"type\":\"header\",\"version\":1,\"id\":"
+    header.push(json_quote(h.id))
+    header.push(",\"cwd\":")
+    header.push(json_quote(h.cwd))
+    header.push(",\"provider\":")
+    header.push(json_quote(h.provider))
+    header.push(",\"model\":")
+    header.push(json_quote(h.model))
+    header.push(",\"created_ms\":")
+    std.text.push_u64(mut header, h.now_ns / 1_000_000)
+    header.push("}")
+    let _ = session_append_line(project_dir, h.id, header)
+}
+
+/// Append one transcript message; secrets and PII are masked before the JSONL write (D31).
+priv fn session_append(project_dir: str, id: str, move msg: Message) -> () needs { std.sys.Fs } {
+    let line: str = "{\"type\":\"message\","
+    match msg {
+        .User { text } => {
+            line.push("\"role\":\"user\",\"text\":")
+            line.push(json_quote(redact_text(text)))
+        },
+        .Assistant { text, tool_calls } => {
+            line.push("\"role\":\"assistant\",\"text\":")
+            line.push(json_quote(redact_text(text)))
+            line.push(",\"tool_calls\":[")
+            let first = true
+            for tc in move tool_calls {
+                if !first {
+                    line.push(",")
+                }
+                first = false
+                line.push("{\"id\":")
+                line.push(json_quote(tc.id))
+                line.push(",\"name\":")
+                line.push(json_quote(tc.name))
+                line.push(",\"arguments\":")
+                line.push(json_quote(redact_text(tc.arguments)))
+                line.push("}")
+            }
+            line.push("]")
+        },
+        .Tool { call_id, name, content, is_error } => {
+            line.push("\"role\":\"tool\",\"call_id\":")
+            line.push(json_quote(call_id))
+            line.push(",\"name\":")
+            line.push(json_quote(name))
+            line.push(",\"content\":")
+            line.push(json_quote(redact_text(content)))
+            if is_error {
+                line.push(",\"is_error\":true")
+            } else {
+                line.push(",\"is_error\":false")
+            }
+        },
+    }
+    line.push("}")
+    let _ = session_append_line(project_dir, id, line)
+}
+
+/// Append a usage record for cost accounting.
+priv fn session_append_usage(project_dir: str, id: str, usage: Usage) -> () needs { std.sys.Fs } {
+    let line: str = "{\"type\":\"usage\",\"input_tokens\":"
+    std.text.push_u64(mut line, usage.input_tokens)
+    line.push(",\"output_tokens\":")
+    std.text.push_u64(mut line, usage.output_tokens)
+    line.push("}")
+    let _ = session_append_line(project_dir, id, line)
+}
+
+/// Load a session transcript (messages as stored, already masked).
+priv fn session_load(project_dir: str, id: str) -> Vec<Message> needs { std.sys.Fs } {
+    let out: Vec<Message> = []
+    let path = session_path(project_dir, id)
+    let text = fs_read_text_opt(path) ?? ""
+    for line in text.lines() {
+        let c = std.json.Cursor.new(line)
+        let ty = tool_arg_str(line, "type") ?? ""
+        if ty != "message" {
+            continue
+        }
+        let role = tool_arg_str(line, "role") ?? ""
+        if role == "user" {
+            out.push(Message.User { text: tool_arg_str(line, "text") ?? "" })
+        } else if role == "assistant" {
+            let calls: Vec<ToolCall> = []
+            let tc: Option<std.json.Cursor> = match try { c.opt_field("tool_calls")? } {
+                .Ok(v) => v,
+                .Err(std.json.Bad { .. }) => .None,
+            }
+            if tc is .Some(tcc) {
+                let it = tcc
+                loop {
+                    let nxt: Option<std.json.Cursor> = match try { it.next_elem()? } {
+                        .Ok(v) => v,
+                        .Err(std.json.Bad { .. }) => .None,
+                    }
+                    let .Some(el) = nxt else { break }
+                    let id_s = match try { el.opt_str("id")? } {
+                        .Ok(v) => v ?? "",
+                        .Err(std.json.Bad { .. }) => "",
+                    }
+                    let name = match try { el.opt_str("name")? } {
+                        .Ok(v) => v ?? "",
+                        .Err(std.json.Bad { .. }) => "",
+                    }
+                    let args = match try { el.opt_str("arguments")? } {
+                        .Ok(v) => v ?? "",
+                        .Err(std.json.Bad { .. }) => "",
+                    }
+                    calls.push(ToolCall { id: id_s, name, arguments: args })
+                }
+            }
+            out.push(Message.Assistant { text: tool_arg_str(line, "text") ?? "", tool_calls: calls })
+        } else if role == "tool" {
+            let is_error = match try { c.opt_bool("is_error")? } {
+                .Ok(v) => v ?? false,
+                .Err(std.json.Bad { .. }) => false,
+            }
+            out.push(Message.Tool {
+                call_id: tool_arg_str(line, "call_id") ?? "",
+                name: tool_arg_str(line, "name") ?? "",
+                content: tool_arg_str(line, "content") ?? "",
+                is_error,
+            })
+        }
+    }
+    out
+}
+
+/// Saved sessions, newest first.
+priv fn session_list(project_dir: str) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<SessionInfo> = []
+    let dir = session_dir(project_dir)
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) {
+        return out
+    }
+    let opts = walk.Options { roots: [std.path.OsPath.from_str(dir)], hidden: true, no_ignore: true }
+    let w = walk.Walk.new(move opts)
+    loop {
+        let nxt = w.next()
+        let .Some(e) = nxt else { break }
+        if e.kind is .File {
+            let name = e.name.to_str_lossy()
+            if !name.ends_with(".jsonl") {
+                continue
+            }
+            let stem: view str = name[0..name.len() - 6]
+            let id: str = stem.to_owned()
+            let text = fs_read_text_opt(e.path.to_str_lossy()) ?? ""
+            if text.len() == 0 {
+                continue
+            }
+            let mut_model: str = ""
+            let title: str = ""
+            let mut_id: str = id.clone()
+            for line in text.lines() {
+                let c = std.json.Cursor.new(line)
+                let ty = tool_arg_str(line, "type") ?? ""
+                if ty == "header" {
+                    mut_id = tool_arg_str(line, "id") ?? id
+                    mut_model = tool_arg_str(line, "model") ?? ""
+                } else if ty == "message" && title.len() == 0 {
+                    if (tool_arg_str(line, "role") ?? "") == "user" {
+                        let t = tool_arg_str(line, "text") ?? ""
+                        let first = t.lines()
+                        let one: str = if first.len() > 0 { first[0].clone() } else { "" }
+                        if one.len() > 60 {
+                            let head: view str = one[0..60]
+                            title = head.to_owned()
+                        } else {
+                            title = one
+                        }
+                    }
+                }
+                let _ = c
+            }
+            out.push(SessionInfo { id: mut_id, title, model: mut_model })
+        }
+    }
+    // ids embed a fixed-width hex epoch-seconds prefix, so descending id is newest first.
+    out.sort_by { a, b => b.id.cmp(a.id) }
+    out
+}
+
+/// Most recent session id, if any.
+priv fn session_latest(project_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let list = session_list(project_dir)
+    if list.len() == 0 {
+        return .None
+    }
+    .Some(list[0].id.clone())
+}

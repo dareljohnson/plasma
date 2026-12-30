@@ -1,0 +1,83 @@
+namespace plasma
+
+priv fn perm_call(name: str, args: str) -> ToolCall {
+    ToolCall { id: "t", name: name.clone(), arguments: args.clone() }
+}
+
+test "read-only tools are allowed in every mode" {
+    let modes: Vec<PermissionMode> = [.Ask, .AcceptEdits, .Yolo, .Plan]
+    for mode in modes {
+        let g = permission_gate(mode)
+        assert permission_evaluate(g, perm_call("read_file", "{\"path\":\"a.txt\"}")) is .Allow
+        assert permission_evaluate(g, perm_call("glob", "{\"pattern\":\"*\"}")) is .Allow
+        assert permission_evaluate(g, perm_call("grep", "{\"pattern\":\"x\"}")) is .Allow
+        assert permission_evaluate(g, perm_call("web_fetch", "{\"url\":\"https://x\"}")) is .Allow
+        assert permission_evaluate(g, perm_call("ask_user_question", "{}")) is .Allow
+        assert permission_evaluate(g, perm_call("todo_write", "{}")) is .Allow
+        assert permission_evaluate(g, perm_call("memory", "{\"action\":\"list\"}")) is .Allow
+    }
+}
+
+test "ask mode prompts for edits and shell" {
+    let g = permission_gate(.Ask)
+    assert permission_evaluate(g, perm_call("write_file", "{\"path\":\"a.txt\"}")) is .Ask
+    assert permission_evaluate(g, perm_call("edit_file", "{\"path\":\"a.txt\"}")) is .Ask
+    assert permission_evaluate(g, perm_call("run_shell", "{\"command\":\"ls\"}")) is .Ask
+    assert permission_evaluate(g, perm_call("memory", "{\"action\":\"add\",\"scope\":\"project\",\"text\":\"x\"}")) is .Ask
+}
+
+test "accept-edits auto-allows edits but prompts for shell" {
+    let g = permission_gate(.AcceptEdits)
+    assert permission_evaluate(g, perm_call("write_file", "{\"path\":\"a.txt\"}")) is .Allow
+    assert permission_evaluate(g, perm_call("edit_file", "{\"path\":\"a.txt\"}")) is .Allow
+    assert permission_evaluate(g, perm_call("memory", "{\"action\":\"add\",\"scope\":\"project\",\"text\":\"x\"}")) is .Allow
+    assert permission_evaluate(g, perm_call("run_shell", "{\"command\":\"ls\"}")) is .Ask
+}
+
+test "yolo allows everything and plan denies mutations" {
+    let y = permission_gate(.Yolo)
+    assert permission_evaluate(y, perm_call("run_shell", "{\"command\":\"ls\"}")) is .Allow
+    assert permission_evaluate(y, perm_call("write_file", "{\"path\":\"a.txt\"}")) is .Allow
+    let p = permission_gate(.Plan)
+    match permission_evaluate(p, perm_call("write_file", "{\"path\":\"a.txt\"}")) {
+        .Deny { reason } => assert reason.contains("plan mode"),
+        _ => assert false,
+    }
+    match permission_evaluate(p, perm_call("run_shell", "{\"command\":\"ls\"}")) {
+        .Deny { reason } => assert reason.contains("run_shell"),
+        _ => assert false,
+    }
+    match permission_evaluate(p, perm_call("memory", "{\"action\":\"add\",\"scope\":\"project\",\"text\":\"x\"}")) {
+        .Deny { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "allow for session remembers the target only" {
+    let g = permission_gate(.Ask)
+    let c1 = perm_call("write_file", "{\"path\":\"a.txt\"}")
+    assert permission_evaluate(g, c1) is .Ask
+    permission_remember(mut g, c1)
+    assert permission_evaluate(g, c1) is .Allow
+    assert permission_evaluate(g, perm_call("write_file", "{\"path\":\"b.txt\"}")) is .Ask
+    let sh = perm_call("run_shell", "{\"command\":\"make test\"}")
+    permission_remember(mut g, sh)
+    assert permission_evaluate(g, sh) is .Allow
+    assert permission_evaluate(g, perm_call("run_shell", "{\"command\":\"rm -rf build\"}")) is .Ask
+    let m = perm_call("memory", "{\"action\":\"add\",\"scope\":\"project\",\"text\":\"x\"}")
+    permission_remember(mut g, m)
+    assert permission_evaluate(g, m) is .Allow
+    assert permission_evaluate(g, perm_call("memory", "{\"action\":\"remove\",\"scope\":\"project\",\"index\":1}")) is .Allow
+    assert permission_evaluate(g, perm_call("memory", "{\"action\":\"add\",\"scope\":\"global\",\"text\":\"x\"}")) is .Ask
+    assert permission_key(c1) == "write_file:a.txt"
+    assert permission_key(sh) == "run_shell:make test"
+    assert permission_key(m) == "memory:project"
+}
+
+test "turn pre-approvals allow only listed tool names" {
+    let g = permission_gate(.Ask)
+    g.turn_preapproved = ["run_shell"]
+    assert permission_evaluate(g, perm_call("run_shell", "{\"command\":\"ls\"}")) is .Allow
+    assert permission_evaluate(g, perm_call("write_file", "{\"path\":\"a.txt\"}")) is .Ask
+    assert permission_evaluate(g, perm_call("edit_file", "{\"path\":\"a.txt\"}")) is .Ask
+}
