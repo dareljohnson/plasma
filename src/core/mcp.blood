@@ -442,6 +442,24 @@ pub fn mcp_manager_call(mgr: McpManager, full_name: str, arguments_json: str) ->
     }
 }
 
+/// Forget a configured server and its discovered tools.
+pub fn mcp_manager_remove(mut mgr: McpManager, name: str) {
+    let keep_s: Vec<McpServerSpec> = []
+    for s in mgr.servers {
+        if s.name != name {
+            keep_s.push(s.clone())
+        }
+    }
+    mgr.servers = keep_s
+    let keep_c: Vec<McpCatalog> = []
+    for c in mgr.catalogs {
+        if c.name != name {
+            keep_c.push(c.clone())
+        }
+    }
+    mgr.catalogs = keep_c
+}
+
 /// One-shot sessions keep no children alive; clear the catalog state.
 pub fn mcp_manager_shutdown(mut mgr: McpManager) {
     mgr.catalogs.clear()

@@ -33,7 +33,7 @@ test "tui renders transcript, input line and status bar" {
 }
 
 test "tui key handling edits the input and submits commands; mode switching works" {
-    provide { std.sys.Host } {
+    provide { http.Client.Host, http.tls.Live } {
         let t = std.r#test.TempDir.with_prefix("plasma_tui")?
         defer std.r#test.TempDir.close_quiet(move t)
         let ws = std.r#test.TempDir.path(t)
@@ -62,6 +62,52 @@ test "tui key handling edits the input and submits commands; mode switching work
         tui_command(mut state, mut rt, "/mode yolo".clone())
         assert rt.settings.permission_mode is .Yolo
         assert state.mode == "yolo"
+        // configuration commands persist to .plasma/config.toml
+        let cfg_path = join_path(join_path(ws.clone(), ".plasma".clone()), "config.toml".clone())
+        let cfg1 = match fs_read_text_opt(cfg_path.clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert cfg1.contains("permission_mode = \"yolo\"")
+        tui_command(mut state, mut rt, "/model gpt-x".clone())
+        assert rt.model == "gpt-x"
+        assert state.model == "gpt-x"
+        let cfg2 = match fs_read_text_opt(cfg_path.clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert cfg2.contains("model = \"gpt-x\"")
+        tui_command(mut state, mut rt, "/endpoint anthropic".clone())
+        assert rt.settings.endpoint_name == "anthropic"
+        assert state.endpoint == "anthropic"
+        let cfg3 = match fs_read_text_opt(cfg_path.clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert cfg3.contains("endpoint = \"anthropic\"")
+        tui_command(mut state, mut rt, "/key sk-secret-123".clone())
+        assert rt.settings.api_key is .Some("sk-secret-123")
+        let all: str = ""
+        for l in state.lines {
+            all.push(l.clone())
+            all.push("\n")
+        }
+        assert !all.contains("sk-secret-123")
+        tui_command(mut state, mut rt, "/mcp add demo node missing-server.js".clone())
+        assert rt.mcp.servers.len() == 1
+        let cfg4 = match fs_read_text_opt(cfg_path.clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert cfg4.contains("[[mcp]]")
+        assert cfg4.contains("name = \"demo\"")
+        tui_command(mut state, mut rt, "/mcp remove demo".clone())
+        assert rt.mcp.servers.len() == 0
+        let cfg5 = match fs_read_text_opt(cfg_path.clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert !cfg5.contains("demo")
         for ch in "/quit".chars() {
             let _ = tui_key_step(mut state, tui_key(ch))
         }

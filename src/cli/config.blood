@@ -292,3 +292,66 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
         global_dir: config_global_dir(env),
     }
 }
+
+/// Settings for the interactive TUI: full resolution when the configuration is complete, otherwise
+/// defaults chosen from the environment (endpoint, key when present, empty model) so the TUI can
+/// start and the user configures everything from inside it.
+pub fn config_resolve_interactive(move cli: CliOptions, env: std.sys.EnvMap, project_text: Option<str>, global_text: Option<str>, cwd: str) -> Settings {
+    let outcome: Result<Settings, ConfigError> = try { config_resolve(move cli, env, project_text, global_text, cwd.clone())? }
+    match outcome {
+        .Ok(s) => s,
+        .Err(_) => config_interactive_defaults(env, cwd),
+    }
+}
+
+priv fn config_interactive_defaults(env: std.sys.EnvMap, cwd: str) -> Settings {
+    let ep: Endpoint = if config_env_str(env, "OLLAMA_HOST") is .Some(_) {
+        Endpoint { name: "ollama".clone(), kind: .OpenAi, base_url: config_ollama_base(config_env_str(env, "OLLAMA_HOST") ?? ""), key_env: "OLLAMA_API_KEY".clone(), key_required: false, model: "".clone(), auto_model: true, is_builtin: true }
+    } else if config_env_str(env, "ANTHROPIC_API_KEY") is .Some(_) {
+        Endpoint { name: "anthropic".clone(), kind: .Anthropic, base_url: "https://api.anthropic.com".clone(), key_env: "ANTHROPIC_API_KEY".clone(), key_required: true, model: "claude-sonnet-5-6".clone(), auto_model: false, is_builtin: true }
+    } else {
+        Endpoint { name: "openai".clone(), kind: .OpenAi, base_url: config_env_str(env, "OPENAI_BASE_URL") ?? "https://api.openai.com/v1".clone(), key_env: "OPENAI_API_KEY".clone(), key_required: true, model: "".clone(), auto_model: false, is_builtin: true }
+    }
+    let api_key: Option<str> = if ep.key_env.len() > 0 { config_env_str(env, ep.key_env.clone()) } else { .None }
+    Settings {
+        endpoint_name: ep.name.clone(),
+        kind: ep.kind,
+        base_url: ep.base_url.clone(),
+        key_env: ep.key_env.clone(),
+        api_key,
+        model: ep.model.clone(),
+        auto_model: ep.auto_model,
+        permission_mode: .Ask,
+        max_turns: 40,
+        context_window: 128_000,
+        output_format: .Text,
+        cwd: cwd.clone(),
+        print: .None,
+        resume: .None,
+        command: [],
+        project_dir: join_path(cwd.clone(), ".plasma"),
+        global_dir: config_global_dir(env),
+    }
+}
+
+/// Re-target resolved `settings` to endpoint `name` (built-in or `[endpoints.<name>]`), keeping the
+/// current model when the endpoint does not pin one, and reading the endpoint's key from the env.
+pub fn config_switch_endpoint(settings: Settings, name: str, project_text: Option<str>, global_text: Option<str>, env: std.sys.EnvMap) -> Settings fails { ConfigError } {
+    let project_custom = parse_custom_endpoints(project_text ?? "")?
+    let global_custom = parse_custom_endpoints(global_text ?? "")?
+    let all = merge_endpoints(project_custom, global_custom)
+    let .Some(ep) = find_endpoint(all, name.clone()) else {
+        fail ConfigError { message: "unknown endpoint '$name'" }
+    }
+    let out = settings.clone()
+    out.endpoint_name = ep.name.clone()
+    out.kind = ep.kind
+    out.base_url = ep.base_url.clone()
+    out.key_env = ep.key_env.clone()
+    out.api_key = if ep.key_env.len() > 0 { config_env_str(env, ep.key_env.clone()) } else { .None }
+    out.auto_model = ep.auto_model
+    if ep.model.len() > 0 {
+        out.model = ep.model.clone()
+    }
+    out
+}
