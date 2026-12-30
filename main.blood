@@ -111,6 +111,27 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
             std.sys.Stdio.eprintln("usage: plasma skills list | plasma skills install <dir|blood> [--force]")
             return 2
         }
+        if options.command[0] == "mcp" {
+            if options.command.len() >= 2 && options.command[1] == "list" {
+                let mcp = mcp_manager_new()
+                let project_dir = join_path(cwd.clone(), ".plasma")
+                let servers = mcp_servers_load(project_dir, config_global_dir(env))
+                for s in servers {
+                    mcp_manager_connect(mut mcp, s.clone())
+                }
+                std.sys.Stdio.write_out(mcp_manager_status_text(mcp))?
+                for spec in mcp_manager_specs(mcp) {
+                    let line: str = "  tool "
+                    line.push(spec.name)
+                    line.push("\n")
+                    std.sys.Stdio.write_out(line)?
+                }
+                mcp_manager_shutdown(mut mcp)
+                return 0
+            }
+            std.sys.Stdio.eprintln("usage: plasma mcp list")
+            return 2
+        }
         std.sys.Stdio.eprintln("plasma: unknown command '${options.command[0]}' (try: plasma endpoints, plasma update)")
         return 2
     }
