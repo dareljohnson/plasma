@@ -1,0 +1,77 @@
+name: close-on-release
+
+# When a gated release is published (release.yml, after reviewer approval), close the issues,
+# user stories and features that belong to that release:
+#   1. every issue a grouped PR closes (closingIssuesReferences of the PRs in release-manifest.json)
+#   2. every open issue in the milestone named like the release tag (milestone "vX.Y.Z" for tag vX.Y.Z)
+# Each closed issue gets a comment linking the release; the milestone is closed afterwards.
+# A merged PR alone closes nothing; only publishing a release does.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  close-issues:
+    name: close the release's issues and milestone
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Close issues and milestone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+        run: |
+          set -euo pipefail
+          closed=""
+          close_issue() {
+            local n="$1" why="$2"
+            [ -z "$n" ] && return 0
+            case " $closed " in *" $n "*) return 0 ;; esac
+            local state
+            state=$(gh issue view "$n" --repo "$REPO" --json state --jq .state)
+            if [ "$state" = "OPEN" ]; then
+              gh issue close "$n" --repo "$REPO" --reason completed \
+                --comment "Released in ${TAG}: ${RELEASE_URL} (${why})."
+              echo "closed #$n ($why)"
+            else
+              echo "#$n already $state"
+            fi
+            closed="$closed $n"
+          }
+
+          # 1) Issues that the PRs grouped into this release close.
+          dir="$(mktemp -d)"
+          gh release download "$TAG" --repo "$REPO" --pattern release-manifest.json --dir "$dir" || true
+          if [ -f "$dir/release-manifest.json" ]; then
+            for n in $(jq -r '.pull_requests[].number' "$dir/release-manifest.json"); do
+              for issue in $(gh pr view "$n" --repo "$REPO" --json closingIssuesReferences \
+                               --jq '.closingIssuesReferences[].number' 2>/dev/null || true); do
+                close_issue "$issue" "closed by PR #$n"
+              done
+            done
+          else
+            echo "note: release $TAG has no release-manifest.json; using the milestone only"
+          fi
+
+          # 2) Open issues in the milestone named like the release tag (vX.Y.Z).
+          ms=$(gh api "repos/$REPO/milestones?state=open&per_page=100" \
+                 --jq --arg tag "$TAG" '.[] | select(.title == $tag) | .number' | head -n1 || true)
+          if [ -n "$ms" ]; then
+            for issue in $(gh api "repos/$REPO/issues?state=open&milestone=$ms&per_page=100" --paginate \
+                             --jq '.[] | select(.pull_request == null) | .number'); do
+              close_issue "$issue" "in milestone $TAG"
+            done
+            gh api --method PATCH "repos/$REPO/milestones/$ms" -f state=closed \
+              --jq '"milestone #\(.number) \(.title) closed"'
+          else
+            echo "note: no open milestone named $TAG"
+          fi
+
+          echo "release $TAG done; closed issues:${closed:- none}"
