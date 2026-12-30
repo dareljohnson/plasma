@@ -1,0 +1,77 @@
+namespace plasma
+
+test "masks api keys tokens jwts bearer and pem blocks" {
+    let k = redact_text("use sk-abc1234567890 here")
+    assert k.contains("[REDACTED:SECRET]")
+    assert !k.contains("sk-abc1234567890")
+    let g = redact_text("token ghp_ABCDEF1234567890 end")
+    assert !g.contains("ghp_ABCDEF")
+    let a = redact_text("aws AKIAIOSFODNN7EXAMPLE")
+    assert !a.contains("AKIAIOSFODNN7EXAMPLE")
+    let jwt = redact_text("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123 done")
+    assert !jwt.contains("eyJhbGci")
+    assert jwt.contains("[REDACTED:SECRET]")
+    let bearer = redact_text("header Bearer abcdef123456")
+    assert bearer == "header Bearer [REDACTED:SECRET]"
+    let auth = redact_text("Authorization: Basic dXNlcjpwYXNz\nnext line")
+    assert !auth.contains("dXNlcjpwYXNz")
+    assert auth.contains("next line")
+    let pem = redact_text("before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nafter")
+    assert pem.contains("[REDACTED:SECRET]")
+    assert !pem.contains("MIIEowIBAAKCAQEA")
+    assert pem.contains("before")
+    assert pem.contains("after")
+}
+
+test "masks password assignments and authorization headers" {
+    let p = redact_text("login with password=hunter2 please")
+    assert !p.contains("hunter2")
+    assert p.contains("password=[REDACTED:SECRET]")
+    let q = redact_text("{\"api_key\": \"sk_live_value123\"}")
+    assert !q.contains("sk_live_value123")
+    let r = redact_text("client_secret: topsecret99")
+    assert !r.contains("topsecret99")
+    let c = redact_text("config pwd=abc123 token=zzz999")
+    assert !c.contains("abc123")
+    assert !c.contains("zzz999")
+    let plain = redact_text("the token is long")
+    assert plain == "the token is long"
+}
+
+test "masks emails phones luhn cards and ssn" {
+    let e = redact_text("mail ada@example.com today")
+    assert e == "mail [REDACTED:EMAIL] today"
+    let c = redact_text("card 4111 1111 1111 1111 charged")
+    assert !c.contains("4111")
+    assert c.contains("[REDACTED:PII]")
+    let not_luhn = redact_text("number 4111 1111 1111 1112")
+    assert not_luhn.contains("4111 1111 1111 1112")
+    let ssn = redact_text("ssn 123-45-6789 here")
+    assert ssn == "ssn [REDACTED:PII] here"
+    let phone = redact_text("call 555-123-4567 now")
+    assert phone == "call [REDACTED:PII] now"
+    let plus = redact_text("call +1 555 123 4567 now")
+    assert plus == "call [REDACTED:PII] now"
+}
+
+test "leaves ordinary text unchanged and is idempotent" {
+    let plain = "Hello, world. Build 2026-12-29 finished in 1.2.3 seconds with 42 tests."
+    assert redact_text(plain) == plain
+    let once = redact_text("mail ada@example.com password=hunter2 sk-abc1234567890")
+    assert redact_text(once) == once
+    assert once.contains("[REDACTED:EMAIL]")
+    assert once.contains("password=[REDACTED:SECRET]")
+}
+
+test "sensitive paths are recognised" {
+    assert is_sensitive_path(".env")
+    assert is_sensitive_path("config/.env.local")
+    assert is_sensitive_path("certs/server.pem")
+    assert is_sensitive_path("keys/app.key")
+    assert is_sensitive_path("C:\\Users\\x\\.ssh\\id_rsa")
+    assert is_sensitive_path("home/.aws/credentials")
+    assert is_sensitive_path("secrets.json")
+    assert !is_sensitive_path("src/main.blood")
+    assert !is_sensitive_path("README.md")
+    assert !is_sensitive_path("environment.md")
+}

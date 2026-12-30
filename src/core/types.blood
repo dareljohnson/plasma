@@ -1,0 +1,143 @@
+namespace plasma
+
+/// Wire protocol used to talk to the model.
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    Anthropic
+    OpenAi
+    Fake
+}
+
+/// How tool calls that change state are authorised.
+@derive(Copy, Eq, Show)
+pub enum PermissionMode {
+    Ask
+    AcceptEdits
+    Yolo
+    Plan
+}
+
+/// Output format of print mode (`-p`).
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Text
+    Json
+}
+
+pub fn ProviderKind.name(k: ProviderKind) -> str {
+    match k {
+        .Anthropic => "anthropic",
+        .OpenAi => "openai",
+        .Fake => "fake",
+    }
+}
+
+pub fn ProviderKind.parse(s: str) -> Option<ProviderKind> {
+    if s == "anthropic" {
+        .Some(.Anthropic)
+    } else if s == "openai" {
+        .Some(.OpenAi)
+    } else if s == "fake" {
+        .Some(.Fake)
+    } else {
+        .None
+    }
+}
+
+pub fn PermissionMode.parse(s: str) -> Option<PermissionMode> {
+    if s == "ask" {
+        .Some(.Ask)
+    } else if s == "accept-edits" {
+        .Some(.AcceptEdits)
+    } else if s == "yolo" {
+        .Some(.Yolo)
+    } else if s == "plan" {
+        .Some(.Plan)
+    } else {
+        .None
+    }
+}
+
+pub fn OutputFormat.parse(s: str) -> Option<OutputFormat> {
+    if s == "text" {
+        .Some(.Text)
+    } else if s == "json" {
+        .Some(.Json)
+    } else {
+        .None
+    }
+}
+
+/// One tool call requested by the model. `arguments` is a JSON object as text.
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+/// A tool definition shown to the model. `parameters_json` is a JSON Schema object.
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub parameters_json: str
+}
+
+/// One transcript entry (the system prompt is separate).
+pub enum Message {
+    User { text: str }
+    Assistant { text: str, tool_calls: Vec<ToolCall> }
+    Tool { call_id: str, name: str, content: str, is_error: bool }
+}
+
+/// Why the model stopped.
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    EndTurn
+    ToolUse
+    MaxTokens
+    StopSequence
+    Refused
+    Cancelled
+    Other
+}
+
+/// Token usage of one or more model calls.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+}
+
+priv fn usage_zero() -> Usage {
+    Usage { input_tokens: 0, output_tokens: 0 }
+}
+
+priv fn usage_add(a: Usage, b: Usage) -> Usage {
+    Usage { input_tokens: a.input_tokens + b.input_tokens, output_tokens: a.output_tokens + b.output_tokens }
+}
+
+/// Everything a provider needs for one model call.
+pub struct ChatRequest {
+    pub model: str
+    pub system: str
+    pub messages: Vec<Message>
+    pub tools: Vec<ToolSpec>
+    pub max_tokens: u64
+}
+
+/// What one model call produced.
+pub struct TurnResult {
+    pub text: str
+    pub tool_calls: Vec<ToolCall>
+    pub stop_reason: StopReason
+    pub usage: Usage
+}
+
+/// A provider or transport failure with a user-facing message.
+@derive(Show)
+pub struct ProviderError {
+    pub message: str
+    pub status: u16 = 0
+    pub retryable: bool = false
+    pub retry_after_ms: u64 = 0
+}

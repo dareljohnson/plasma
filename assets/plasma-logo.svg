@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Plasma logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#150C33"/>
+      <stop offset="1" stop-color="#06060F"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#FF2E9A" stop-opacity="0.55"/>
+      <stop offset="0.55" stop-color="#8B5CF6" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="plasma" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#FF3DA6"/>
+      <stop offset="0.42" stop-color="#B15CFF"/>
+      <stop offset="0.76" stop-color="#5B8CFF"/>
+      <stop offset="1" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22D3EE" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#B15CFF" stop-opacity="0.15"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="2.5"/>
+    </filter>
+    <clipPath id="tile"><rect x="4" y="4" width="248" height="248" rx="56"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="256" height="256" fill="url(#bg)"/>
+    <circle cx="128" cy="132" r="104" fill="url(#halo)"/>
+    <g fill="none" stroke="url(#ring)" stroke-width="3">
+      <ellipse cx="128" cy="128" rx="108" ry="38" transform="rotate(-32 128 128)" opacity="0.55"/>
+      <ellipse cx="128" cy="128" rx="108" ry="38" transform="rotate(32 128 128)" opacity="0.4" stroke-dasharray="150 40 60 40"/>
+    </g>
+    <path d="M92 208 L92 124 L110 112 L84 98 L92 84 L92 52 L134 52 C178 52 178 128 134 128 L92 128"
+          fill="none" stroke="url(#plasma)" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"
+          opacity="0.75" filter="url(#glow)"/>
+    <path d="M92 208 L92 124 L110 112 L84 98 L92 84 L92 52 L134 52 C178 52 178 128 134 128 L92 128"
+          fill="none" stroke="url(#plasma)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M92 208 L92 124 L110 112 L84 98 L92 84 L92 52 L134 52 C178 52 178 128 134 128 L92 128"
+          fill="none" stroke="#FFF1FA" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"
+          opacity="0.92" filter="url(#soft)"/>
+    <g fill="#9BF3FF">
+      <path d="M204 62 l3.5 8.5 L216 74 l-8.5 3.5 L204 86 l-3.5 -8.5 L192 74 l8.5 -3.5 Z" filter="url(#soft)"/>
+      <circle cx="204" cy="74" r="2.6"/>
+    </g>
+    <g fill="#FF7AC6">
+      <path d="M50 176 l2.6 6.4 L59 185 l-6.4 2.6 L50 194 l-2.6 -6.4 L41 185 l6.4 -2.6 Z" filter="url(#soft)"/>
+      <circle cx="50" cy="185" r="2"/>
+    </g>
+  </g>
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="none" stroke="#B15CFF" stroke-opacity="0.35" stroke-width="2"/>
+</svg>

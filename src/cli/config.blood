@@ -1,0 +1,235 @@
+namespace plasma
+
+/// Raw CLI options captured by `main` before resolution.
+pub struct CliOptions {
+    pub print: Option<str>
+    pub command: Vec<str>
+    pub endpoint: Option<str>
+    pub provider: Option<str>
+    pub model: Option<str>
+    pub base_url: Option<str>
+    pub permission_mode: Option<str>
+    pub resume: Option<str>
+    pub output_format: Option<str>
+    pub max_turns: Option<u64>
+}
+
+/// A parsed config document (`.plasma/config.toml` or the global config).
+pub struct ConfigDoc {
+    endpoint: Option<str>
+    provider: Option<str>
+    model: Option<str>
+    base_url: Option<str>
+    permission_mode: Option<str>
+    max_turns: Option<u64>
+    context_window: Option<u64>
+}
+
+/// Fully resolved settings for one Plasma run. `api_key` is never rendered.
+pub struct Settings {
+    pub endpoint_name: str
+    pub kind: ProviderKind
+    pub base_url: str
+    pub key_env: str
+    pub api_key: Option<str>
+    pub model: str
+    pub auto_model: bool
+    pub permission_mode: PermissionMode
+    pub max_turns: u64
+    pub context_window: u64
+    pub output_format: OutputFormat
+    pub cwd: str
+    pub print: Option<str>
+    pub resume: Option<str>
+    pub command: Vec<str>
+    pub project_dir: str
+    pub global_dir: str
+}
+
+/// Join two path segments using the host's separator rules.
+pub fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn config_doc_empty() -> ConfigDoc {
+    ConfigDoc {
+        endpoint: .None,
+        provider: .None,
+        model: .None,
+        base_url: .None,
+        permission_mode: .None,
+        max_turns: .None,
+        context_window: .None,
+    }
+}
+
+priv fn config_doc_int_u64(doc: toml.Value, key: str) -> Option<u64> {
+    if doc.get_int(key) is .Some(v) {
+        if v > 0 {
+            return .Some(v.to_u64())
+        }
+    }
+    .None
+}
+
+pub fn config_load_doc(text: str) -> ConfigDoc fails { ConfigError } {
+    if text.trim().len() == 0 {
+        return config_doc_empty()
+    }
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { msg, .. } => fail ConfigError { message: "invalid config TOML: $msg" },
+    }
+    ConfigDoc {
+        endpoint: doc.get_str("endpoint"),
+        provider: doc.get_str("provider"),
+        model: doc.get_str("model"),
+        base_url: doc.get_str("base_url"),
+        permission_mode: doc.get_str("permission_mode"),
+        max_turns: config_doc_int_u64(doc, "max_turns"),
+        context_window: config_doc_int_u64(doc, "context_window"),
+    }
+}
+
+priv fn config_env_str(env: std.sys.EnvMap, name: str) -> Option<str> {
+    if env.get(name) is .Some(v) {
+        if v.len() > 0 {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn config_env_u64(env: std.sys.EnvMap, name: str) -> Option<u64> fails { ConfigError } {
+    if config_env_str(env, name) is .Some(s) {
+        let n = std.num.parse_u64(s.trim()) ?? 0
+        if n == 0 {
+            fail ConfigError { message: "$name must be a positive integer" }
+        }
+        return .Some(n)
+    }
+    .None
+}
+
+/// Directory holding the per-user config and memory (`%APPDATA%\plasma` or `~/.config/plasma`).
+pub fn config_global_dir(env: std.sys.EnvMap) -> str {
+    if std.os.windows() {
+        if config_env_str(env, "APPDATA") is .Some(base) {
+            return join_path(base, "plasma")
+        }
+        let profile = config_env_str(env, "USERPROFILE") ?? "."
+        return join_path(join_path(join_path(profile, "AppData"), "Roaming"), "plasma")
+    }
+    if config_env_str(env, "XDG_CONFIG_HOME") is .Some(xdg) {
+        return join_path(xdg, "plasma")
+    }
+    let home = config_env_str(env, "HOME") ?? "."
+    join_path(join_path(home, ".config"), "plasma")
+}
+
+priv fn config_read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false {
+        return .Some(std.sys.Fs.read_text(path) ?? "")
+    }
+    .None
+}
+
+pub fn config_read_project(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    config_read_optional(join_path(join_path(cwd, ".plasma"), "config.toml"))
+}
+
+pub fn config_read_global(env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    config_read_optional(join_path(config_global_dir(env), "config.toml"))
+}
+
+/// Render the endpoint table for `plasma endpoints`. Never includes secret values.
+pub fn config_endpoints_listing(project_text: Option<str>, global_text: Option<str>) -> str fails { ConfigError } {
+    let project_custom = parse_custom_endpoints(project_text.clone() ?? "")?
+    let global_custom = parse_custom_endpoints(global_text.clone() ?? "")?
+    let all = merge_endpoints(project_custom, global_custom)
+    let out: str = "Endpoints (select with --endpoint NAME or PLASMA_ENDPOINT):\n"
+    for e in all {
+        out.push("  ")
+        out.push(format_endpoint(e))
+        out.push("\n")
+    }
+    out
+}
+
+/// Resolve settings: flags > environment > project config > global config > defaults.
+pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: Option<str>, global_text: Option<str>, cwd: str) -> Settings fails { ConfigError } {
+    let project_custom = parse_custom_endpoints(project_text.clone() ?? "")?
+    let global_custom = parse_custom_endpoints(global_text.clone() ?? "")?
+    let all = merge_endpoints(project_custom, global_custom)
+    let project = match project_text {
+        .Some(t) => config_load_doc(t)?,
+        .None => config_doc_empty(),
+    }
+    let global = match global_text {
+        .Some(t) => config_load_doc(t)?,
+        .None => config_doc_empty(),
+    }
+
+    let inferred: str = if config_env_str(env, "ANTHROPIC_API_KEY") is .Some(_) { "anthropic" } else { "openai" }
+    let endpoint_name: str = or_opt(cli.endpoint, or_opt(config_env_str(env, "PLASMA_ENDPOINT"), or_opt(project.endpoint, global.endpoint))) ?? inferred
+    let .Some(ep) = find_endpoint(all, endpoint_name) else {
+        fail ConfigError { message: "unknown endpoint '$endpoint_name'; known endpoints: ${endpoint_names(all)}" }
+    }
+
+    let kind: ProviderKind = match or_opt(cli.provider, or_opt(config_env_str(env, "PLASMA_PROVIDER"), or_opt(project.provider, global.provider))) {
+        .Some(s) => match ProviderKind.parse(s.trim()) {
+            .Some(k) => k,
+            .None => fail ConfigError { message: "unknown provider '$s'; use anthropic, openai or fake" },
+        },
+        .None => ep.kind,
+    }
+
+    let base_url: str = or_opt(cli.base_url, or_opt(config_env_str(env, "PLASMA_BASE_URL"), or_opt(project.base_url, global.base_url))) ?? ep.base_url
+    let model: str = or_opt(cli.model, or_opt(config_env_str(env, "PLASMA_MODEL"), or_opt(project.model, global.model))) ?? ep.model
+    if model == "" && kind is .Fake {
+        model = "fake"
+    }
+    if model == "" && !(kind is .Fake) && !ep.auto_model {
+        fail ConfigError { message: "no model configured: pass --model or set PLASMA_MODEL" }
+    }
+
+    let key_env: str = ep.key_env.clone()
+    let api_key: Option<str> = if key_env == "" { .None } else { config_env_str(env, key_env) }
+    if !(kind is .Fake) && ep.key_required && api_key.is_none() {
+        fail ConfigError { message: "missing API key: set $$${key_env}" }
+    }
+
+    let mode_s: str = or_opt(cli.permission_mode, or_opt(config_env_str(env, "PLASMA_PERMISSION_MODE"), or_opt(project.permission_mode, global.permission_mode))) ?? "ask"
+    let permission_mode: PermissionMode = match PermissionMode.parse(mode_s.trim()) {
+        .Some(m) => m,
+        .None => fail ConfigError { message: "unknown permission mode '$mode_s'; use ask, accept-edits, yolo or plan" },
+    }
+
+    let max_turns: u64 = or_opt(cli.max_turns, or_opt(config_env_u64(env, "PLASMA_MAX_TURNS")?, or_opt(project.max_turns, global.max_turns))) ?? 40
+    let context_window: u64 = or_opt(config_env_u64(env, "PLASMA_CONTEXT_WINDOW")?, or_opt(project.context_window, global.context_window)) ?? 128_000
+
+    let fmt_s: str = cli.output_format ?? "text"
+    let output_format: OutputFormat = match OutputFormat.parse(fmt_s.trim()) {
+        .Some(f) => f,
+        .None => fail ConfigError { message: "unknown output format '$fmt_s'; use text or json" },
+    }
+
+    Settings {
+        endpoint_name,
+        kind,
+        base_url,
+        key_env,
+        api_key,
+        model,
+        auto_model: ep.auto_model,
+        permission_mode,
+        max_turns,
+        context_window,
+        output_format,
+        cwd: cwd.clone(),
+        print: cli.print,
+        resume: cli.resume,
+        command: cli.command,
+        project_dir: join_path(cwd, ".plasma"),
+        global_dir: config_global_dir(env),
+    }
+}

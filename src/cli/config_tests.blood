@@ -1,0 +1,171 @@
+namespace plasma
+
+priv fn test_env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs)?
+}
+
+priv fn no_cli() -> CliOptions {
+    CliOptions {
+        print: .None,
+        command: [],
+        endpoint: .None,
+        provider: .None,
+        model: .None,
+        base_url: .None,
+        permission_mode: .None,
+        resume: .None,
+        output_format: .None,
+        max_turns: .None,
+    }
+}
+
+test "prefers flag over env over project over global" {
+    let env = test_env([
+        ("PLASMA_MODEL", "env-model"),
+        ("OPENAI_API_KEY", "sk-test-12345678"),
+        ("PLASMA_ENDPOINT", "ollama"),
+    ])?
+    let project = "endpoint = \"kindi\"\nmodel = \"project-model\"\npermission_mode = \"yolo\"\n"
+    let global = "model = \"global-model\"\nmax_turns = 7\n"
+    let cli = CliOptions { model: .Some("flag-model"), ..no_cli() }
+    let s = config_resolve(cli, env, .Some(project), .Some(global), "C:/ws")?
+    assert s.model == "flag-model"
+    assert s.endpoint_name == "ollama"
+    assert s.kind is .OpenAi
+    assert s.base_url == "http://127.0.0.1:11434/v1"
+    assert s.permission_mode is .Yolo
+    assert s.max_turns == 7
+}
+
+test "infers openai from OPENAI_API_KEY and requires a model" {
+    let env = test_env([("OPENAI_API_KEY", "sk-test-12345678")])?
+    let r = try { config_resolve(no_cli(), env, .None, .None, "C:/ws")? }
+    match move r {
+        .Err(e) => assert e.message.contains("PLASMA_MODEL"),
+        .Ok(_) => assert false,
+    }
+    let env2 = test_env([("OPENAI_API_KEY", "sk-test-12345678"), ("PLASMA_MODEL", "gpt-x")])?
+    let s = config_resolve(no_cli(), env2, .None, .None, "C:/ws")?
+    assert s.endpoint_name == "openai"
+    assert s.base_url == "https://api.openai.com/v1"
+    assert s.model == "gpt-x"
+    assert s.api_key == .Some("sk-test-12345678")
+}
+
+test "infers anthropic when ANTHROPIC_API_KEY is set" {
+    let env = test_env([("ANTHROPIC_API_KEY", "sk-ant-test-123")])?
+    let s = config_resolve(no_cli(), env, .None, .None, "C:/ws")?
+    assert s.endpoint_name == "anthropic"
+    assert s.kind is .Anthropic
+    assert s.model == "claude-sonnet-5-6"
+    assert s.base_url == "https://api.anthropic.com"
+}
+
+test "missing key names the env var to set" {
+    let env = test_env([])?
+    let cli = CliOptions { model: .Some("m"), ..no_cli() }
+    let r = try { config_resolve(cli, env, .None, .None, "C:/ws")? }
+    match move r {
+        .Err(e) => {
+            assert e.message.contains("missing API key")
+            assert e.message.contains("OPENAI_API_KEY")
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "fake provider needs no key and no model" {
+    let env = test_env([])?
+    let cli = CliOptions { provider: .Some("fake"), ..no_cli() }
+    let s = config_resolve(cli, env, .None, .None, "C:/ws")?
+    assert s.kind is .Fake
+    assert s.model == "fake"
+    assert s.api_key.is_none()
+}
+
+test "secrets stay in api_key and never leak into other settings fields" {
+    let env = test_env([("OPENAI_API_KEY", "sk-super-secret-123")])?
+    let cli = CliOptions { model: .Some("m"), ..no_cli() }
+    let s = config_resolve(cli, env, .None, .None, "C:/ws")?
+    assert s.api_key == .Some("sk-super-secret-123")
+    assert s.endpoint_name == "openai"
+    assert s.permission_mode is .Ask
+    assert !s.endpoint_name.contains("sk-super-secret-123")
+    assert !s.base_url.contains("sk-super-secret-123")
+    assert !s.model.contains("sk-super-secret-123")
+    assert !s.key_env.contains("sk-super-secret-123")
+    assert !s.cwd.contains("sk-super-secret-123")
+    // The production endpoint listing names the env var only, never the value.
+    let listing = config_endpoints_listing(.None, .None)?
+    assert listing.contains("$$OPENAI_API_KEY")
+    assert !listing.contains("sk-super-secret-123")
+}
+
+test "project config sets endpoint, mode, limits and a custom endpoint" {
+    let env = test_env([])?
+    let project = "endpoint = \"local\"\npermission_mode = \"accept-edits\"\nmax_turns = 3\ncontext_window = 64000\n\n[endpoints.local]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9999/v1\"\nmodel = \"local-model\"\n"
+    let s = config_resolve(no_cli(), env, .Some(project), .None, "C:/ws")?
+    assert s.endpoint_name == "local"
+    assert s.kind is .OpenAi
+    assert s.base_url == "http://127.0.0.1:9999/v1"
+    assert s.model == "local-model"
+    assert s.permission_mode is .AcceptEdits
+    assert s.max_turns == 3
+    assert s.context_window == 64000
+    assert s.api_key.is_none()
+}
+
+test "env selects endpoint, provider and base url over config files" {
+    let env = test_env([("PLASMA_ENDPOINT", "openrouter"), ("OPENROUTER_API_KEY", "or-key-12345"), ("PLASMA_MODEL", "m"), ("PLASMA_PERMISSION_MODE", "plan")])?
+    let cli = CliOptions { base_url: .Some("http://127.0.0.1:7000/v1"), ..no_cli() }
+    let s = config_resolve(cli, env, .None, .None, "C:/ws")?
+    assert s.endpoint_name == "openrouter"
+    assert s.base_url == "http://127.0.0.1:7000/v1"
+    assert s.permission_mode is .Plan
+    assert s.key_env == "OPENROUTER_API_KEY"
+}
+
+test "invalid endpoint, mode and provider are reported" {
+    let env = test_env([])?
+    let bad_ep = "endpoint = \"nope\"\n"
+    let r1 = try { config_resolve(no_cli(), env, .Some(bad_ep), .None, "C:/ws")? }
+    match move r1 {
+        .Err(e) => {
+            assert e.message.contains("unknown endpoint")
+            assert e.message.contains("openai")
+            assert e.message.contains("kindi")
+        },
+        .Ok(_) => assert false,
+    }
+    let env2 = test_env([("OPENAI_API_KEY", "sk-test-12345678"), ("PLASMA_MODEL", "m")])?
+    let bad_mode = "permission_mode = \"sometimes\"\n"
+    let r2 = try { config_resolve(no_cli(), env2, .Some(bad_mode), .None, "C:/ws")? }
+    match move r2 {
+        .Err(e) => assert e.message.contains("unknown permission mode"),
+        .Ok(_) => assert false,
+    }
+    let env3 = test_env([("OPENAI_API_KEY", "sk-test-12345678"), ("PLASMA_MODEL", "m"), ("PLASMA_PROVIDER", "carrier-pigeon")])?
+    let r3 = try { config_resolve(no_cli(), env3, .None, .None, "C:/ws")? }
+    match move r3 {
+        .Err(e) => assert e.message.contains("unknown provider"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "malformed project config is reported" {
+    let env = test_env([])?
+    let r = try { config_resolve(no_cli(), env, .Some("endpoint = "), .None, "C:/ws")? }
+    match move r {
+        .Err(e) => assert e.message.contains("invalid TOML"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "env max turns must be a positive integer" {
+    let env = test_env([("OPENAI_API_KEY", "sk-test-12345678"), ("PLASMA_MODEL", "m"), ("PLASMA_MAX_TURNS", "zero")])?
+    let r = try { config_resolve(no_cli(), env, .None, .None, "C:/ws")? }
+    match move r {
+        .Err(e) => assert e.message.contains("PLASMA_MAX_TURNS"),
+        .Ok(_) => assert false,
+    }
+}
