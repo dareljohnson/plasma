@@ -1,0 +1,676 @@
+namespace plasma
+
+/// Accumulator for one streamed model turn, indexed by provider block index.
+pub struct ToolCallAcc {
+    pub id: str
+    pub name: str
+    pub arguments: str
+    pub started: bool
+}
+
+pub struct StreamAcc {
+    pub text: str
+    pub tool_calls: Vec<ToolCallAcc>
+    pub stop_reason: StopReason
+    pub usage: Usage
+    pub done: bool
+}
+
+priv fn stream_acc_new() -> StreamAcc {
+    StreamAcc { text: "", tool_calls: [], stop_reason: .Other, usage: usage_zero(), done: false }
+}
+
+priv fn acc_ensure(mut acc: StreamAcc, idx: u64) {
+    if acc.tool_calls.len() <= idx {
+        acc.tool_calls.reserve(idx + 1 - acc.tool_calls.len())
+        while acc.tool_calls.len() <= idx {
+            acc.tool_calls.push(ToolCallAcc { id: "", name: "", arguments: "", started: false })
+        }
+    }
+}
+
+/// Map provider stop-reason strings to `StopReason`.
+priv fn parse_stop_reason(s: str) -> StopReason {
+    if s == "end_turn" || s == "stop" {
+        .EndTurn
+    } else if s == "tool_use" || s == "tool_calls" {
+        .ToolUse
+    } else if s == "max_tokens" || s == "length" {
+        .MaxTokens
+    } else if s == "stop_sequence" {
+        .StopSequence
+    } else if s == "refusal" || s == "content_filter" {
+        .Refused
+    } else {
+        .Other
+    }
+}
+
+/// Anthropic Messages request body (streaming, tools, system prompt).
+priv fn anthropic_request_body(move req: ChatRequest) -> str {
+    let ChatRequest { model, system, messages, tools, max_tokens } = req
+    let out: str = "{\"model\":"
+    out.push(json_quote(model))
+    out.push(",\"max_tokens\":")
+    std.text.push_u64(mut out, if max_tokens == 0 { 8192 } else { max_tokens })
+    out.push(",\"stream\":true,\"system\":")
+    out.push(json_quote(system))
+    out.push(",\"messages\":[")
+    let first = true
+    for m in move messages {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        match m {
+            .User { text } => {
+                out.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+                out.push(json_quote(text))
+                out.push("}]}")
+            },
+            .Assistant { text, tool_calls } => {
+                out.push("{\"role\":\"assistant\",\"content\":[")
+                let wrote = false
+                if text.len() > 0 {
+                    out.push("{\"type\":\"text\",\"text\":")
+                    out.push(json_quote(text))
+                    out.push("}")
+                    wrote = true
+                }
+                for tc in move tool_calls {
+                    if wrote {
+                        out.push(",")
+                    }
+                    wrote = true
+                    out.push("{\"type\":\"tool_use\",\"id\":")
+                    out.push(json_quote(tc.id))
+                    out.push(",\"name\":")
+                    out.push(json_quote(tc.name))
+                    out.push(",\"input\":")
+                    out.push(raw_json_object(tc.arguments))
+                    out.push("}")
+                }
+                if !wrote {
+                    out.push("{\"type\":\"text\",\"text\":\"\"}")
+                }
+                out.push("]}")
+            },
+            .Tool { call_id, name, content, is_error } => {
+                let _ = name
+                out.push("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+                out.push(json_quote(call_id))
+                out.push(",\"content\":")
+                out.push(json_quote(content))
+                if is_error {
+                    out.push(",\"is_error\":true")
+                } else {
+                    out.push(",\"is_error\":false")
+                }
+                out.push("}]}")
+            },
+        }
+    }
+    out.push("]")
+    if tools.len() > 0 {
+        out.push(",\"tools\":[")
+        let first_tool = true
+        for t in move tools {
+            if !first_tool {
+                out.push(",")
+            }
+            first_tool = false
+            out.push("{\"name\":")
+            out.push(json_quote(t.name))
+            out.push(",\"description\":")
+            out.push(json_quote(t.description))
+            out.push(",\"input_schema\":")
+            out.push(t.parameters_json)
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+/// OpenAI-compatible Chat Completions request body (streaming, tools).
+priv fn openai_request_body(move req: ChatRequest) -> str {
+    let ChatRequest { model, system, messages, tools, max_tokens } = req
+    let _ = max_tokens
+    let out: str = "{\"model\":"
+    out.push(json_quote(model))
+    out.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[")
+    let first = true
+    if system.len() > 0 {
+        out.push("{\"role\":\"system\",\"content\":")
+        out.push(json_quote(system))
+        out.push("}")
+        first = false
+    }
+    for m in move messages {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        match m {
+            .User { text } => {
+                out.push("{\"role\":\"user\",\"content\":")
+                out.push(json_quote(text))
+                out.push("}")
+            },
+            .Assistant { text, tool_calls } => {
+                out.push("{\"role\":\"assistant\",\"content\":")
+                out.push(json_quote(text))
+                if tool_calls.len() > 0 {
+                    out.push(",\"tool_calls\":[")
+                    let f = true
+                    for tc in move tool_calls {
+                        if !f {
+                            out.push(",")
+                        }
+                        f = false
+                        out.push("{\"id\":")
+                        out.push(json_quote(tc.id))
+                        out.push(",\"type\":\"function\",\"function\":{\"name\":")
+                        out.push(json_quote(tc.name))
+                        out.push(",\"arguments\":")
+                        out.push(json_quote(raw_json_object(tc.arguments)))
+                        out.push("}}")
+                    }
+                    out.push("]")
+                }
+                out.push("}")
+            },
+            .Tool { call_id, name, content, is_error } => {
+                let _ = name
+                let _ = is_error
+                out.push("{\"role\":\"tool\",\"tool_call_id\":")
+                out.push(json_quote(call_id))
+                out.push(",\"content\":")
+                out.push(json_quote(content))
+                out.push("}")
+            },
+        }
+    }
+    out.push("]")
+    if tools.len() > 0 {
+        out.push(",\"tools\":[")
+        let first_tool = true
+        for t in move tools {
+            if !first_tool {
+                out.push(",")
+            }
+            first_tool = false
+            out.push("{\"type\":\"function\",\"function\":{\"name\":")
+            out.push(json_quote(t.name))
+            out.push(",\"description\":")
+            out.push(json_quote(t.description))
+            out.push(",\"parameters\":")
+            out.push(t.parameters_json)
+            out.push("}}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+/// Request body for the configured wire protocol.
+priv fn provider_request_body(settings: Settings, move req: ChatRequest) -> str {
+    if settings.kind is .Anthropic {
+        anthropic_request_body(move req)
+    } else {
+        openai_request_body(move req)
+    }
+}
+
+priv fn j_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match c.opt_str(key)? {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+priv fn j_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
+    match c.opt_u64(key)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+/// Apply the Anthropic SSE payload to `acc`. Returns a protocol error to fail with.
+priv fn anthropic_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(data)
+    let ty = j_str(c, "type")?
+    if ty == "message_start" {
+        let m = c.opt_field("message")?
+        if m is .Some(mc) {
+            let u = mc.opt_field("usage")?
+            if u is .Some(uc) {
+                acc.usage.input_tokens = j_u64(uc, "input_tokens", acc.usage.input_tokens)?
+                acc.usage.output_tokens = j_u64(uc, "output_tokens", acc.usage.output_tokens)?
+            }
+        }
+    } else if ty == "content_block_start" {
+        let idx = j_u64(c, "index", 0)?
+        let cb = c.opt_field("content_block")?
+        if cb is .Some(cbc) {
+            let cb_ty = j_str(cbc, "type")?
+            if cb_ty == "tool_use" {
+                acc_ensure(mut acc, idx)
+                acc.tool_calls[idx].id = j_str(cbc, "id")?
+                acc.tool_calls[idx].name = j_str(cbc, "name")?
+                acc.tool_calls[idx].started = true
+            }
+        }
+    } else if ty == "content_block_delta" {
+        let idx = j_u64(c, "index", 0)?
+        let d = c.opt_field("delta")?
+        if d is .Some(dc) {
+            let dty = j_str(dc, "type")?
+            if dty == "text_delta" {
+                let t = j_str(dc, "text")?
+                if t.len() > 0 {
+                    acc.text.push(t)
+                    emitted = true
+                    on_text(t)
+                }
+            } else if dty == "input_json_delta" {
+                let pj = j_str(dc, "partial_json")?
+                if pj.len() > 0 {
+                    acc_ensure(mut acc, idx)
+                    acc.tool_calls[idx].arguments.push(pj)
+                }
+            }
+        }
+    } else if ty == "message_delta" {
+        let d = c.opt_field("delta")?
+        if d is .Some(dc) {
+            let sr = dc.opt_str("stop_reason")?
+            if sr is .Some(s) {
+                acc.stop_reason = parse_stop_reason(s)
+            }
+        }
+        let u = c.opt_field("usage")?
+        if u is .Some(uc) {
+            acc.usage.output_tokens = j_u64(uc, "output_tokens", acc.usage.output_tokens)?
+        }
+    } else if ty == "message_stop" {
+        acc.done = true
+    } else if ty == "error" {
+        let msg: str = "provider error"
+        let ety: str = ""
+        let e = c.opt_field("error")?
+        if e is .Some(ec) {
+            msg = j_str(ec, "message")?
+            ety = j_str(ec, "type")?
+        }
+        let retryable = ety == "overloaded_error" || ety == "api_error" || ety == "rate_limit_error"
+        return .Some(ProviderError { message: "provider error: $msg", retryable })
+    }
+    .None
+}
+
+/// Apply one OpenAI Chat Completions SSE `data` payload to `acc`.
+priv fn openai_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
+    if data == "[DONE]" {
+        acc.done = true
+        return .None
+    }
+    let c = std.json.Cursor.new(data)
+    let err = c.opt_field("error")?
+    if err is .Some(ec) {
+        let msg = j_str(ec, "message")?
+        let ety = j_str(ec, "type")?
+        let retryable = ety == "rate_limit_exceeded" || ety == "server_error" || ety == "overloaded_error" || ety == "api_error"
+        return .Some(ProviderError { message: "provider error: $msg", retryable })
+    }
+    let usage = c.opt_field("usage")?
+    if usage is .Some(uc) {
+        acc.usage.input_tokens = j_u64(uc, "prompt_tokens", acc.usage.input_tokens)?
+        acc.usage.output_tokens = j_u64(uc, "completion_tokens", acc.usage.output_tokens)?
+    }
+    let choices = c.opt_field("choices")?
+    if choices is .Some(chs) {
+        let it = chs
+        loop {
+            let nxt = it.next_elem()?
+            let .Some(ch) = nxt else { break }
+            let d = ch.opt_field("delta")?
+            if d is .Some(dc) {
+                let content = dc.opt_str("content")?
+                if content is .Some(t) {
+                    if t.len() > 0 {
+                        acc.text.push(t)
+                        emitted = true
+                        on_text(t)
+                    }
+                }
+                let tcs = dc.opt_field("tool_calls")?
+                if tcs is .Some(tcarr) {
+                    let tc_it = tcarr
+                    loop {
+                        let tc_next = tc_it.next_elem()?
+                        let .Some(tc) = tc_next else { break }
+                        let idx = j_u64(tc, "index", 0)?
+                        acc_ensure(mut acc, idx)
+                        let ido = tc.opt_str("id")?
+                        if ido is .Some(id) {
+                            if id.len() > 0 {
+                                acc.tool_calls[idx].id = id
+                            }
+                        }
+                        let fo = tc.opt_field("function")?
+                        if fo is .Some(f) {
+                            let nmo = f.opt_str("name")?
+                            if nmo is .Some(nm) {
+                                if nm.len() > 0 && acc.tool_calls[idx].name.len() == 0 {
+                                    acc.tool_calls[idx].name = nm
+                                }
+                            }
+                            let argso = f.opt_str("arguments")?
+                            if argso is .Some(args) {
+                                if args.len() > 0 {
+                                    acc.tool_calls[idx].arguments.push(args)
+                                }
+                            }
+                        }
+                        acc.tool_calls[idx].started = true
+                    }
+                }
+            }
+            let fro = ch.opt_str("finish_reason")?
+            if fro is .Some(fr) {
+                acc.stop_reason = parse_stop_reason(fr)
+            }
+        }
+    }
+    .None
+}
+
+priv fn anthropic_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), mut emitted: bool) fails { ProviderError } {
+    if ev.data.len() == 0 {
+        return
+    }
+    let res = try { anthropic_apply_event(mut acc, ev.data, on_text, mut emitted)? }
+    match res {
+        .Ok(.Some(err)) => fail err,
+        .Ok(.None) => (),
+        .Err(std.json.Bad { .. }) => (),
+    }
+}
+
+priv fn openai_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), mut emitted: bool) fails { ProviderError } {
+    if ev.data.len() == 0 {
+        return
+    }
+    let res = try { openai_apply_event(mut acc, ev.data, on_text, mut emitted)? }
+    match res {
+        .Ok(.Some(err)) => fail err,
+        .Ok(.None) => (),
+        .Err(std.json.Bad { .. }) => (),
+    }
+}
+
+/// Turn the accumulated stream into a `TurnResult`; refuse an empty stream as retryable.
+priv fn stream_finish(acc: StreamAcc) -> TurnResult fails { ProviderError } {
+    let calls: Vec<ToolCall> = []
+    for i in 0..acc.tool_calls.len() {
+        if acc.tool_calls[i].name.len() > 0 {
+            let id: str = if acc.tool_calls[i].id.len() > 0 {
+                acc.tool_calls[i].id.clone()
+            } else {
+                "call_$i"
+            }
+            calls.push(ToolCall { id, name: acc.tool_calls[i].name.clone(), arguments: raw_json_object(acc.tool_calls[i].arguments) })
+        }
+    }
+    let stop_reason: StopReason = if calls.len() > 0 && (acc.stop_reason is .Other || acc.stop_reason is .EndTurn) {
+        .ToolUse
+    } else if acc.stop_reason is .Other && (acc.text.len() > 0 || acc.done) {
+        .EndTurn
+    } else {
+        acc.stop_reason
+    }
+    if stop_reason is .Other {
+        fail ProviderError { message: "provider returned no content", retryable: true }
+    }
+    TurnResult { text: acc.text.clone(), tool_calls: calls, stop_reason, usage: acc.usage }
+}
+
+/// Base URL without trailing slashes.
+priv fn provider_trim_base(base_url: str) -> str {
+    let t = base_url.trim()
+    let end = t.len()
+    while end > 0 && t.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let tail: view str = t[0..end]
+    tail.to_owned()
+}
+
+priv fn provider_messages_url(settings: Settings) -> str {
+    let base = provider_trim_base(settings.base_url)
+    if settings.kind is .Anthropic {
+        "$base/v1/messages"
+    } else {
+        "$base/chat/completions"
+    }
+}
+
+priv fn provider_models_url(settings: Settings) -> str {
+    let base = provider_trim_base(settings.base_url)
+    if settings.kind is .Anthropic {
+        "$base/v1/models"
+    } else {
+        "$base/models"
+    }
+}
+
+priv fn provider_json_error_message(body: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let e = c.opt_field("error")?
+    if e is .Some(ec) {
+        let m = ec.opt_str("message")?
+        if m is .Some(mm) {
+            return mm
+        }
+    }
+    ""
+}
+
+/// One-line HTTP error naming the status and the provider's message when present.
+priv fn provider_http_error(status: u16, body: str) -> str {
+    let detail = match try { provider_json_error_message(body)? } {
+        .Ok(m) => m,
+        .Err(std.json.Bad { .. }) => "",
+    }
+    let out: str = "HTTP "
+    std.text.push_u64(mut out, status.to_u64())
+    if detail.len() > 0 {
+        out.push(": ")
+        out.push(detail)
+    } else if body.len() > 0 && body.len() <= 160 {
+        out.push(": ")
+        out.push(body.trim())
+    }
+    out
+}
+
+priv fn provider_retry_after_ms(value: Option<str>) -> u64 {
+    if value is .Some(s) {
+        let n = std.num.parse_u64(s.trim()) ?? 0
+        if n > 0 {
+            return (if n > 30 { 30 } else { n }) * 1000
+        }
+    }
+    0
+}
+
+priv fn provider_backoff_ms(attempt: u64) -> u64 {
+    let base: u64 = 200
+    let shift: u64 = if attempt > 1 { attempt - 1 } else { 0 }
+    (1u64 << shift) * base + ((attempt * 37) % 100)
+}
+
+priv fn hdr(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { ProviderError } {
+    try { req.with_header(name, value)? } catch {
+        _ => fail ProviderError { message: "invalid request header '$name'", retryable: false },
+    }
+}
+
+priv fn provider_auth_headers(move req: http.ClientRequest, settings: Settings) -> http.ClientRequest fails { ProviderError } {
+    if settings.kind is .Anthropic {
+        let r = hdr(move req, "anthropic-version", "2023-06-01")?
+        if settings.api_key is .Some(k) {
+            return hdr(move r, "x-api-key", k)?
+        }
+        r
+    } else {
+        if settings.api_key is .Some(k) {
+            return hdr(move req, "authorization", "Bearer $k")?
+        }
+        req
+    }
+}
+
+priv fn provider_stream_attempt(settings: Settings, body: str, on_text: str -> (), cancel: std.tasks.CancelToken, mut emitted: bool) -> TurnResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ProviderError } {
+    let url = provider_messages_url(settings)
+    let cleartext = url.starts_with("http://")
+    let r0 = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 600_000, idle_ms: 120_000 })
+        .with_text_body(body)
+    let r1 = hdr(move r0, "content-type", "application/json")?
+    let r2 = hdr(move r1, "accept", "text/event-stream")?
+    let r3 = hdr(move r2, "user-agent", "plasma/0.1.0")?
+    let r = provider_auth_headers(move r3, settings)?
+    let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext }
+    let stream = try { http.HttpStream.open_with_cancel(r, cfg, cancel)? } catch {
+        err => {
+            if cancel.is_cancelled() {
+                fail ProviderError { message: "request cancelled", retryable: false }
+            }
+            fail ProviderError { message: "connection failed: $err", retryable: true }
+        },
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    if status < 200 || status >= 300 {
+        let err_body = match try { stream.read_all_text()? } {
+            .Ok(t) => t,
+            .Err(_) => "",
+        }
+        let retryable = status == 408 || status == 425 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+        let ra = provider_retry_after_ms(stream.header("retry-after"))
+        fail ProviderError { message: provider_http_error(status, err_body), status, retryable, retry_after_ms: ra }
+    }
+    let acc = stream_acc_new()
+    let parser = http.SseParser.new()
+    loop {
+        let next = try { stream.next_sse_with_cancel(mut parser, cancel)? } catch {
+            err => {
+                if cancel.is_cancelled() {
+                    fail ProviderError { message: "request cancelled", retryable: false }
+                }
+                let any = emitted || acc.text.len() > 0 || acc.tool_calls.len() > 0
+                fail ProviderError { message: "stream failed: $err", retryable: !any }
+            },
+        }
+        let .Some(ev) = next else { break }
+        if settings.kind is .Anthropic {
+            anthropic_handle_event(mut acc, ev, on_text, mut emitted)?
+        } else {
+            openai_handle_event(mut acc, ev, on_text, mut emitted)?
+        }
+    }
+    stream_finish(acc)?
+}
+
+/// Stream one model turn: retries retryable failures (up to 4 attempts) before any text was emitted.
+priv fn provider_stream(settings: Settings, move req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken) -> TurnResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ProviderError } {
+    let body = provider_request_body(settings, move req)
+    let emitted: bool = false
+    loop (attempt: u64 = 1) {
+        let res = try { provider_stream_attempt(settings, body, on_text, cancel, mut emitted)? }
+        match move res {
+            .Ok(turn) => break turn,
+            .Err(err) => {
+                if err.retryable && attempt < 4 && !emitted && !cancel.is_cancelled() {
+                    let wait_ms = if err.retry_after_ms > 0 { err.retry_after_ms } else { provider_backoff_ms(attempt) }
+                    std.tasks.sleep(std.time.millis(wait_ms.to_i64())) ?? ()
+                    continue(attempt + 1)
+                }
+                fail err
+            },
+        }
+    }
+}
+
+/// Parse a `/models` response: the ids in `data[].id`.
+priv fn provider_parse_models(text: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(text)
+    let data = c.opt_field("data")?
+    if data is .Some(dc) {
+        let it = dc
+        loop {
+            let nxt = it.next_elem()?
+            let .Some(item) = nxt else { break }
+            let ido = item.opt_str("id")?
+            if ido is .Some(id) {
+                if id.len() > 0 {
+                    out.push(id)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `GET {base}/models` for `auto_model` endpoints; returns the model ids in server order.
+priv fn provider_list_models(settings: Settings) -> Vec<str>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
+    let url = provider_models_url(settings)
+    let cleartext = url.starts_with("http://")
+    let r0 = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 60_000, idle_ms: 30_000 })
+    let r1 = hdr(move r0, "accept", "application/json")?
+    let r2 = hdr(move r1, "user-agent", "plasma/0.1.0")?
+    let r = provider_auth_headers(move r2, settings)?
+    let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext }
+    let resp = try { http.HttpStream.open(r, cfg)? } catch {
+        err => fail ProviderError { message: "could not list models: $err", retryable: true },
+    }
+    defer http.HttpStream.close(move resp)
+    let status = resp.status()
+    let text = match try { resp.read_all_text()? } {
+        .Ok(t) => t,
+        .Err(err) => fail ProviderError { message: "could not read models response: $err", retryable: false },
+    }
+    if status < 200 || status >= 300 {
+        fail ProviderError { message: provider_http_error(status, text), status, retryable: false }
+    }
+    let parsed = try { provider_parse_models(text)? }
+    match parsed {
+        .Ok(ids) => ids,
+        .Err(std.json.Bad { .. }) => fail ProviderError { message: "malformed models response", retryable: false },
+    }
+}
+
+/// The model to use: the configured one, or the first id from `/models` for `auto_model` endpoints.
+priv fn provider_resolve_model(settings: Settings) -> str
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
+    if settings.model.len() > 0 {
+        return settings.model.clone()
+    }
+    if settings.auto_model {
+        let ids = provider_list_models(settings)?
+        if ids.len() > 0 {
+            return ids[0].clone()
+        }
+        fail ProviderError { message: "no model configured and ${settings.endpoint_name} returned no models from /models", retryable: false }
+    }
+    fail ProviderError { message: "no model configured: pass --model or set PLASMA_MODEL", retryable: false }
+}
