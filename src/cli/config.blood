@@ -155,6 +155,31 @@ pub fn config_endpoints_listing(project_text: Option<str>, global_text: Option<s
     out
 }
 
+/// `http://<host>/v1` from an `OLLAMA_HOST`-style value (scheme optional; `0.0.0.0` maps to `127.0.0.1`).
+priv fn config_ollama_base(host: str) -> str {
+    let h = host.trim()
+    let with_scheme: str = if h.starts_with("http://") || h.starts_with("https://") {
+        h.clone()
+    } else {
+        let s: str = "http://"
+        s.push(h)
+        s
+    }
+    let end = with_scheme.len()
+    while end > 0 && with_scheme.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let head: view str = with_scheme[0..end]
+    let base = head.to_owned().replace("://0.0.0.0", "://127.0.0.1")
+    if base.ends_with("/v1") {
+        base
+    } else {
+        let out: str = base.clone()
+        out.push("/v1")
+        out
+    }
+}
+
 /// Resolve settings: flags > environment > project config > global config > defaults.
 pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: Option<str>, global_text: Option<str>, cwd: str) -> Settings fails { ConfigError } {
     let project_custom = parse_custom_endpoints(project_text.clone() ?? "")?
@@ -169,7 +194,21 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
         .None => config_doc_empty(),
     }
 
-    let inferred: str = if config_env_str(env, "ANTHROPIC_API_KEY") is .Some(_) { "anthropic" } else { "openai" }
+    let anthropic_base_env = config_env_str(env, "ANTHROPIC_BASE_URL")
+    let openai_base_env = config_env_str(env, "OPENAI_BASE_URL")
+    let ollama_host_env = config_env_str(env, "OLLAMA_HOST")
+
+    let inferred: str = if config_env_str(env, "ANTHROPIC_API_KEY") is .Some(_) {
+        "anthropic"
+    } else if openai_base_env is .Some(_) {
+        "openai"
+    } else if ollama_host_env is .Some(_) {
+        "ollama"
+    } else if anthropic_base_env is .Some(_) {
+        "anthropic"
+    } else {
+        "openai"
+    }
     let endpoint_name: str = or_opt(cli.endpoint, or_opt(config_env_str(env, "PLASMA_ENDPOINT"), or_opt(project.endpoint, global.endpoint))) ?? inferred
     let .Some(ep) = find_endpoint(all, endpoint_name) else {
         fail ConfigError { message: "unknown endpoint '$endpoint_name'; known endpoints: ${endpoint_names(all)}" }
@@ -183,8 +222,20 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
         .None => ep.kind,
     }
 
-    let base_url: str = or_opt(cli.base_url, or_opt(config_env_str(env, "PLASMA_BASE_URL"), or_opt(project.base_url, global.base_url))) ?? ep.base_url
-    let model: str = or_opt(cli.model, or_opt(config_env_str(env, "PLASMA_MODEL"), or_opt(project.model, global.model))) ?? ep.model
+    // Launcher-provided base URL: Ollama/Qwen-style OPENAI_BASE_URL, OLLAMA_HOST, or Claude-style ANTHROPIC_BASE_URL.
+    let launcher_base: Option<str> = if kind is .Anthropic {
+        anthropic_base_env.clone()
+    } else if endpoint_name == "ollama" && openai_base_env is .None {
+        match ollama_host_env.clone() {
+            .Some(h) => .Some(config_ollama_base(h)),
+            .None => .None,
+        }
+    } else {
+        openai_base_env.clone()
+    }
+    let base_url: str = or_opt(cli.base_url, or_opt(config_env_str(env, "PLASMA_BASE_URL"), or_opt(project.base_url, or_opt(global.base_url, launcher_base)))) ?? ep.base_url
+    let env_model: Option<str> = if kind is .OpenAi { config_env_str(env, "OPENAI_MODEL") } else { .None }
+    let model: str = or_opt(cli.model, or_opt(config_env_str(env, "PLASMA_MODEL"), or_opt(project.model, or_opt(global.model, env_model)))) ?? ep.model
     if model == "" && kind is .Fake {
         model = "fake"
     }
@@ -193,8 +244,16 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
     }
 
     let key_env: str = ep.key_env.clone()
-    let api_key: Option<str> = if key_env == "" { .None } else { config_env_str(env, key_env) }
-    if !(kind is .Fake) && ep.key_required && api_key.is_none() {
+    let api_key: Option<str> = if key_env == "" {
+        .None
+    } else {
+        match config_env_str(env, key_env) {
+            .Some(k) => .Some(k),
+            .None => if kind is .Anthropic { config_env_str(env, "ANTHROPIC_AUTH_TOKEN") } else { .None },
+        }
+    }
+    let launcher_supplies_base: bool = if kind is .Anthropic { anthropic_base_env is .Some(_) } else { openai_base_env is .Some(_) }
+    if !(kind is .Fake) && ep.key_required && !launcher_supplies_base && api_key.is_none() {
         fail ConfigError { message: "missing API key: set $$${key_env}" }
     }
 

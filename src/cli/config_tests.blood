@@ -169,3 +169,60 @@ test "env max turns must be a positive integer" {
         .Ok(_) => assert false,
     }
 }
+
+test "ollama launch env resolves openai endpoint from OPENAI_BASE_URL OPENAI_MODEL OPENAI_API_KEY" {
+    let env = test_env([
+        ("OPENAI_API_KEY", "ollama"),
+        ("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1"),
+        ("OPENAI_MODEL", "deepseek-v4.1-flash:1214-cloud"),
+    ])?
+    let s = config_resolve(no_cli(), env, .None, .None, "C:/ws")?
+    assert s.endpoint_name == "openai"
+    assert s.kind is .OpenAi
+    assert s.base_url == "http://127.0.0.1:11434/v1"
+    assert s.model == "deepseek-v4.1-flash:1214-cloud"
+    assert s.api_key == .Some("ollama")
+}
+
+test "OPENAI_BASE_URL without a key needs no key and --model overrides OPENAI_MODEL" {
+    let env = test_env([("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1"), ("OPENAI_MODEL", "env-model")])?
+    let s = config_resolve(no_cli(), env, .None, .None, "C:/ws")?
+    assert s.endpoint_name == "openai"
+    assert s.base_url == "http://127.0.0.1:11434/v1"
+    assert s.model == "env-model"
+    assert s.api_key.is_none()
+    let env2 = test_env([("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1"), ("OPENAI_MODEL", "env-model")])?
+    let cli = CliOptions { model: .Some("flag-model"), ..no_cli() }
+    let s2 = config_resolve(cli, env2, .None, .None, "C:/ws")?
+    assert s2.model == "flag-model"
+}
+
+test "OLLAMA_HOST infers the ollama endpoint and a v1 base URL" {
+    let env = test_env([("OLLAMA_HOST", "127.0.0.1:11434"), ("OPENAI_MODEL", "gemma2:2b")])?
+    let s = config_resolve(no_cli(), env, .None, .None, "C:/ws")?
+    assert s.endpoint_name == "ollama"
+    assert s.kind is .OpenAi
+    assert s.base_url == "http://127.0.0.1:11434/v1"
+    assert s.model == "gemma2:2b"
+    assert s.api_key.is_none()
+    let env2 = test_env([("OLLAMA_HOST", "http://0.0.0.0:11434/"), ("OPENAI_MODEL", "m")])?
+    let s2 = config_resolve(no_cli(), env2, .None, .None, "C:/ws")?
+    assert s2.base_url == "http://127.0.0.1:11434/v1"
+    let env3 = test_env([("OLLAMA_HOST", "http://localhost:11434/v1"), ("OPENAI_MODEL", "m")])?
+    let s3 = config_resolve(no_cli(), env3, .None, .None, "C:/ws")?
+    assert s3.base_url == "http://localhost:11434/v1"
+}
+
+test "ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN resolve the anthropic endpoint without a key requirement" {
+    let env = test_env([("ANTHROPIC_BASE_URL", "http://127.0.0.1:8093"), ("ANTHROPIC_AUTH_TOKEN", "kindi")])?
+    let s = config_resolve(no_cli(), env, .None, .None, "C:/ws")?
+    assert s.endpoint_name == "anthropic"
+    assert s.kind is .Anthropic
+    assert s.base_url == "http://127.0.0.1:8093"
+    assert s.api_key == .Some("kindi")
+    assert s.model == "claude-sonnet-5-6"
+    let env2 = test_env([("ANTHROPIC_BASE_URL", "http://127.0.0.1:8093")])?
+    let s2 = config_resolve(no_cli(), env2, .None, .None, "C:/ws")?
+    assert s2.endpoint_name == "anthropic"
+    assert s2.api_key.is_none()
+}

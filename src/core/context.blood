@@ -100,6 +100,7 @@ priv fn context_git_branch(workspace: str) -> Option<str> needs { std.sys.Fs } {
 /// `git status --short --branch` when git is available; empty otherwise.
 priv fn context_git_status(workspace: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.argv_command(["git", "-C", workspace.clone(), "status", "--short", "--branch"])
+    cmd.stdout = std.sys.Stream.Capture
     cmd.timeout_ns = 3_000_000_000
     let out = match try { std.sys.Process.run_status(cmd)? } {
         .Ok(o) => o,
