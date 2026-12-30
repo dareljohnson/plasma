@@ -1,0 +1,131 @@
+namespace plasma
+
+// Context compaction (scn-14): estimate tokens, and when the transcript no longer fits the
+// context window, summarize all but the last `keep` messages through the provider (no tools)
+// and replace them with one summary message.
+
+/// Estimated tokens: ~4 characters per token, plus a small per-message overhead.
+priv fn compact_estimate(messages: Vec<Message>) -> u64 {
+    let chars: u64 = 0
+    for m in messages {
+        match m {
+            .User { text } => chars += text.len(),
+            .Assistant { text, tool_calls } => {
+                chars += text.len()
+                for tc in tool_calls {
+                    chars += tc.name.len() + tc.arguments.len()
+                }
+            },
+            .Tool { content, name, .. } => chars += content.len() + name.len(),
+        }
+        chars += 8
+    }
+    chars / 4 + 1
+}
+
+/// True when the transcript plus a 20 % reserve exceeds `context_window`.
+priv fn compact_needed(messages: Vec<Message>, context_window: u64) -> bool {
+    let est = compact_estimate(messages)
+    let reserve = context_window / 5
+    est + reserve > context_window
+}
+
+/// Split into the older messages to summarize and the last `keep` messages to keep verbatim.
+priv fn compact_split(messages: Vec<Message>, keep: u64) -> (Vec<Message>, Vec<Message>) {
+    let old: Vec<Message> = []
+    let recent: Vec<Message> = []
+    let n = messages.len()
+    let cut: u64 = if n > keep { n - keep } else { 0 }
+    for i in 0..n {
+        if i < cut {
+            old.push(messages[i].clone())
+        } else {
+            recent.push(messages[i].clone())
+        }
+    }
+    (old, recent)
+}
+
+/// Plain-text rendering of messages for the summarizer prompt.
+priv fn compact_transcript_text(messages: Vec<Message>) -> str {
+    let out: str = ""
+    for m in messages {
+        match m {
+            .User { text } => {
+                out.push("User: ")
+                out.push(text)
+                out.push("\n")
+            },
+            .Assistant { text, tool_calls } => {
+                if text.len() > 0 {
+                    out.push("Assistant: ")
+                    out.push(text)
+                    out.push("\n")
+                }
+                for tc in tool_calls {
+                    out.push("Assistant tool call ")
+                    out.push(tc.name)
+                    out.push(": ")
+                    out.push(tc.arguments)
+                    out.push("\n")
+                }
+            },
+            .Tool { content, name, is_error, .. } => {
+                out.push("Tool ")
+                out.push(name)
+                out.push(" result")
+                if is_error {
+                    out.push(" (error)")
+                }
+                out.push(": ")
+                out.push(content)
+                out.push("\n")
+            },
+        }
+    }
+    out
+}
+
+/// Summarize the older messages via `stream` (a tools-free provider call) and return the new
+/// transcript: one summary message followed by the last `keep` messages.
+priv fn compact_transcript(
+    messages: Vec<Message>,
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
+    model: str,
+    keep: u64,
+) -> Result<Vec<Message>, ProviderError> {
+    if messages.len() <= keep {
+        return .Ok(messages.clone())
+    }
+    let split = compact_split(messages.clone(), keep)
+    let old = split.0
+    let recent = split.1
+    let transcript = compact_transcript_text(old)
+    let user_text: str = "Summarize the earlier part of this coding-agent conversation in compact bullet points. Keep file paths, decisions, commands run, errors and pending work; drop chit-chat. Do not call tools.\n\n"
+    user_text.push(transcript)
+    let req = ChatRequest {
+        model: model.clone(),
+        system: "You summarize earlier parts of a coding-agent transcript so the agent can continue with limited context.".clone(),
+        messages: [Message.User { text: user_text }],
+        tools: [],
+        max_tokens: 2048,
+    }
+    let res = stream(req, { _delta => () })
+    match move res {
+        .Ok(turn) => {
+            let summary = turn.text.trim().clone()
+            if summary.len() == 0 {
+                return .Err(ProviderError { message: "the summarizer returned no text".clone(), retryable: false })
+            }
+            let out: Vec<Message> = []
+            let head: str = "Summary of the earlier conversation:\n"
+            head.push(summary)
+            out.push(Message.User { text: head })
+            for m in move recent {
+                out.push(m)
+            }
+            .Ok(out)
+        },
+        .Err(e) => .Err(e),
+    }
+}
