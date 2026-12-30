@@ -1,0 +1,62 @@
+namespace plasma
+
+priv fn ctx_write(ws: str, rel: str, text: str) needs { std.sys.Fs } {
+    let p: str = ws.clone()
+    p.push("/")
+    p.push(rel.clone())
+    let parent = std.path.parent(p.clone()) ?? ""
+    if parent.len() > 0 {
+        match try { std.sys.Fs.make_dir_all(parent)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    match try { std.sys.Fs.write(p, std.bytes.of_str(text))? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "context prompt loads PLASMA.md then AGENTS.md from the workspace or an ancestor" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_ctx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        ctx_write(ws, "PLASMA.md", "Rule: always run blood test before committing.\n")
+        ctx_write(ws, "AGENTS.md", "House style: two spaces.\n")
+        ctx_write(ws, "packages/app/main.txt", "x")
+        let prompt = context_system_prompt(join_path(ws, "packages/app"))
+        assert prompt.contains("You are Plasma")
+        assert prompt.contains("Rule: always run blood test before committing.")
+        assert prompt.contains("House style: two spaces.")
+        let p_at = prompt.find("PLASMA.md") ?? 0
+        let a_at = prompt.find("AGENTS.md") ?? 0
+        assert p_at > 0
+        assert a_at > p_at
+    }
+}
+
+test "context prompt includes the git branch from .git/HEAD" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_ctx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        ctx_write(ws, ".git/HEAD", "ref: refs/heads/feature/plasma-demo\n")
+        let prompt = context_system_prompt(ws)
+        assert prompt.contains("Branch: feature/plasma-demo")
+        assert context_git_branch(ws) == .Some("feature/plasma-demo")
+    }
+}
+
+test "context prompt without instruction files or git still has the base prompt only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_ctx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let prompt = context_system_prompt(ws)
+        assert prompt.contains("You are Plasma")
+        assert !prompt.contains("# Project instructions")
+        assert !prompt.contains("Branch:")
+        assert context_git_branch(ws) is .None
+    }
+}

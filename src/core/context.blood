@@ -1,0 +1,130 @@
+namespace plasma
+
+/// Base system prompt for the Plasma coding agent.
+priv fn context_base_prompt() -> str {
+    let out: str = "You are Plasma, an AI coding agent working in a software workspace.\n"
+    out.push("- Use the provided tools to inspect and change the workspace. Paths are relative to the workspace root.\n")
+    out.push("- Read a file before editing it; prefer edit_file for targeted changes and write_file for new files.\n")
+    out.push("- Some tools require user approval. If a tool is denied, adapt instead of retrying the same call.\n")
+    out.push("- Keep answers concise and report what you changed and what you verified.\n")
+    out
+}
+
+/// Cap appended context text.
+priv fn context_cap(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let cut = std.text.floor_char_boundary(text, limit)
+    let out: str = ""
+    out.push(text[0..cut])
+    out.push("\n... (truncated)\n")
+    out
+}
+
+/// Contents of the nearest PLASMA.md and AGENTS.md from `workspace` upwards, as labelled sections.
+priv fn context_instruction_files(workspace: str) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let plasma: Option<str> = .None
+    let agents: Option<str> = .None
+    let dir = std.sys.Fs.resolve(workspace) ?? workspace.clone()
+    let rounds: u64 = 0
+    while rounds < 32 {
+        rounds += 1
+        if plasma is .None {
+            let p = join_path(dir.clone(), "PLASMA.md")
+            if (std.sys.Fs.exists(p.clone()) ?? false) {
+                if fs_read_text_opt(p) is .Some(t) {
+                    plasma = .Some(t)
+                }
+            }
+        }
+        if agents is .None {
+            let a = join_path(dir.clone(), "AGENTS.md")
+            if (std.sys.Fs.exists(a.clone()) ?? false) {
+                if fs_read_text_opt(a) is .Some(t) {
+                    agents = .Some(t)
+                }
+            }
+        }
+        if plasma is .Some(_) && agents is .Some(_) {
+            break
+        }
+        let parent = path_parent(dir.clone())
+        if parent.len() == 0 || parent == dir || parent.ends_with(":") || parent.len() >= dir.len() {
+            break
+        }
+        dir = parent
+    }
+    if plasma is .Some(t) {
+        out.push("\n# Project instructions (PLASMA.md)\n")
+        out.push(context_cap(t, 20_000))
+    }
+    if agents is .Some(t) {
+        out.push("\n# Workspace instructions (AGENTS.md)\n")
+        out.push(context_cap(t, 20_000))
+    }
+    out
+}
+
+/// Current git branch from `<repo>/.git/HEAD` when `workspace` is inside a repository.
+priv fn context_git_branch(workspace: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.sys.Fs.resolve(workspace) ?? workspace.clone()
+    let rounds: u64 = 0
+    while rounds < 32 {
+        rounds += 1
+        let head = join_path(join_path(dir.clone(), ".git"), "HEAD")
+        if std.sys.Fs.exists(head.clone()) ?? false {
+            if fs_read_text_opt(head) is .Some(t) {
+                let s = t.trim()
+                if s.starts_with("ref: refs/heads/") {
+                    let name: view str = s[16..]
+                    return .Some(name.to_owned())
+                }
+                if s.len() >= 7 {
+                    let sha: view str = s[0..7]
+                    return .Some(sha.to_owned())
+                }
+            }
+            return .None
+        }
+        let parent = path_parent(dir.clone())
+        if parent.len() == 0 || parent == dir || parent.ends_with(":") || parent.len() >= dir.len() {
+            break
+        }
+        dir = parent
+    }
+    .None
+}
+
+/// `git status --short --branch` when git is available; empty otherwise.
+priv fn context_git_status(workspace: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["git", "-C", workspace.clone(), "status", "--short", "--branch"])
+    cmd.timeout_ns = 3_000_000_000
+    let out = match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => o,
+        .Err(_) => return "",
+    }
+    if out.timed_out || out.stdout.len() == 0 {
+        return ""
+    }
+    context_cap(out.stdout, 4000)
+}
+
+/// Full system prompt: base instructions + PLASMA.md/AGENTS.md + git branch and status.
+priv fn context_system_prompt(workspace: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let out: str = context_base_prompt()
+    out.push(context_instruction_files(workspace.clone()))
+    if context_git_branch(workspace.clone()) is .Some(branch) {
+        out.push("\n# Git\nBranch: ")
+        out.push(branch)
+        out.push("\n")
+        let status = context_git_status(workspace)
+        if status.len() > 0 {
+            out.push("```\n")
+            out.push(status)
+            out.push("```\n")
+        }
+    }
+    out
+}

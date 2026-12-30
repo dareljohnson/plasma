@@ -1,0 +1,147 @@
+namespace plasma
+
+/// Everything one Plasma run needs: settings, prompt, tools, transcript, gate, checkpoints and session.
+pub struct Runtime {
+    pub settings: Settings
+    pub workspace: str
+    pub system_prompt: str
+    pub tools: Vec<ToolSpec>
+    pub state: AgentState
+    pub gate: PermissionGate
+    pub checkpoints: CheckpointStore
+    pub session_id: str
+    pub model: str
+    pub turn_seq: u64
+}
+
+/// Build a runtime: resolve the model, system prompt, tools, gate, checkpoints and session
+/// (resuming a saved session when `--resume` is set).
+priv fn runtime_new(settings: Settings) -> Runtime
+    needs { std.sys.Fs, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process } fails { ProviderError } {
+    let workspace = match try { std.sys.Fs.resolve(settings.cwd.clone())? } {
+        .Ok(r) => r,
+        .Err(_) => settings.cwd.clone(),
+    }
+    let model = provider_resolve_model(settings.clone())?
+    let system_prompt = context_system_prompt(workspace.clone())
+    let tools = tools_specs()
+    let gate = permission_gate(settings.permission_mode)
+    let checkpoints = checkpoint_store(settings.project_dir.clone())
+    let state = agent_state_new()
+    let session_id: str = ""
+    let resumed: bool = false
+    match settings.resume.clone() {
+        .Some(which) => {
+            let target: Option<str> = if which == "latest" {
+                session_latest(settings.project_dir.clone())
+            } else {
+                .Some(which.clone())
+            }
+            if target is .Some(sid) {
+                let loaded = session_load(settings.project_dir.clone(), sid.clone())
+                if loaded.len() > 0 {
+                    state.messages = loaded
+                    session_id = sid
+                    resumed = true
+                }
+            }
+        },
+        .None => (),
+    }
+    if !resumed {
+        let now = std.perf.now_ns()
+        session_id = session_new_id(now)
+        session_create(settings.project_dir.clone(), SessionHeader {
+            id: session_id.clone(),
+            cwd: workspace.clone(),
+            provider: settings.kind.name(),
+            model: model.clone(),
+            now_ns: now,
+        })
+    }
+    Runtime { settings: settings.clone(), workspace, system_prompt, tools, state, gate, checkpoints, session_id, model, turn_seq: 0 }
+}
+
+/// Run one prompt through the engine with an injected stream, persisting to the session and
+/// snapshotting files before mutating tools. Used by print mode, the TUI and tests.
+priv fn runtime_run_with(
+    mut rt: Runtime,
+    move prompt: str,
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
+    emit: AgentEvent -> (),
+    approve: ApprovalRequest -> ApprovalDecision,
+    ask: AskRequest -> AskAnswer,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } fails { AgentError } {
+    let project_dir = rt.settings.project_dir.clone()
+    let session_id = rt.session_id.clone()
+    let cfg = AgentConfig {
+        model: rt.model.clone(),
+        system: rt.system_prompt.clone(),
+        tools: rt.tools.clone(),
+        max_tokens: 8192,
+        max_turns: rt.settings.max_turns,
+    }
+    rt.turn_seq += 1
+    let turn = rt.turn_seq
+    let checkpoints = rt.checkpoints.clone()
+    checkpoint_begin_turn(mut checkpoints, turn)
+    session_append(project_dir.clone(), session_id.clone(), Message.User { text: prompt.clone() })
+    let workspace = rt.workspace.clone()
+    let gate = rt.gate.clone()
+    let outcome = agent_run_turn(
+            mut rt.state,
+            cfg,
+            prompt,
+            stream,
+            { req => {
+                let call = ToolCall { id: "approval", name: req.tool.clone(), arguments: req.arguments.clone() }
+                match permission_evaluate(gate.clone(), call.clone()) {
+                    .Allow => .AllowOnce,
+                    .Deny { .. } => .Deny,
+                    .Ask => {
+                        let decision = approve(req)
+                        if decision is .AllowSession {
+                            permission_remember(mut gate, call.clone())
+                        }
+                        decision
+                    },
+                }
+            } },
+            { call => {
+                let name = call.name.clone()
+                if name == "write_file" || name == "edit_file" {
+                    let rel = tool_arg_str(call.arguments, "path") ?? ""
+                    if rel.len() > 0 {
+                        let resolved = ws_resolve(workspace.clone(), rel.clone())
+                        if resolved is .Some(full) {
+                            checkpoint_snapshot(mut checkpoints, workspace.clone(), rel, full)
+                        }
+                    }
+                }
+                tools_run(workspace.clone(), call, ask)
+            } },
+            { ev => {
+                match ev.clone() {
+                    .AssistantMessage { text, tool_calls } => {
+                        session_append(project_dir.clone(), session_id.clone(), Message.Assistant { text, tool_calls })
+                    },
+                    .ToolFinished { call, content, is_error } => {
+                        session_append(project_dir.clone(), session_id.clone(), Message.Tool { call_id: call.id, name: call.name, content, is_error })
+                    },
+                    .Usage { turn: tu, .. } => session_append_usage(project_dir.clone(), session_id.clone(), tu),
+                    _ => (),
+                }
+                emit(ev)
+            } },
+        )?
+    rt.checkpoints = checkpoints
+    rt.gate = gate
+    outcome
+}
+
+/// Run one prompt against the configured provider.
+priv fn runtime_run_prompt(mut rt: Runtime, move prompt: str, emit: AgentEvent -> (), approve: ApprovalRequest -> ApprovalDecision, ask: AskRequest -> AskAnswer) -> TurnOutcome
+    needs { std.sys.Fs, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, std.sys.Process, std.sys.Env } fails { AgentError } {
+    let settings = rt.settings.clone()
+    runtime_run_with(mut rt, prompt, { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } }, emit, approve, ask)?
+}
