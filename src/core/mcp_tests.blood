@@ -1,0 +1,186 @@
+namespace plasma
+
+test "mcp names and JSON-RPC framing" {
+    assert mcp_request_line(7, "tools/list", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}"
+    assert mcp_notification_line("notifications/initialized") == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    assert mcp_tool_name("git", "status") == "mcp__git__status"
+    let parts = mcp_split_tool("mcp__git__status")
+    let .Some(p) = parts else {
+        assert false
+        return
+    }
+    assert p.server == "git"
+    assert p.tool == "status"
+    assert mcp_split_tool("read_file").is_none()
+    assert mcp_split_tool("mcp__only").is_none()
+    assert mcp_split_tool("mcp__srv__").is_none()
+    assert mcp_split_tool("mcp____x").is_none()
+    assert tools_kind("mcp__git__status") is .Mutating
+}
+
+test "mcp handshake and tools/list over a scripted transport" {
+    let sent: Vec<str> = []
+    let responses: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},{\"name\":\"ping\",\"description\":\"\",\"inputSchema\":{\"type\":\"object\"}}]}}",
+    ]
+    let pos: u64 = 0
+    let hs = mcp_handshake({ line => try {
+        sent.push(line.clone())
+        let out: str = ""
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":") {
+            if pos >= responses.len() {
+                fail McpError { message: "script exhausted" }
+            }
+            out = responses[pos].clone()
+            pos += 1
+        }
+        out
+    } })
+    assert hs.is_ok()
+    let listed = mcp_list_tools({ line => try {
+        sent.push(line.clone())
+        let out: str = ""
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":") {
+            if pos >= responses.len() {
+                fail McpError { message: "script exhausted" }
+            }
+            out = responses[pos].clone()
+            pos += 1
+        }
+        out
+    } }, "demo")
+    assert sent.len() == 3
+    assert sent[0].contains("\"method\":\"initialize\"")
+    assert sent[0].contains("\"protocolVersion\":\"2025-06-18\"")
+    assert sent[1] == mcp_notification_line("notifications/initialized")
+    assert sent[2].contains("\"method\":\"tools/list\"")
+    let .Ok(tools) = listed else {
+        assert false
+        return
+    }
+    assert tools.len() == 2
+    assert tools[0].server == "demo"
+    assert tools[0].name == "echo"
+    assert tools[0].description == "Echo text"
+    assert tools[0].input_schema == "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}"
+    assert tools[1].name == "ping"
+    assert tools[1].input_schema == "{\"type\":\"object\"}"
+}
+
+test "mcp tools/call joins text content, flags isError and surfaces JSON-RPC errors" {
+    let sent: Vec<str> = []
+    let responses: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"line one\"},{\"type\":\"text\",\"text\":\"line two\"}],\"isError\":false}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"xx\"}]}}",
+    ]
+    let pos: u64 = 0
+    let first = mcp_call_tool({ line => try {
+        sent.push(line.clone())
+        let out: str = ""
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":") {
+            if pos >= responses.len() {
+                fail McpError { message: "script exhausted" }
+            }
+            out = responses[pos].clone()
+            pos += 1
+        }
+        out
+    } }, "echo", "{\"text\":\"hi\"}")
+    let .Ok(one) = first else {
+        assert false
+        return
+    }
+    assert one.0 == "line one\nline two"
+    assert !one.1
+    assert sent[0].contains("\"method\":\"tools/call\"")
+    assert sent[0].contains("\"name\":\"echo\"")
+    assert sent[0].contains("\"arguments\":{\"text\":\"hi\"}")
+    let second = mcp_call_tool({ line => try {
+        sent.push(line.clone())
+        let out: str = ""
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":") {
+            if pos >= responses.len() {
+                fail McpError { message: "script exhausted" }
+            }
+            out = responses[pos].clone()
+            pos += 1
+        }
+        out
+    } }, "fail", "")
+    let .Ok(two) = second else {
+        assert false
+        return
+    }
+    assert two.0 == "boom"
+    assert two.1
+    assert sent[1].contains("\"arguments\":{}")
+    let third = mcp_call_tool({ line => try {
+        sent.push(line.clone())
+        let out: str = ""
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":") {
+            if pos >= responses.len() {
+                fail McpError { message: "script exhausted" }
+            }
+            out = responses[pos].clone()
+            pos += 1
+        }
+        out
+    } }, "nope", "{}")
+    let .Err(e) = third else {
+        assert false
+        return
+    }
+    assert e.message == "MCP error -32601: Method not found"
+    let fourth = mcp_call_tool({ line => try {
+        sent.push(line.clone())
+        let out: str = ""
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":") {
+            if pos >= responses.len() {
+                fail McpError { message: "script exhausted" }
+            }
+            out = responses[pos].clone()
+            pos += 1
+        }
+        out
+    } }, "img", "{}")
+    let .Ok(four) = fourth else {
+        assert false
+        return
+    }
+    assert four.0 == "[image]"
+    assert !four.1
+}
+
+test "mcp servers parse from [[mcp]], project overrides global, empty manager is inert" {
+    let text = "[[mcp]]\nname = \"fs\"\ncommand = \"node\"\nargs = [\"fs.js\", \"--ro\"]\n\n[[mcp]]\nname = \"broken\"\ncommand = \"\"\n\n[other]\nx = 1\n"
+    let parsed = parse_mcp_servers(text)
+    assert parsed.len() == 1
+    assert parsed[0].name == "fs"
+    assert parsed[0].command == "node"
+    assert parsed[0].args.len() == 2
+    assert parsed[0].args[1] == "--ro"
+    assert parse_mcp_servers("not = [valid").len() == 0
+    let proj: Vec<McpServerSpec> = [McpServerSpec { name: "shared", command: "proj-cmd", args: [] }]
+    let glob: Vec<McpServerSpec> = [
+        McpServerSpec { name: "shared", command: "glob-cmd", args: [] },
+        McpServerSpec { name: "extra", command: "glob-2", args: [] },
+    ]
+    let merged = merge_mcp_servers(proj, glob)
+    assert merged.len() == 2
+    assert merged[0].command == "proj-cmd"
+    assert merged[1].name == "extra"
+    provide { std.sys.Host } {
+        let mgr = mcp_manager_new()
+        assert mcp_manager_specs(mgr).len() == 0
+        assert mcp_manager_status_text(mgr).contains("no MCP servers configured")
+        let out = mcp_manager_call(mgr, "mcp__x__y", "{}")
+        assert out.is_error
+        assert out.content.contains("not connected")
+        let out2 = mcp_manager_call(mgr, "read_file", "{}")
+        assert out2.is_error
+        assert out2.content.contains("unknown tool")
+    }
+}
