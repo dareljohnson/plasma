@@ -120,6 +120,11 @@ priv fn tools_specs() -> Vec<ToolSpec> {
             description: "Load a Claude-compatible skill by name (from .plasma/skills, .claude/skills or ~/.claude/skills). Returns the skill body and its directory.",
             parameters_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Skill name\"}},\"required\":[\"name\"]}",
         },
+        ToolSpec {
+            name: "task",
+            description: "Delegate a self-contained task to a subagent with a fresh context (same workspace tools, no nesting, 20 turns). Returns the subagent final report.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\",\"description\":\"Short task label\"},\"prompt\":{\"type\":\"string\",\"description\":\"Complete instructions for the subagent\"}},\"required\":[\"description\",\"prompt\"]}",
+        },
     ]
 }
 

@@ -97,6 +97,9 @@ priv fn runtime_run_with(
     }
     let workspace = rt.workspace.clone()
     let gate = rt.gate.clone()
+    let gate_for_sub = rt.gate.clone()
+    let model_name = rt.model.clone()
+    let sub_usage = usage_zero()
     let outcome = agent_run_turn(
             mut rt.state,
             cfg,
@@ -116,7 +119,7 @@ priv fn runtime_run_with(
                     },
                 }
             } },
-            { call => {
+            { call, sub_stream => {
                 let name = call.name.clone()
                 if name == "write_file" || name == "edit_file" {
                     let rel = tool_arg_str(call.arguments, "path") ?? ""
@@ -126,6 +129,16 @@ priv fn runtime_run_with(
                             checkpoint_snapshot(mut checkpoints, workspace.clone(), rel, full)
                         }
                     }
+                }
+                if name == "task" {
+                    let task_prompt = tool_arg_str(call.arguments, "prompt") ?? ""
+                    let task_desc = tool_arg_str(call.arguments, "description") ?? "task"
+                    if task_prompt.trim().len() == 0 {
+                        return tool_err("task: prompt is required")
+                    }
+                    let pair = subagent_run(SubagentRequest { workspace: workspace.clone(), description: task_desc, prompt: task_prompt, model: model_name.clone() }, gate_for_sub.clone(), sub_stream, ask)
+                    sub_usage = usage_add(sub_usage, pair.1)
+                    return pair.0
                 }
                 tools_run(workspace.clone(), call, ask)
             } },
@@ -145,7 +158,12 @@ priv fn runtime_run_with(
         )?
     rt.checkpoints = checkpoints
     rt.gate = gate
-    outcome
+    let mut_outcome = outcome
+    if sub_usage.input_tokens + sub_usage.output_tokens > 0 {
+        mut_outcome.usage = usage_add(mut_outcome.usage, sub_usage)
+        rt.state.usage = usage_add(rt.state.usage, sub_usage)
+    }
+    mut_outcome
 }
 
 /// Run one prompt against the configured provider.
