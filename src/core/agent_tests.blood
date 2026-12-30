@@ -34,7 +34,7 @@ test "agent streams text, runs the tool, feeds the result back and finishes" {
                     approvals.push(req.tool.clone())
                     .AllowOnce
                 } },
-                { call => {
+                { call, _s => {
                     ran.push(call.name.clone())
                     ToolOutcome { content: "file body", is_error: false }
                 } },
@@ -84,7 +84,7 @@ test "agent stops at max turns" {
                     "loop forever",
                     { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
                     { _req => .AllowOnce },
-                    { _call => ToolOutcome { content: "ok", is_error: false } },
+                    { _call, _s => ToolOutcome { content: "ok", is_error: false } },
                     { _ev => () },
                 )?
             }
@@ -113,7 +113,7 @@ test "agent records a denied tool call and lets the model continue" {
                 "read it",
                 { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
                 { _req => .Deny },
-                { call => {
+                { call, _s => {
                     ran.push(call.name.clone())
                     ToolOutcome { content: "should not run", is_error: false }
                 } },
@@ -142,7 +142,7 @@ test "agent reports cancellation when the stream is cancelled" {
             "hello",
             { _req, _on_text => Result.Err(ProviderError { message: "request cancelled", retryable: false }) },
             { _req => .AllowOnce },
-            { _call => ToolOutcome { content: "", is_error: false } },
+            { _call, _s => ToolOutcome { content: "", is_error: false } },
             { _ev => () },
         )?
         assert outcome.stop_reason is .Cancelled
