@@ -1,0 +1,90 @@
+namespace plasma
+
+priv fn tui_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: 0 }
+}
+
+test "tui renders transcript, input line and status bar" {
+    let state = tui_state_new()
+    state.model = "m1".clone()
+    state.mode = "ask".clone()
+    state.input = "hi there".clone()
+    tui_append_delta(mut state, "hello".clone())
+    tui_append_delta(mut state, " world\nsecond line".clone())
+    let app = tui.TestApp.new<TuiMsg>(80, 20)
+    app.draw { mut v => tui_draw(state, mut v) }
+    assert app.contains("hello world")
+    assert app.contains("second line")
+    assert app.contains("plasma> hi there")
+    assert app.contains("m1 | ask | ready")
+}
+
+test "tui handles typing, backspace and slash commands" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        let a1 = tui_on_event(mut state, tui_key('h'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('i'), [], mut rt)
+        assert a1 is .Redraw
+        assert state.input == "hi"
+        let b1 = tui_on_event(mut state, tui_key(terminal.KEY_BACKSPACE), [], mut rt)
+        assert b1 is .Redraw
+        assert state.input == "h"
+        let _ = tui_on_event(mut state, tui_key(terminal.KEY_BACKSPACE), [], mut rt)
+        assert state.input == ""
+        // /cost through the key handler
+        let _ = tui_on_event(mut state, tui_key('/'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('c'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('o'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('s'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('t'), [], mut rt)
+        let e1 = tui_on_event(mut state, tui_key(terminal.KEY_ENTER), [], mut rt)
+        assert e1 is .Redraw
+        assert state.lines[state.lines.len() - 1].contains("tokens: input 0")
+        // /mode yolo switches the permission mode
+        for ch in "/mode yolo".chars() {
+            let _ = tui_on_event(mut state, tui_key(ch), [], mut rt)
+        }
+        let _ = tui_on_event(mut state, tui_key(terminal.KEY_ENTER), [], mut rt)
+        assert rt.settings.permission_mode is .Yolo
+        assert state.lines[state.lines.len() - 1].contains("mode: yolo")
+        // /quit asks the loop to stop
+        let _ = tui_on_event(mut state, tui_key('/'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('q'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('u'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('i'), [], mut rt)
+        let _ = tui_on_event(mut state, tui_key('t'), [], mut rt)
+        let q = tui_on_event(mut state, tui_key(terminal.KEY_ENTER), [], mut rt)
+        assert q is .Quit
+    }
+}
+
+test "tui turn streams text and tool lines into the transcript" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui_turn")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        pr_write(ws, "note.txt", "tool says hi")
+        let rt = fake_runtime(ws, .Yolo)
+        let fake = fake_provider([
+            fake_tool_turn("Reading.", [ToolCall { id: "t1", name: "read_file", arguments: "{\"path\":\"note.txt\"}" }]),
+            fake_text_turn("Done: tool says hi"),
+        ])
+        let state = tui_state_new()
+        tui_turn_with(mut state, mut rt, "read note".clone(), { req, on_text => try { fake_stream(mut fake, req, on_text)? } })
+        let all: str = ""
+        for l in state.lines {
+            all.push(l.clone())
+            all.push("\n")
+        }
+        assert all.contains("you> read note")
+        assert all.contains("> read_file")
+        assert all.contains("ok read_file")
+        assert all.contains("Done: tool says hi")
+        assert state.status == "ready"
+        assert !state.busy
+    }
+}
