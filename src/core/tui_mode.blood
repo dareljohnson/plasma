@@ -1,9 +1,16 @@
 namespace plasma
 
-/// Widget message type for the TUI view (the TUI handles keys directly in `tui_on_event`).
+/// Widget message type for the TUI view (keys are handled directly by `tui_key_step`).
 @derive(Copy)
 pub enum TuiMsg {
     Noop
+}
+
+/// Result of feeding one terminal event to the TUI state.
+pub enum TuiStep {
+    Idle
+    Quit
+    Submit { text: str }
 }
 
 priv fn permission_mode_name(m: PermissionMode) -> str {
@@ -15,7 +22,7 @@ priv fn permission_mode_name(m: PermissionMode) -> str {
     }
 }
 
-/// Screen state of the interactive TUI (owned by `tui.run`).
+/// Screen state of the interactive TUI.
 pub struct TuiState {
     pub lines: Vec<str>
     pub input: str
@@ -24,9 +31,18 @@ pub struct TuiState {
     pub modal: u8
     pub modal_title: str
     pub modal_body: Vec<str>
+    pub modal_options: Vec<str>
     pub model: str
     pub mode: str
     pub status: str
+}
+
+/// Terminal-bound UI context behind a mutex so turn callbacks can repaint during a turn.
+pub struct TuiUi {
+    pub state: TuiState
+    r: tui.Runtime<TuiMsg>
+    h: terminal.Host
+    wake: terminal.WakeChannel
 }
 
 pub fn tui_state_new() -> TuiState {
@@ -38,6 +54,7 @@ pub fn tui_state_new() -> TuiState {
         modal: 0,
         modal_title: "",
         modal_body: [],
+        modal_options: [],
         model: "",
         mode: "",
         status: "ready".clone(),
@@ -61,11 +78,23 @@ priv fn tui_append_delta(mut s: TuiState, text: str) {
     }
 }
 
-/// No widget messages are used; the TUI handles keys directly.
-pub fn tui_on(mut s: TuiState, msg: TuiMsg) -> tui.Action {
-    let _ = s
-    match msg {
-        .Noop => .None,
+/// Apply one engine event to the transcript state.
+pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
+    match ev.clone() {
+        .TextDelta { text } => tui_append_delta(mut s, text),
+        .ToolStarted { call } => {
+            s.streaming = false
+            let l: str = "> "
+            l.push(call.name)
+            s.lines.push(l)
+        },
+        .ToolFinished { call, is_error, .. } => {
+            s.streaming = false
+            let l: str = if is_error { "x ".clone() } else { "ok ".clone() }
+            l.push(call.name)
+            s.lines.push(l)
+        },
+        _ => (),
     }
 }
 
@@ -91,71 +120,300 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     }
 }
 
-/// Run one prompt on the UI thread, streaming its events into the transcript.
-priv fn tui_turn_with(mut s: TuiState, mut rt: Runtime, prompt: str, stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
-    s.busy = true
-    s.streaming = false
-    s.status = "thinking...".clone()
-    let shown: str = "you> "
-    shown.push(prompt.clone())
-    s.lines.push(shown)
+/// Handle one key at the prompt (editing and submit).
+pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
+    let .Key { code, mods, kind, .. } = ev else {
+        return .Idle
+    }
+    if kind == terminal.KEY_RELEASE {
+        return .Idle
+    }
+    if (mods & terminal.MOD_CTRL) != 0 {
+        if code == 'c' || code == 'C' || code == 3 {
+            return .Quit
+        }
+        return .Idle
+    }
+    if s.modal != 0 {
+        return .Idle
+    }
+    if code == terminal.KEY_ENTER {
+        let line = s.input.trim().clone()
+        if line.len() == 0 {
+            return .Idle
+        }
+        s.input = "".clone()
+        if line == "/quit" || line == "/exit" {
+            return .Quit
+        }
+        return .Submit { text: line }
+    }
+    if code == terminal.KEY_BACKSPACE || code == 127 {
+        if s.input.len() > 0 {
+            let n = s.input.len() - 1
+            s.input = s.input[0..n].clone()
+        }
+        return .Idle
+    }
+    if code >= 32 && code < 127 {
+        let b: u8 = (code & 0x7F).to_u8()
+        let bytes: Vec<u8> = [b]
+        match try { std.text.from_utf8(bytes)? } {
+            .Ok(ch) => s.input.push(ch),
+            .Err(_) => (),
+        }
+    }
+    .Idle
+}
+
+/// Key handling while a modal is open: 0 cancels, 1..=2/3 for approval, 1..=9 for ask options.
+pub fn tui_modal_key(s: TuiState, ev: terminal.Event) -> Option<u8> {
+    let .Key { code, mods, kind, .. } = ev else {
+        return .None
+    }
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    if (mods & terminal.MOD_CTRL) != 0 {
+        if code == 'c' || code == 'C' || code == 3 {
+            return .Some(0)
+        }
+        return .None
+    }
+    if s.modal == 1 {
+        if code == 'y' || code == 'Y' {
+            return .Some(1)
+        }
+        if code == 'a' || code == 'A' {
+            return .Some(2)
+        }
+        if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
+            return .Some(0)
+        }
+        return .None
+    }
+    if code == terminal.KEY_ESCAPE || code == '0' {
+        return .Some(0)
+    }
+    if code >= '1' && code <= '9' {
+        let idx = (code - '0').to_u64()
+        if idx <= s.modal_options.len() {
+            return .Some(idx.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn tui_open_approval(mut s: TuiState, tool: str, summary: str) {
+    s.modal = 1
+    s.modal_title = "Allow tool?".clone()
+    let body: Vec<str> = []
+    let l1: str = "tool: "
+    l1.push(tool.clone())
+    body.push(l1)
+    let l2: str = "action: "
+    l2.push(summary.clone())
+    body.push(l2)
+    body.push("y = allow once   a = always allow   n = deny".clone())
+    s.modal_body = body
+    s.status = "waiting for approval".clone()
+}
+
+priv fn tui_open_ask(mut s: TuiState, question: str, options: Vec<str>) {
+    s.modal = 2
+    s.modal_title = question.clone()
+    let body: Vec<str> = []
+    for i in 0..options.len() {
+        let line: str = ""
+        std.text.push_u64(mut line, i + 1)
+        line.push(". ")
+        line.push(options[i].clone())
+        body.push(line)
+    }
+    body.push("press the number of an option, or Esc / 0 to cancel".clone())
+    s.modal_body = body
+    s.modal_options = options.clone()
+    s.status = "waiting for your answer".clone()
+}
+
+/// Render the current state and flush it to the terminal.
+priv fn tui_paint(mut u: TuiUi) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let snap = u.state.clone()
+    let now = u.h.now()
+    let _ = u.r.render(now, |mut v| tui_draw(snap, mut v))
+    let _ = u.r.flush(mut u.h)
+}
+
+/// Paint, block for input and decode the events; `None` when the terminal is gone.
+priv fn tui_wait_events(mut u: TuiUi) -> Option<Vec<terminal.Event>>
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    tui_paint(mut u)
+    let scratch: [u8; 4096] = [0; 4096]
+    let ready = u.r.poll_host(mut u.h, u.wake, 0, mut scratch)
+    if ready < 0 {
+        return .None
+    }
+    let events: Vec<terminal.Event> = []
+    u.r.step_bytes(b"", u.h.now(), mut events)
+    .Some(events)
+}
+
+/// One poll step: paint, wait, and apply the keys that arrived.
+priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let batch = tui_wait_events(mut u)?
+    for i in 0..batch.len() {
+        let ev = batch[i]
+        let step = tui_key_step(mut u.state, ev)
+        match step {
+            .Idle => (),
+            .Quit => return .Some(.Quit),
+            .Submit { text } => return .Some(.Submit { text }),
+        }
+    }
+    .Some(.Idle)
+}
+
+/// Apply one engine event on the UI thread and repaint immediately.
+priv fn tui_emit_event(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, ev: AgentEvent) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    std.sync.Shared.with_mutex(ui, { mut u => {
+        tui_apply_event(mut u.state, ev.clone())
+        tui_paint(mut u)
+    } })
+}
+
+/// Wait for the user's approval decision in the modal (paints while waiting).
+priv fn tui_wait_approval(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) -> ApprovalDecision
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    loop {
+        let ans: Option<u8> = std.sync.Shared.with_mutex(ui, { mut u => {
+            let batch = tui_wait_events(mut u)
+            match batch {
+                .None => .Some(0u8),
+                .Some(events) => {
+                    let out: Option<u8> = .None
+                    let snap = u.state.clone()
+                    for i in 0..events.len() {
+                        let ev = events[i]
+                        if out.is_none() {
+                            let k = tui_modal_key(snap, ev)
+                            if k is .Some(v) {
+                                out = .Some(v)
+                            }
+                        }
+                    }
+                    if out is .Some(_) {
+                        u.state.modal = 0
+                        u.state.status = "running".clone()
+                    }
+                    out
+                },
+            }
+        } })
+        match ans {
+            .Some(2u8) => return .AllowSession,
+            .Some(1u8) => return .AllowOnce,
+            .Some(_) => return .Deny,
+            .None => continue,
+        }
+    }
+}
+
+/// Wait for the user's ask_user_question answer in the modal (paints while waiting).
+priv fn tui_wait_answer(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) -> AskAnswer
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    loop {
+        let ans: Option<AskAnswer> = std.sync.Shared.with_mutex(ui, { mut u => {
+            let batch = tui_wait_events(mut u)
+            match batch {
+                .None => .Some(AskAnswer { selected: [], cancelled: true }),
+                .Some(events) => {
+                    let out: Option<AskAnswer> = .None
+                    let snap = u.state.clone()
+                    for i in 0..events.len() {
+                        let ev = events[i]
+                        if out.is_none() {
+                            let k = tui_modal_key(snap, ev)
+                            if k is .Some(v) {
+                                if v == 0u8 {
+                                    out = .Some(AskAnswer { selected: [], cancelled: true })
+                                } else {
+                                    let idx = v.to_u64() - 1
+                                    if idx < u.state.modal_options.len() {
+                                        let chosen: Vec<str> = [u.state.modal_options[idx].clone()]
+                                        out = .Some(AskAnswer { selected: chosen, cancelled: false })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if out is .Some(_) {
+                        u.state.modal = 0
+                        u.state.status = "running".clone()
+                    }
+                    out
+                },
+            }
+        } })
+        match ans {
+            .Some(a) => return a,
+            .None => continue,
+        }
+    }
+}
+
+/// Run one prompt on the UI thread: repaints as events stream and prompts for approvals.
+priv fn tui_turn_with(
+    ui: std.sync.Shared<std.sync.Mutex<TuiUi>>,
+    mut rt: Runtime,
+    prompt: str,
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env,
+          terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    std.sync.Shared.with_mutex(ui, { mut u => {
+        u.state.busy = true
+        u.state.streaming = false
+        u.state.status = "thinking...".clone()
+    } })
     let res: Result<TurnOutcome, AgentError> = try {
         runtime_run_with(
             mut rt,
             prompt.clone(),
             stream,
-            { ev => {
-                match ev {
-                    .TextDelta { text } => tui_append_delta(mut s, text.clone()),
-                    .ToolStarted { call } => {
-                        s.streaming = false
-                        let l: str = "> "
-                        l.push(call.name.clone())
-                        s.lines.push(l)
-                    },
-                    .ToolFinished { call, is_error, .. } => {
-                        s.streaming = false
-                        let l: str = if is_error { "x ".clone() } else { "ok ".clone() }
-                        l.push(call.name.clone())
-                        s.lines.push(l)
-                    },
-                    _ => (),
-                }
+            { ev => tui_emit_event(ui, ev) },
+            { req => {
+                std.sync.Shared.with_mutex(ui, { mut u => tui_open_approval(mut u.state, req.tool.clone(), req.summary.clone()) })
+                tui_wait_approval(ui)
             } },
             { req => {
-                // The event loop is blocked while a turn runs, so gated tools are denied here;
-                // use accept-edits or yolo mode to let edits and shell commands run.
-                let _ = req
-                .Deny
+                let labels: Vec<str> = []
+                for o in req.options {
+                    labels.push(o.label.clone())
+                }
+                std.sync.Shared.with_mutex(ui, { mut u => tui_open_ask(mut u.state, req.question.clone(), labels.clone()) })
+                tui_wait_answer(ui)
             } },
-            { _r => AskAnswer { selected: [], cancelled: true } },
         )?
     }
-    s.busy = false
-    s.streaming = false
+    let status_text: str = ""
+    let err_line: str = ""
     match move res {
         .Ok(outcome) => {
-            if outcome.stop_reason is .Cancelled {
-                s.status = "cancelled".clone()
-            } else {
-                s.status = "ready".clone()
-            }
+            status_text = if outcome.stop_reason is .Cancelled { "cancelled" } else { "ready" }
         },
         .Err(e) => {
-            s.status = "error".clone()
-            let l: str = "error: "
-            l.push(e.message)
-            s.lines.push(l)
+            status_text = "error"
+            err_line = "error: "
+            err_line.push(e.message)
         },
     }
-}
-
-/// Run one prompt against the configured provider on the UI thread.
-priv fn tui_turn(mut s: TuiState, mut rt: Runtime, prompt: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process, std.sys.Env } {
-    let settings = rt.settings.clone()
-    tui_turn_with(mut s, mut rt, prompt, { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } })
+    std.sync.Shared.with_mutex(ui, { mut u => {
+        u.state.busy = false
+        u.state.streaming = false
+        u.state.status = status_text.clone()
+        if err_line.len() > 0 {
+            u.state.lines.push(err_line.clone())
+        }
+    } })
 }
 
 /// Handle one slash command in the TUI.
@@ -177,6 +435,7 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys
     if cmd == "/model" {
         if parts.len() >= 2 {
             rt.model = parts[1].clone()
+            s.model = rt.model.clone()
         }
         let msg: str = "model: "
         msg.push(rt.model.clone())
@@ -189,6 +448,7 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys
                 .Some(m) => {
                     rt.settings.permission_mode = m
                     rt.gate = permission_gate(m)
+                    s.mode = permission_mode_name(m)
                 },
                 .None => s.lines.push("unknown mode; use ask, accept-edits, yolo or plan".clone()),
             }
@@ -242,76 +502,67 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys
     s.lines.push(msg)
 }
 
-/// Handle a key that no widget consumed: text editing, submit, and slash commands.
-pub fn tui_on_event(mut s: TuiState, ev: terminal.Event, rx: [u8], mut rt: Runtime) -> tui.Action
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process } {
-    let _ = rx
-    let .Key { code, kind, .. } = ev else {
-        return .None
-    }
-    if kind == terminal.KEY_RELEASE {
-        return .None
-    }
-    if s.modal != 0 {
-        return .None
-    }
-    if code == terminal.KEY_ENTER {
-        let line = s.input.trim().clone()
-        if line.len() == 0 {
-            return .None
-        }
-        s.input = "".clone()
-        if line == "/quit" || line == "/exit" {
-            return .Quit
-        }
-        if line.starts_with("/") {
-            tui_command(mut s, mut rt, line)
-            return .Redraw
-        }
-        tui_turn(mut s, mut rt, line)
-        return .Redraw
-    }
-    if code == terminal.KEY_BACKSPACE || code == 127 {
-        if s.input.len() > 0 {
-            let n = s.input.len() - 1
-            s.input = s.input[0..n].clone()
-            return .Redraw
-        }
-        return .None
-    }
-    if code >= 32 && code < 127 {
-        let b: u8 = (code & 0x7F).to_u8()
-        let bytes: Vec<u8> = [b]
-        match try { std.text.from_utf8(bytes)? } {
-            .Ok(ch) => {
-                s.input.push(ch)
-                .Redraw
-            },
-            .Err(_) => .None,
-        }
-    } else {
-        .None
-    }
-}
-
-/// Interactive full-screen TUI: opens the terminal and runs the event loop.
+/// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
 pub fn tui_run(mut rt: Runtime) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process, std.sys.Env,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let config = tui.RunConfig { title: "Plasma" }
+    let h = tui.open_host(config)
+    if !h.is_tty() {
+        let hc = terminal.Host.close(move h)
+        return if hc == 0 { 0 } else { 1 }
+    }
     let r = tui.Runtime.new<TuiMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        r.resize(ws.ws_col, ws.ws_row)
+    }
     let wake = terminal.WakeChannel.open()
-    defer terminal.WakeChannel.close(move wake)
-    let inbox = std.sync.Channel.new<TuiMsg>(16)
-    defer std.sync.Channel.release(inbox)
     let state = tui_state_new()
     state.model = rt.model.clone()
     state.mode = permission_mode_name(rt.settings.permission_mode)
-    let status = tui.run(
-        mut r, mut state, config, wake, inbox,
-        { mut s, mut v => tui_draw(s, mut v) },
-        { mut s, move msg => tui_on(mut s, msg) },
-        { mut s, ev, rx => tui_on_event(mut s, ev, rx, mut rt) },
-    )
-    if status == 0 { 0 } else { 1 }
+    state.lines.push("Plasma - type a prompt, /help for commands, /quit to exit".clone())
+    let ui = std.sync.Shared.new_mutex<TuiUi>(TuiUi { state, r, h, wake })
+    let quit: bool = false
+    while !quit {
+        let step = std.sync.Shared.with_mutex(ui, { mut u => tui_poll_step(mut u) })
+        match step {
+            .None => quit = true,
+            .Some(.Idle) => (),
+            .Some(.Quit) => quit = true,
+            .Some(.Submit { text }) => {
+                if text.starts_with("/") {
+                    std.sync.Shared.with_mutex(ui, { mut u => tui_command(mut u.state, mut rt, text.clone()) })
+                } else {
+                    std.sync.Shared.with_mutex(ui, { mut u => {
+                        let l: str = "you> "
+                        l.push(text.clone())
+                        u.state.lines.push(l)
+                    } })
+                    let settings = rt.settings.clone()
+                    tui_turn_with(ui, mut rt, text.clone(), { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } })
+                }
+            },
+        }
+    }
+    match std.sync.Shared.try_unwrap_mutex(move ui) {
+        .Ok(u) => {
+            let TuiUi { state, r, h, wake } = u
+            let _ = state
+            let _ = r
+            let hc = terminal.Host.close(move h)
+            terminal.WakeChannel.close(move wake)
+            if hc == 0 { 0 } else { 1 }
+        },
+        .Err(s) => {
+            std.sync.Shared.release_mutex_with(move s, { move u => {
+                let TuiUi { state, r, h, wake } = u
+                let _ = state
+                let _ = r
+                let _ = terminal.Host.close(move h)
+                terminal.WakeChannel.close(move wake)
+            } })
+            1
+        },
+    }
 }
