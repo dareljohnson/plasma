@@ -50,6 +50,10 @@ Runs on Windows 11, macOS (15+, Apple Silicon) and Linux (x64, arm64).
   `release-manifest.json` (attached to the release) records `tag`, `version`, `previous_tag`,
   `commit`, `builds` and `pull_requests` as data. A merged PR is therefore grouped into whichever
   release tag first includes it.
+- **Release numbers:** every published release carries a version (the tag `vX.Y.Z`, matching
+  `package.blood`) and a sequential **release number** `#N` (1-based in publication order; stable
+  when a release is re-uploaded). It is shown in the release title (`Plasma v0.2.0 — Release #2`),
+  as the heading of the release notes, and as `release_number` in `release-manifest.json`.
 
 ## Error reports
 
