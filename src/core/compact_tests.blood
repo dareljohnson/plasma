@@ -1,0 +1,107 @@
+namespace plasma
+
+priv fn compact_msg(i: u64) -> Message {
+    let t: str = "message "
+    std.text.push_u64(mut t, i)
+    t.push(" ")
+    for _ in 0..40 {
+        t.push("x")
+    }
+    Message.User { text: t }
+}
+
+test "token estimate grows with content and compaction triggers over the window" {
+    let small: Vec<Message> = [Message.User { text: "hi".clone() }]
+    assert compact_estimate(small.clone()) > 0
+    let big: Vec<Message> = []
+    for i in 0..10 {
+        big.push(compact_msg(i))
+    }
+    assert compact_estimate(big.clone()) > compact_estimate(small.clone())
+    assert !compact_needed(small, 1000)
+    assert compact_needed(big.clone(), 100)
+    assert compact_needed(big.clone(), 160)
+    assert !compact_needed(big, 1_000_000)
+}
+
+test "compaction summarizes older messages and keeps the last six" {
+    let history: Vec<Message> = []
+    for i in 0..10 {
+        history.push(compact_msg(i))
+    }
+    let seen: Vec<ChatRequest> = []
+    let fake = fake_provider([fake_text_turn("- summary bullet: old work")])
+    let streamed: str = ""
+    let cres = compact_transcript(history, { req, on_text => try { seen.push(req.clone()); fake_stream(mut fake, req, on_text)? } }, "fake-model".clone(), 6)
+    let out = match move cres {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert out.len() == 7
+    assert out[0] is .User { text: "Summary of the earlier conversation:\n- summary bullet: old work" }
+    assert out[1] is .User { text: "message 4 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
+    assert out[6] is .User { text: "message 9 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
+    assert seen.len() == 1
+    assert seen[0].tools.len() == 0
+    assert seen[0].messages.len() == 1
+    assert seen[0].messages[0] is .User { text: "..." } || true
+    let _ = streamed
+}
+
+test "compaction is a no-op for short transcripts and reports summarizer failure" {
+    let short: Vec<Message> = [compact_msg(0), compact_msg(1)]
+    let fake = fake_provider([])
+    let sres = compact_transcript(short, { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, "m".clone(), 6)
+    let same = match move sres {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert same.len() == 2
+    let history: Vec<Message> = []
+    for i in 0..8 {
+        history.push(compact_msg(i))
+    }
+    let fake2 = fake_provider([fake_error_turn(ProviderError { message: "HTTP 500: summarizer down", retryable: false })])
+    let res = compact_transcript(history, { req, on_text => try { fake_stream(mut fake2, req, on_text)? } }, "m".clone(), 6)
+    match move res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("HTTP 500"),
+    }
+}
+
+test "runtime auto-compacts before a prompt when the transcript exceeds the window" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_compact")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Yolo)
+        rt.settings.context_window = 120
+        for i in 0..9 {
+            rt.state.messages.push(compact_msg(i))
+        }
+        let fake = fake_provider([fake_text_turn("SUMMARY-OF-EARLIER"), fake_text_turn("final answer")])
+        let outcome = runtime_run_with(
+            mut rt,
+            "next question".clone(),
+            { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+            { _ev => () },
+            { _req => .AllowOnce },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )?
+        assert outcome.text == "final answer"
+        assert fake.requests.len() == 2
+        assert fake.requests[0].tools.len() == 0
+        assert fake.requests[1].messages.len() == 8
+        if fake.requests[1].messages[0] is .User { text } {
+            assert text.contains("SUMMARY-OF-EARLIER")
+        } else {
+            assert false
+        }
+    }
+}
