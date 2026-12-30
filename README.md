@@ -122,9 +122,9 @@ Recorded from real CLI runs against the local kindi endpoint (frames render the 
 
 ### Video walkthrough
 
-[![Play the Plasma demo video](docs/demo/demo-3-tools.png)](docs/demo/plasma-demo.mp4)
+![Plasma demo — animated recording of real CLI runs](docs/demo/plasma-demo.gif)
 
-[▶ Watch plasma-demo.mp4](docs/demo/plasma-demo.mp4) — `--help`, `endpoints`, installing the Blood skill, a live print-mode tool loop (`read_file`), JSON output, `update --check`.
+[▶ plasma-demo.mp4](docs/demo/plasma-demo.mp4) (full quality) — `--help`, `endpoints`, installing the Blood skill, a live print-mode tool loop (`read_file`), JSON output, `update --check`.
 
 ### Screenshots
 
