@@ -79,6 +79,20 @@ plugin hook); the integration source and steps are in [`integrations/ollama/`](i
 If an Ollama model rejects tools (`HTTP 400: does not support tools`), Plasma retries once without
 tool definitions so plain chat still works.
 
+## Closing issues when a release completes
+
+`close-on-release.yml` runs on the `release: published` event (i.e. after the gated release in
+`release.yml` is approved and published):
+
+- every issue that a grouped PR closes (`Closes #N` / `Fixes #N` in the PR body, via GitHub's
+  `closingIssuesReferences`) is closed with reason `completed`;
+- every open issue in the milestone named like the release tag (e.g. `v0.2.0`) is closed, and
+  that milestone is closed afterwards;
+- each closed issue gets a comment linking the published release.
+
+Merging a PR closes nothing; only publishing the release does. Keep a release's user stories and
+features in its milestone (or write `Closes #N` in the PR body) so they are closed with the release.
+
 ## License
 
 GNU Affero General Public License v3.0 (AGPL-3.0) — see [LICENSE](LICENSE).
