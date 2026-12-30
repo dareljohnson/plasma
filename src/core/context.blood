@@ -113,9 +113,10 @@ priv fn context_git_status(workspace: str) -> str needs { std.sys.Process } {
 }
 
 /// Full system prompt: base instructions + PLASMA.md/AGENTS.md + git branch and status.
-priv fn context_system_prompt(workspace: str) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn context_system_prompt(workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let out: str = context_base_prompt()
     out.push(context_instruction_files(workspace.clone()))
+    out.push(memory_section(join_path(workspace.clone(), ".plasma"), config_global_dir(std.sys.Env.snapshot())))
     if context_git_branch(workspace.clone()) is .Some(branch) {
         out.push("\n# Git\nBranch: ")
         out.push(branch)

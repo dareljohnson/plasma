@@ -110,6 +110,11 @@ priv fn tools_specs() -> Vec<ToolSpec> {
             description: "Replace the task list shown to the user. Each item has content and status: pending, in_progress or completed.",
             parameters_json: "{\"type\":\"object\",\"properties\":{\"todos\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"completed\"]}},\"required\":[\"content\",\"status\"]}}},\"required\":[\"todos\"]}",
         },
+        ToolSpec {
+            name: "memory",
+            description: "Remember a durable rule the user asks you to retain. Actions: list, add (with text), remove (with 1-based index). scope project (default, .plasma/memory.md) or global.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"add\",\"remove\"]},\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"global\"],\"description\":\"Default project\"},\"text\":{\"type\":\"string\",\"description\":\"Rule text for add\"},\"index\":{\"type\":\"integer\",\"description\":\"1-based entry index for remove\"}},\"required\":[\"action\"]}",
+        },
     ]
 }
 
@@ -146,6 +151,8 @@ priv fn tools_run(workspace: str, call: ToolCall, ask: AskRequest -> AskAnswer) 
         tool_ask_user_question(call.arguments, ask)
     } else if name == "todo_write" {
         tool_todo_write(call.arguments)
+    } else if name == "memory" {
+        tool_memory(workspace, call.arguments)
     } else {
         tool_err("unknown tool '${name}'")
     }
