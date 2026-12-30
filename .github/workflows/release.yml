@@ -45,6 +45,11 @@ jobs:
           - os: macos-15
             target: macos-arm64
             bin: plasma
+          - os: macos-15
+            target: macos-x64
+            bin: plasma
+            # Blood has no prebuilt Intel macOS compiler: cross-compile from the arm64 runner.
+            build_target: --target macos-x64
           - os: ubuntu-24.04
             target: linux-x64
             bin: plasma
@@ -88,7 +93,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: blood build plasma.main -o "${{ matrix.bin }}"
+        run: blood build plasma.main -o "${{ matrix.bin }}" ${{ matrix.build_target }}
 
       - name: Package archive
         shell: bash
@@ -203,7 +208,7 @@ jobs:
             echo
             echo "## Builds grouped into ${TAG}"
             echo
-            echo "- Run ${run_url} — targets: windows-x64, macos-arm64, linux-x64, linux-arm64"
+            echo "- Run ${run_url} — targets: windows-x64, macos-arm64, macos-x64, linux-x64, linux-arm64"
             echo "- Commit ${GITHUB_SHA} (tag ${TAG})"
             echo "- Release manifest: release-manifest.json (assets, PRs, build run)"
           } > NOTES.md
@@ -215,7 +220,7 @@ jobs:
             '{release_number: $number, tag: $tag, version: $version,
               previous_tag: (if $prev == "" then null else $prev end),
               repository: $repo, commit: $commit,
-              builds: [{run_id: $run_id, url: $run_url, targets: ["windows-x64", "macos-arm64", "linux-x64", "linux-arm64"]}],
+              builds: [{run_id: $run_id, url: $run_url, targets: ["windows-x64", "macos-arm64", "macos-x64", "linux-x64", "linux-arm64"]}],
               pull_requests: $prs}' > dist/release-manifest.json
           cat dist/release-manifest.json
 
