@@ -4,6 +4,13 @@ priv fn tui_key(code: u32) -> terminal.Event {
     terminal.Event.Key { code, mods: 0, kind: 0 }
 }
 
+priv fn tui_modal_code(s: TuiState, code: u32) -> u8 {
+    match tui_modal_key(s.clone(), tui_key(code)) {
+        .Some(v) => v,
+        .None => 255u8,
+    }
+}
+
 test "tui renders transcript, input line and status bar" {
     let state = tui_state_new()
     state.model = "m1".clone()
@@ -11,80 +18,85 @@ test "tui renders transcript, input line and status bar" {
     state.input = "hi there".clone()
     tui_append_delta(mut state, "hello".clone())
     tui_append_delta(mut state, " world\nsecond line".clone())
-    let app = tui.TestApp.new<TuiMsg>(80, 20)
+    state.modal = 1
+    state.modal_title = "Allow tool?".clone()
+    let body: Vec<str> = ["tool: write_file".clone()]
+    state.modal_body = body
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
     app.draw { mut v => tui_draw(state, mut v) }
     assert app.contains("hello world")
     assert app.contains("second line")
     assert app.contains("plasma> hi there")
     assert app.contains("m1 | ask | ready")
+    assert app.contains("Allow tool?")
+    assert app.contains("tool: write_file")
 }
 
-test "tui handles typing, backspace and slash commands" {
-    provide { http.Client.Host, http.tls.Live } {
+test "tui key handling edits the input and submits commands; mode switching works" {
+    provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("plasma_tui")?
         defer std.r#test.TempDir.close_quiet(move t)
         let ws = std.r#test.TempDir.path(t)
         let rt = fake_runtime(ws, .Ask)
         let state = tui_state_new()
-        let a1 = tui_on_event(mut state, tui_key('h'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('i'), [], mut rt)
-        assert a1 is .Redraw
+        let _ = tui_key_step(mut state, tui_key('h'))
+        let _ = tui_key_step(mut state, tui_key('i'))
         assert state.input == "hi"
-        let b1 = tui_on_event(mut state, tui_key(terminal.KEY_BACKSPACE), [], mut rt)
-        assert b1 is .Redraw
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_BACKSPACE))
         assert state.input == "h"
-        let _ = tui_on_event(mut state, tui_key(terminal.KEY_BACKSPACE), [], mut rt)
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_BACKSPACE))
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_BACKSPACE))
         assert state.input == ""
-        // /cost through the key handler
-        let _ = tui_on_event(mut state, tui_key('/'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('c'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('o'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('s'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('t'), [], mut rt)
-        let e1 = tui_on_event(mut state, tui_key(terminal.KEY_ENTER), [], mut rt)
-        assert e1 is .Redraw
-        assert state.lines[state.lines.len() - 1].contains("tokens: input 0")
-        // /mode yolo switches the permission mode
-        for ch in "/mode yolo".chars() {
-            let _ = tui_on_event(mut state, tui_key(ch), [], mut rt)
+        for ch in "/cost".chars() {
+            let _ = tui_key_step(mut state, tui_key(ch))
         }
-        let _ = tui_on_event(mut state, tui_key(terminal.KEY_ENTER), [], mut rt)
+        let st = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+        let .Submit { text } = st else {
+            assert false
+            return
+        }
+        assert text == "/cost"
+        assert state.input == ""
+        tui_command(mut state, mut rt, text)
+        assert state.lines[state.lines.len() - 1].contains("tokens: input 0")
+        tui_command(mut state, mut rt, "/mode yolo".clone())
         assert rt.settings.permission_mode is .Yolo
-        assert state.lines[state.lines.len() - 1].contains("mode: yolo")
-        // /quit asks the loop to stop
-        let _ = tui_on_event(mut state, tui_key('/'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('q'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('u'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('i'), [], mut rt)
-        let _ = tui_on_event(mut state, tui_key('t'), [], mut rt)
-        let q = tui_on_event(mut state, tui_key(terminal.KEY_ENTER), [], mut rt)
+        assert state.mode == "yolo"
+        for ch in "/quit".chars() {
+            let _ = tui_key_step(mut state, tui_key(ch))
+        }
+        let q = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
         assert q is .Quit
+        let cc = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
+        assert cc is .Quit
     }
 }
 
-test "tui turn streams text and tool lines into the transcript" {
-    provide { http.Client.Host, http.tls.Live } {
-        let t = std.r#test.TempDir.with_prefix("plasma_tui_turn")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let ws = std.r#test.TempDir.path(t)
-        pr_write(ws, "note.txt", "tool says hi")
-        let rt = fake_runtime(ws, .Yolo)
-        let fake = fake_provider([
-            fake_tool_turn("Reading.", [ToolCall { id: "t1", name: "read_file", arguments: "{\"path\":\"note.txt\"}" }]),
-            fake_text_turn("Done: tool says hi"),
-        ])
-        let state = tui_state_new()
-        tui_turn_with(mut state, mut rt, "read note".clone(), { req, on_text => try { fake_stream(mut fake, req, on_text)? } })
-        let all: str = ""
-        for l in state.lines {
-            all.push(l.clone())
-            all.push("\n")
-        }
-        assert all.contains("you> read note")
-        assert all.contains("> read_file")
-        assert all.contains("ok read_file")
-        assert all.contains("Done: tool says hi")
-        assert state.status == "ready"
-        assert !state.busy
-    }
+test "tui modal keys select approvals and ask options" {
+    let state = tui_state_new()
+    state.modal = 1
+    assert tui_modal_code(state.clone(), 'y') == 1u8
+    assert tui_modal_code(state.clone(), 'a') == 2u8
+    assert tui_modal_code(state.clone(), 'n') == 0u8
+    assert tui_modal_code(state.clone(), 'x') == 255u8
+    assert tui_modal_code(state.clone(), terminal.KEY_ESCAPE) == 0u8
+    state.modal = 2
+    state.modal_options = ["Alpha".clone(), "Beta".clone()]
+    assert tui_modal_code(state.clone(), '2') == 2u8
+    assert tui_modal_code(state.clone(), '3') == 255u8
+    assert tui_modal_code(state.clone(), '0') == 0u8
+}
+
+test "tui applies streamed engine events to the transcript" {
+    let state = tui_state_new()
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "hello".clone() })
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: " world\nsecond".clone() })
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t1".clone(), name: "read_file".clone(), arguments: "{}".clone() } })
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t1".clone(), name: "read_file".clone(), arguments: "{}".clone() }, content: "ok".clone(), is_error: false })
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "done".clone() })
+    assert state.lines[0] == "hello world"
+    assert state.lines[1] == "second"
+    assert state.lines[2] == "> read_file"
+    assert state.lines[3] == "ok read_file"
+    assert state.lines[4] == "done"
 }
