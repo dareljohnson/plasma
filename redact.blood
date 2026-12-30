@@ -1,0 +1,339 @@
+namespace plasma
+
+// Secret and PII masking for persisted sessions, memory, transcripts and error text (D31).
+
+priv fn rd_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn rd_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if rd_lower(a.byte(i)) != rd_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rd_starts_ci(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if rd_lower(text.byte(at + i)) != rd_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rd_lower_str(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = rd_lower(s.byte(i))
+        out.push(s[i..i + 1])
+        let _ = b
+    }
+    out
+}
+
+priv fn rd_is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn rd_is_token(b: u8) -> bool {
+    rd_is_word(b) || b == '-' || b == '.' || b == '+' || b == '/' || b == '=' || b == '~'
+}
+
+priv fn rd_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Length in bytes of the UTF-8 sequence starting with `b` (>= 0x80).
+priv fn rd_utf8_len(b: u8) -> u64 {
+    if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn rd_secret_key(name: str) -> bool {
+    rd_eq_ci(name, "password") || rd_eq_ci(name, "passwd") || rd_eq_ci(name, "pwd") || rd_eq_ci(name, "secret") || rd_eq_ci(name, "client_secret")
+        || rd_eq_ci(name, "token") || rd_eq_ci(name, "api_key") || rd_eq_ci(name, "apikey") || rd_eq_ci(name, "access_key")
+        || rd_eq_ci(name, "auth_token") || rd_eq_ci(name, "authorization") || rd_eq_ci(name, "private_key")
+}
+
+priv fn rd_token_prefix(text: str, at: u64) -> bool {
+    if rd_starts_ci(text, at, "sk-") || rd_starts_ci(text, at, "sk-ant-") || rd_starts_ci(text, at, "ghp_") || rd_starts_ci(text, at, "gho_")
+        || rd_starts_ci(text, at, "ghu_") || rd_starts_ci(text, at, "ghs_") || rd_starts_ci(text, at, "github_pat_") || rd_starts_ci(text, at, "xoxb-")
+        || rd_starts_ci(text, at, "xoxp-") || rd_starts_ci(text, at, "akia") || rd_starts_ci(text, at, "eyj") {
+        return true
+    }
+    false
+}
+
+/// End index of a token run starting at `from`.
+priv fn rd_token_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && rd_is_token(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn rd_digits_count(run: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..run.len() {
+        if rd_is_digit(run.byte(i)) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn rd_luhn(run: str) -> bool {
+    let digits: Vec<u8> = []
+    for i in 0..run.len() {
+        let b = run.byte(i)
+        if rd_is_digit(b) {
+            digits.push(b - '0')
+        }
+    }
+    let sum: u64 = 0
+    let from_right: u64 = 0
+    let i = digits.len()
+    while i > 0 {
+        let d: u64 = digits[i - 1].to_u64()
+        if from_right % 2 == 1 {
+            let doubled = d * 2
+            sum += if doubled > 9 { doubled - 9 } else { doubled }
+        } else {
+            sum += d
+        }
+        from_right += 1
+        i -= 1
+    }
+    digits.len() >= 13 && digits.len() <= 19 && sum % 10 == 0
+}
+
+priv fn rd_is_email_local(b: u8) -> bool {
+    rd_is_word(b) || b == '.' || b == '%' || b == '+' || b == '-'
+}
+
+priv fn rd_is_email_domain(b: u8) -> bool {
+    rd_is_word(b) || b == '.' || b == '-'
+}
+
+/// `[REDACTED]` masked copy of `text` with typed markers.
+priv fn redact_text(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let at_boundary = i == 0 || !rd_is_word(text.byte(i - 1))
+        // PEM private key blocks.
+        if rd_starts_ci(text, i, "-----begin") {
+            let end_at = std.bytes.find(text, i, text.len(), "-----END")
+            if end_at < text.len() {
+                let line_end = std.bytes.find(text, end_at, text.len(), "\n")
+                i = if line_end < text.len() { line_end + 1 } else { text.len() }
+                out.push("[REDACTED:SECRET]")
+                continue
+            }
+        }
+        // Bearer / Basic credentials.
+        if at_boundary && (rd_starts_ci(text, i, "bearer ") || rd_starts_ci(text, i, "basic ")) {
+            let keep: u64 = 7
+            out.push(text[i..i + keep])
+            i += keep
+            while i < text.len() && text.byte(i) == ' ' {
+                out.push(" ")
+                i += 1
+            }
+            let _end = rd_token_end(text, i)
+            if _end > i {
+                out.push("[REDACTED:SECRET]")
+                i = _end
+            }
+            continue
+        }
+        // Known token prefixes at a word boundary.
+        if at_boundary && rd_token_prefix(text, i) {
+            let end = rd_token_end(text, i)
+            if end > i + 2 {
+                out.push("[REDACTED:SECRET]")
+                i = end
+                continue
+            }
+        }
+        // key = value / key: value for secret-looking keys.
+        if at_boundary && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_') {
+            let k = i
+            while k < text.len() && (rd_is_word(text.byte(k)) || text.byte(k) == '-') {
+                k += 1
+            }
+            let name = text[i..k]
+            let sep = k
+            if sep < text.len() && (text.byte(sep) == '"' || text.byte(sep) == '\'') {
+                sep += 1
+            }
+            while sep < text.len() && (text.byte(sep) == ' ' || text.byte(sep) == '\t') {
+                sep += 1
+            }
+            if sep < text.len() && (text.byte(sep) == '=' || text.byte(sep) == ':') && rd_secret_key(name) {
+                out.push(name)
+                out.push(text[k..sep])
+                let sep_char = text[sep..sep + 1]
+                out.push(sep_char)
+                let v = sep + 1
+                while v < text.len() && (text.byte(v) == ' ' || text.byte(v) == '\t') {
+                    v += 1
+                }
+                let quoted = v < text.len() && (text.byte(v) == '"' || text.byte(v) == '\'')
+                if rd_eq_ci(name, "authorization") {
+                    let w = v
+                    while w < text.len() && text.byte(w) != '\n' && text.byte(w) != '\r' {
+                        w += 1
+                    }
+                    if w > v {
+                        out.push("[REDACTED:SECRET]")
+                    }
+                    i = w
+                } else if quoted {
+                    let quote = text.byte(v)
+                    out.push(text[v..v + 1])
+                    let w = v + 1
+                    while w < text.len() && text.byte(w) != quote {
+                        w += 1
+                    }
+                    if w > v + 1 {
+                        out.push("[REDACTED:SECRET]")
+                    }
+                    i = w
+                } else {
+                    let w = rd_token_end(text, v)
+                    if w > v {
+                        out.push("[REDACTED:SECRET]")
+                        i = w
+                    } else {
+                        i = sep + 1
+                    }
+                }
+                continue
+            }
+        }
+        // Email addresses.
+        if at_boundary && rd_is_email_local(b) {
+            let k = i
+            while k < text.len() && rd_is_email_local(text.byte(k)) {
+                k += 1
+            }
+            if k > i && k < text.len() && text.byte(k) == '@' {
+                let d = k + 1
+                let e = d
+                while e < text.len() && rd_is_email_domain(text.byte(e)) {
+                    e += 1
+                }
+                let domain = text[d..e]
+                let dot = std.bytes.rfind(domain, ".")
+                if e > d && dot is .Some(dt) {
+                    let tld = domain[dt + 1..]
+                    let all_alpha = tld.len() >= 2
+                    if all_alpha {
+                        let ok = true
+                        for t in 0..tld.len() {
+                            let tb = rd_lower(tld.byte(t))
+                            if tb < 'a' || tb > 'z' {
+                                ok = false
+                            }
+                        }
+                        if ok {
+                            out.push("[REDACTED:EMAIL]")
+                            i = e
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        // Digit runs: SSN-like, Luhn-valid card numbers, phone numbers.
+        if rd_is_digit(b) || (b == '+' && i + 1 < text.len() && rd_is_digit(text.byte(i + 1))) {
+            let k = i
+            while k < text.len() {
+                let c = text.byte(k)
+                if rd_is_digit(c) || c == ' ' || c == '-' || c == '(' || c == ')' || c == '.' || c == '+' {
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            let end = k
+            while end > i && !rd_is_digit(text.byte(end - 1)) {
+                end -= 1
+            }
+            let run = text[i..end]
+            let digits = rd_digits_count(run)
+            let ssn = digits == 9 && run.len() == 11 && run.byte(3) == '-' && run.byte(6) == '-'
+            let card = rd_luhn(run)
+            let phone = digits >= 10 && digits <= 15
+            if ssn || card || phone {
+                out.push("[REDACTED:PII]")
+                i = end
+                continue
+            }
+            out.push(run)
+            i = end
+            continue
+        }
+        // Ordinary byte (UTF-8 safe).
+        if b < 0x80 {
+            out.push(text[i..i + 1])
+            i += 1
+        } else {
+            let n = rd_utf8_len(b)
+            let end = if i + n <= text.len() { i + n } else { text.len() }
+            out.push(text[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+/// Whether a file path looks like it holds credentials and must not be snapshotted.
+priv fn is_sensitive_path(path: str) -> bool {
+    let leaf: str = ""
+    let i = path.len()
+    while i > 0 {
+        let b = path.byte(i - 1)
+        if b == '/' || b == '\\' {
+            let v: view str = path[i..]
+            leaf = v.to_owned()
+            break
+        }
+        i -= 1
+    }
+    if leaf.len() == 0 {
+        leaf = path.clone()
+    }
+    let l = rd_lower_str(leaf)
+    if l == ".env" || l.starts_with(".env.") || l == ".netrc" || l == ".npmrc" || l == ".pypirc" {
+        return true
+    }
+    if l.ends_with(".pem") || l.ends_with(".key") || l.ends_with(".p12") || l.ends_with(".pfx") {
+        return true
+    }
+    if l.starts_with("id_rsa") || l.starts_with("id_ed25519") || l.starts_with("credentials") || l.starts_with("secrets") {
+        return true
+    }
+    false
+}

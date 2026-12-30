@@ -1,0 +1,211 @@
+namespace plasma
+
+/// Per-turn file snapshots under `<project>/.plasma/checkpoints`.
+pub struct CheckpointStore {
+    pub root: str
+    pub turn: u64
+    pub seen: Vec<str>
+}
+
+priv fn checkpoint_store(project_dir: str) -> CheckpointStore {
+    CheckpointStore { root: join_path(project_dir, "checkpoints"), turn: 0, seen: [] }
+}
+
+priv fn turn_name(turn: u64) -> str {
+    let n: str = ""
+    std.text.push_u64(mut n, turn)
+    let out: str = "turn-"
+    let pad = if n.len() >= 4 { 0 } else { 4 - n.len() }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(n)
+    out
+}
+
+priv fn cp_append(manifest: str, line: str) needs { std.sys.Fs } {
+    let prev = fs_read_text_opt(manifest) ?? ""
+    prev.push(line)
+    prev.push("\n")
+    match try { std.sys.Fs.write(manifest, std.bytes.of_str(prev))? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Start a new user turn: reset the per-turn snapshot set and prune turns older than 20.
+priv fn checkpoint_begin_turn(mut store: CheckpointStore, turn: u64) needs { std.sys.Fs } {
+    store.turn = turn
+    store.seen = []
+    let opts = walk.Options { roots: [std.path.OsPath.from_str(store.root.clone())], hidden: true, no_ignore: true }
+    let w = walk.Walk.new(move opts)
+    let old: Vec<str> = []
+    loop {
+        let nxt = w.next()
+        let .Some(e) = nxt else { break }
+        if e.depth == 1 && e.kind is .Dir {
+            let name = e.name.to_str_lossy()
+            if name.starts_with("turn-") {
+                let digits = name.trim()
+                let num_s = digits[5..]
+                let num = std.num.parse_u64(num_s) ?? 0
+                if turn > num + 20 {
+                    old.push(e.path.to_str_lossy())
+                }
+            }
+        }
+    }
+    for p in old {
+        match try { std.sys.Fs.remove_tree(p)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Snapshot `full` (workspace-relative `rel`) before its first mutation in this turn.
+priv fn checkpoint_snapshot(mut store: CheckpointStore, workspace: str, rel: str, full: str) needs { std.sys.Fs } {
+    if store.turn == 0 {
+        return
+    }
+    for s in store.seen {
+        if s == rel {
+            return
+        }
+    }
+    store.seen.push(rel.clone())
+    let dir: str = store.root.clone()
+    dir.push("/")
+    dir.push(turn_name(store.turn))
+    match try { std.sys.Fs.make_dir_all(dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let manifest: str = dir.clone()
+    manifest.push("/manifest.jsonl")
+    if is_sensitive_path(rel) {
+        let line: str = "{\"path\":"
+        line.push(json_quote(rel))
+        line.push(",\"kind\":\"sensitive\"}")
+        cp_append(manifest, line)
+        return
+    }
+    let exists = std.sys.Fs.exists(full) ?? false
+    if exists {
+        let bytes = match try { std.sys.Fs.read(full)? } {
+            .Ok(b) => b,
+            .Err(_) => return,
+        }
+        let blob: str = "blob-"
+        std.text.push_u64(mut blob, store.seen.len())
+        blob.push(".bin")
+        let blob_path: str = dir.clone()
+        blob_path.push("/")
+        blob_path.push(blob)
+        match try { std.sys.Fs.write(blob_path, bytes)? } {
+            .Ok(_) => {
+                let line: str = "{\"path\":"
+                line.push(json_quote(rel))
+                line.push(",\"kind\":\"file\",\"blob\":")
+                line.push(json_quote(blob))
+                line.push("}")
+                cp_append(manifest, line)
+            },
+            .Err(_) => (),
+        }
+    } else {
+        let line: str = "{\"path\":"
+        line.push(json_quote(rel))
+        line.push(",\"kind\":\"created\"}")
+        cp_append(manifest, line)
+    }
+    let _ = workspace
+}
+
+/// Turn numbers that have a checkpoint manifest, ascending.
+priv fn checkpoint_list(store: CheckpointStore) -> Vec<u64> needs { std.sys.Fs } {
+    let turns: Vec<u64> = []
+    let opts = walk.Options { roots: [std.path.OsPath.from_str(store.root.clone())], hidden: true, no_ignore: true }
+    let w = walk.Walk.new(move opts)
+    loop {
+        let nxt = w.next()
+        let .Some(e) = nxt else { break }
+        if e.depth == 1 && e.kind is .Dir {
+            let name = e.name.to_str_lossy()
+            if name.starts_with("turn-") {
+                let num = std.num.parse_u64(name[5..].trim()) ?? 0
+                if num > 0 {
+                    turns.push(num)
+                }
+            }
+        }
+    }
+    turns.sort()
+    turns
+}
+
+/// Restore the workspace to its state before `turn`. Returns human-readable action lines.
+priv fn checkpoint_restore(store: CheckpointStore, workspace: str, turn: u64) -> Vec<str> needs { std.sys.Fs } {
+    let actions: Vec<str> = []
+    let dir: str = store.root.clone()
+    dir.push("/")
+    dir.push(turn_name(turn))
+    let manifest: str = dir.clone()
+    manifest.push("/manifest.jsonl")
+    let text = fs_read_text_opt(manifest) ?? ""
+    if text.len() == 0 {
+        return actions
+    }
+    for line in text.lines() {
+        let c = std.json.Cursor.new(line)
+        let path = tool_arg_str(line, "path") ?? ""
+        let kind = tool_arg_str(line, "kind") ?? ""
+        if path.len() == 0 {
+            continue
+        }
+        let target: str = workspace.clone()
+        target.push("/")
+        target.push(path.clone())
+        if kind == "sensitive" {
+            let a: str = "skipped sensitive file "
+            a.push(path)
+            actions.push(a)
+        } else if kind == "file" {
+            let blob_path: str = dir.clone()
+            blob_path.push("/")
+            blob_path.push(tool_arg_str(line, "blob") ?? "")
+            let bytes = match try { std.sys.Fs.read(blob_path)? } {
+                .Ok(b) => b,
+                .Err(_) => continue,
+            }
+            let parent = std.path.parent(target.clone()) ?? ""
+            if parent.len() > 0 {
+                match try { std.sys.Fs.make_dir_all(parent)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            match try { std.sys.Fs.write(target, bytes)? } {
+                .Ok(_) => {
+                    let a: str = "restored "
+                    a.push(path)
+                    actions.push(a)
+                },
+                .Err(_) => (),
+            }
+        } else if kind == "created" {
+            if std.sys.Fs.exists(target) ?? false {
+                match try { std.sys.Fs.remove(target)? } {
+                    .Ok(_) => {
+                        let a: str = "removed "
+                        a.push(path)
+                        actions.push(a)
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+        let _ = c
+    }
+    actions
+}
