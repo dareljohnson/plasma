@@ -116,6 +116,12 @@ tool definitions so plain chat still works.
 Merging a PR closes nothing; only publishing the release does. Keep a release's user stories and
 features in its milestone (or write `Closes #N` in the PR body) so they are closed with the release.
 
+## Demo
+
+Recorded from real CLI runs against the local kindi endpoint (frames render the captured output):
+
+- [plasma-demo.mp4](docs/demo/plasma-demo.mp4) — walkthrough: help, endpoints, installing the Blood skill, a live print-mode tool loop (read_file), JSON output, update check.
+- Screenshots: [help](docs/demo/demo-0-help.png), [endpoints](docs/demo/demo-1-endpoints.png), [skills](docs/demo/demo-2-skills.png), [tools](docs/demo/demo-3-tools.png), [json](docs/demo/demo-4-json.png), [update](docs/demo/demo-5-update.png)
 ## License
 
 GNU Affero General Public License v3.0 (AGPL-3.0) — see [LICENSE](LICENSE).
