@@ -1,0 +1,149 @@
+namespace plasma
+
+test "builtin presets list openai, openrouter, kindi, ollama, anthropic" {
+    let all = builtin_endpoints()
+    assert all.len() == 5
+    assert endpoint_names(all) == "openai, openrouter, kindi, ollama, anthropic"
+    if find_endpoint(all, "openai") is .Some(e) {
+        assert e.kind is .OpenAi
+        assert e.base_url == "https://api.openai.com/v1"
+        assert e.key_env == "OPENAI_API_KEY"
+        assert e.key_required
+        assert !e.auto_model
+        assert e.model == ""
+    } else {
+        assert false
+    }
+    if find_endpoint(all, "kindi") is .Some(e) {
+        assert e.kind is .OpenAi
+        assert e.base_url == "http://127.0.0.1:8093/v1"
+        assert e.key_env == "KINDI_API_KEY"
+        assert !e.key_required
+        assert e.auto_model
+    } else {
+        assert false
+    }
+    if find_endpoint(all, "ollama") is .Some(e) {
+        assert e.base_url == "http://127.0.0.1:11434/v1"
+        assert e.key_env == "OLLAMA_API_KEY"
+        assert !e.key_required
+        assert e.auto_model
+    } else {
+        assert false
+    }
+    if find_endpoint(all, "openrouter") is .Some(e) {
+        assert e.base_url == "https://openrouter.ai/api/v1"
+        assert e.key_env == "OPENROUTER_API_KEY"
+        assert e.key_required
+        assert !e.auto_model
+    } else {
+        assert false
+    }
+    if find_endpoint(all, "anthropic") is .Some(e) {
+        assert e.kind is .Anthropic
+        assert e.base_url == "https://api.anthropic.com"
+        assert e.key_env == "ANTHROPIC_API_KEY"
+        assert e.key_required
+        assert e.model == "claude-sonnet-5-6"
+    } else {
+        assert false
+    }
+}
+
+test "formatted endpoint lines name the key env without secret values" {
+    if find_endpoint(builtin_endpoints(), "kindi") is .Some(e) {
+        let line = format_endpoint(e)
+        assert line.contains("$$KINDI_API_KEY (optional)")
+        assert line.contains("http://127.0.0.1:8093/v1")
+        assert line.contains("(auto from /models)")
+        assert line.contains("builtin")
+    } else {
+        assert false
+    }
+    if find_endpoint(builtin_endpoints(), "openrouter") is .Some(e) {
+        let line = format_endpoint(e)
+        assert line.contains("$$OPENROUTER_API_KEY (required)")
+        assert line.contains("(required)")
+    } else {
+        assert false
+    }
+}
+
+test "custom endpoints parse from config" {
+    let text = "[endpoints.myproxy]\nkind = \"openai\"\nbase_url = \"http://localhost:8000/v1\"\napi_key_env = \"MYPROXY_KEY\"\nmodel = \"m1\"\nauto_model = false\n"
+    let list = parse_custom_endpoints(text)?
+    assert list.len() == 1
+    assert list[0].name == "myproxy"
+    assert list[0].kind is .OpenAi
+    assert list[0].base_url == "http://localhost:8000/v1"
+    assert list[0].key_env == "MYPROXY_KEY"
+    assert list[0].key_required
+    assert list[0].model == "m1"
+    assert !list[0].auto_model
+    assert !list[0].is_builtin
+}
+
+test "custom endpoint defaults and anthropic kind" {
+    let text = "[endpoints.remote]\nkind = \"anthropic\"\nbase_url = \"https://proxy.example.com\"\nauto_model = true\n"
+    let list = parse_custom_endpoints(text)?
+    assert list.len() == 1
+    assert list[0].kind is .Anthropic
+    assert !list[0].key_required
+    assert list[0].key_env == ""
+    assert list[0].model == ""
+    assert list[0].auto_model
+}
+
+test "empty config yields no custom endpoints" {
+    assert parse_custom_endpoints("")?.len() == 0
+    assert parse_custom_endpoints("# nothing here\n")?.len() == 0
+}
+
+test "custom endpoint validation errors" {
+    let r1 = try { parse_custom_endpoints("[endpoints.bad]\nkind = \"fake\"\nbase_url = \"http://x\"\n")? }
+    match move r1 {
+        .Err(e) => assert e.message.contains("kind must be openai or anthropic"),
+        .Ok(_) => assert false,
+    }
+    let r2 = try { parse_custom_endpoints("[endpoints.bad]\nkind = \"openai\"\n")? }
+    match move r2 {
+        .Err(e) => assert e.message.contains("base_url is required"),
+        .Ok(_) => assert false,
+    }
+    let r3 = try { parse_custom_endpoints("[endpoints\n")? }
+    match move r3 {
+        .Err(e) => assert e.message.contains("invalid TOML"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "project custom endpoint overrides global and builtin" {
+    let global = parse_custom_endpoints("[endpoints.kindi]\nbase_url = \"http://127.0.0.1:7001/v1\"\n")?
+    let project = parse_custom_endpoints("[endpoints.kindi]\nbase_url = \"http://127.0.0.1:7002/v1\"\n[endpoints.extra]\nbase_url = \"http://127.0.0.1:7003/v1\"\nmodel = \"x\"\n")?
+    let merged = merge_endpoints(project, global)
+    assert merged.len() == 6
+    if find_endpoint(merged, "kindi") is .Some(e) {
+        assert e.base_url == "http://127.0.0.1:7002/v1"
+        assert !e.is_builtin
+    } else {
+        assert false
+    }
+    if find_endpoint(merged, "extra") is .Some(e) {
+        assert e.base_url == "http://127.0.0.1:7003/v1"
+    } else {
+        assert false
+    }
+}
+
+test "endpoints listing contains all presets and no secrets" {
+    let listing = config_endpoints_listing(.None, .None)?
+    assert listing.contains("openai")
+    assert listing.contains("openrouter")
+    assert listing.contains("kindi")
+    assert listing.contains("ollama")
+    assert listing.contains("anthropic")
+    assert listing.contains("builtin")
+    let with_custom = config_endpoints_listing(.Some("[endpoints.mine]\nbase_url = \"http://127.0.0.1:4321/v1\"\nmodel = \"m\"\n"), .None)?
+    assert with_custom.contains("mine")
+    assert with_custom.contains("custom")
+}
