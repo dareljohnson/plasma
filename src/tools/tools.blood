@@ -115,6 +115,11 @@ priv fn tools_specs() -> Vec<ToolSpec> {
             description: "Remember a durable rule the user asks you to retain. Actions: list, add (with text), remove (with 1-based index). scope project (default, .plasma/memory.md) or global.",
             parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"add\",\"remove\"]},\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"global\"],\"description\":\"Default project\"},\"text\":{\"type\":\"string\",\"description\":\"Rule text for add\"},\"index\":{\"type\":\"integer\",\"description\":\"1-based entry index for remove\"}},\"required\":[\"action\"]}",
         },
+        ToolSpec {
+            name: "skill",
+            description: "Load a Claude-compatible skill by name (from .plasma/skills, .claude/skills or ~/.claude/skills). Returns the skill body and its directory.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Skill name\"}},\"required\":[\"name\"]}",
+        },
     ]
 }
 
@@ -153,6 +158,8 @@ priv fn tools_run(workspace: str, call: ToolCall, ask: AskRequest -> AskAnswer) 
         tool_todo_write(call.arguments)
     } else if name == "memory" {
         tool_memory(workspace, call.arguments)
+    } else if name == "skill" {
+        tool_skill(workspace, call.arguments)
     } else {
         tool_err("unknown tool '${name}'")
     }
