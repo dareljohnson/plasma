@@ -1,0 +1,301 @@
+namespace plasma
+
+// Claude-compatible skills (scn-23): directories holding SKILL.md with YAML frontmatter
+// (name, description, allowed-tools) and a markdown body. Roots, highest priority first:
+// <workspace>/.plasma/skills, <workspace>/.claude/skills, <home>/.claude/skills.
+
+pub struct SkillInfo {
+    pub name: str
+    pub description: str
+    pub allowed_tools: Vec<str>
+    pub body: str
+    pub dir: str
+    pub source: str
+}
+
+priv fn skills_home(env: std.sys.EnvMap) -> str {
+    match env.get("USERPROFILE") {
+        .Some(v) => v.clone(),
+        .None => match env.get("HOME") {
+            .Some(v) => v.clone(),
+            .None => ".".clone(),
+        },
+    }
+}
+
+priv fn skills_unquote(s: str) -> str {
+    if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) {
+        let v: view str = s[1..s.len() - 1]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+/// Parse SKILL.md frontmatter and body. `.None` when name or description is missing.
+priv fn skills_parse(text: str) -> Option<SkillInfo> {
+    let first_nl = std.bytes.find(text, 0, text.len(), "\n")
+    if first_nl >= text.len() {
+        return .None
+    }
+    let head_v: view str = text[0..first_nl]
+    if head_v.to_owned().trim() != "---" {
+        return .None
+    }
+    let close = std.bytes.find(text, first_nl + 1, text.len(), "\n---")
+    if close >= text.len() {
+        return .None
+    }
+    let fm_v: view str = text[first_nl + 1..close]
+    let fm = fm_v.to_owned()
+    let body_v: view str = text[close + 4..]
+    let body = body_v.to_owned().trim().clone()
+    let name: str = ""
+    let description: str = ""
+    let allowed: Vec<str> = []
+    for line in fm.lines() {
+        let l = line.trim()
+        let idx = l.find(":") ?? 0
+        if idx == 0 {
+            continue
+        }
+        let key_v: view str = l[0..idx]
+        let key = key_v.to_owned()
+        let val_v: view str = l[idx + 1..]
+        let val = skills_unquote(val_v.to_owned().trim().clone())
+        if key == "name" {
+            name = val
+        } else if key == "description" {
+            description = val
+        } else if key == "allowed-tools" {
+            for part in val.split(",") {
+                let p = part.trim().clone()
+                if p.len() > 0 {
+                    allowed.push(p)
+                }
+            }
+        }
+    }
+    if name.len() == 0 || description.len() == 0 {
+        return .None
+    }
+    .Some(SkillInfo { name, description, allowed_tools: allowed, body, dir: "".clone(), source: "".clone() })
+}
+
+priv fn skills_from_root(root: str, source: str) -> Vec<SkillInfo> needs { std.sys.Fs } {
+    let out: Vec<SkillInfo> = []
+    if !(std.sys.Fs.exists(root.clone()) ?? false) {
+        return out
+    }
+    let opts = walk.Options { roots: [std.path.OsPath.from_str(root.clone())], hidden: true, no_ignore: true }
+    let w = walk.Walk.new(move opts)
+    loop {
+        let nxt = w.next()
+        let .Some(e) = nxt else { break }
+        if e.depth == 2 && e.kind is .File {
+            let name = e.name.to_str_lossy()
+            if name == "SKILL.md" {
+                let path = e.path.to_str_lossy()
+                if fs_read_text_opt(path.clone()) is .Some(text) {
+                    if skills_parse(text) is .Some(s) {
+                        let parent = path_parent(path)
+                        out.push(SkillInfo {
+                            name: s.name,
+                            description: s.description,
+                            allowed_tools: s.allowed_tools,
+                            body: s.body,
+                            dir: parent,
+                            source: source.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Discover skills from the three roots; a higher-priority root wins on a name clash.
+priv fn skills_discover(workspace: str, home: str) -> Vec<SkillInfo> needs { std.sys.Fs } {
+    let out: Vec<SkillInfo> = []
+    let roots: Vec<(str, str)> = [
+        (join_path(join_path(workspace.clone(), ".plasma"), "skills"), "workspace".clone()),
+        (join_path(join_path(workspace.clone(), ".claude"), "skills"), "project".clone()),
+        (join_path(join_path(home.clone(), ".claude"), "skills"), "user".clone()),
+    ]
+    for r in roots {
+        for s in skills_from_root(r.0.clone(), r.1.clone()) {
+            let dup = false
+            for existing in out {
+                if existing.name == s.name {
+                    dup = true
+                }
+            }
+            if !dup {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn skills_find(skills: Vec<SkillInfo>, name: str) -> Option<SkillInfo> {
+    for s in skills {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// System-prompt section listing skill names, sources and descriptions.
+priv fn skills_section(skills: Vec<SkillInfo>) -> str {
+    if skills.len() == 0 {
+        return ""
+    }
+    let out: str = "\n# Skills (Claude-compatible; call the skill tool with a name when it matches the task)\n"
+    for s in skills {
+        out.push("- ")
+        out.push(s.name.clone())
+        out.push(" (")
+        out.push(s.source.clone())
+        out.push("): ")
+        out.push(s.description.clone())
+        out.push("\n")
+    }
+    out
+}
+
+/// `plasma skills list` text.
+priv fn skills_listing(skills: Vec<SkillInfo>) -> str {
+    if skills.len() == 0 {
+        return "no skills found (.plasma/skills, .claude/skills, ~/.claude/skills)\n"
+    }
+    let out: str = ""
+    for s in skills {
+        out.push(s.name.clone())
+        out.push(" [")
+        out.push(s.source.clone())
+        out.push("] ")
+        out.push(s.description.clone())
+        out.push("  (")
+        out.push(s.dir.clone())
+        out.push(")\n")
+    }
+    out
+}
+
+/// The `skill` tool: return the loaded skill's body and directory, or list the available names.
+priv fn tool_skill(workspace: str, args: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Env } {
+    let name = tool_arg_str(args, "name") ?? ""
+    let home = skills_home(std.sys.Env.snapshot())
+    let skills = skills_discover(workspace, home)
+    if name.len() == 0 {
+        return tool_err("skill: 'name' is required")
+    }
+    for s in skills.clone() {
+        if s.name == name {
+            let out: str = "Skill ${s.name} (directory: ${s.dir})\n\n"
+            out.push(s.body.clone())
+            return tool_ok(out)
+        }
+    }
+    let msg: str = "skill: unknown skill '$name'; available:"
+    for s in skills {
+        msg.push(" ")
+        msg.push(s.name.clone())
+    }
+    tool_err(msg)
+}
+
+/// Copy a skill directory (valid SKILL.md required) into <workspace>/.claude/skills/<name>/.
+priv fn skills_install_dir(workspace: str, src: str, force: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let src_abs = match try { std.sys.Fs.resolve(src.clone())? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err("skill directory not found: $src"),
+    }
+    let md = join_path(src_abs.clone(), "SKILL.md")
+    let text = match fs_read_text_opt(md) {
+        .Some(t) => t,
+        .None => return .Err("no SKILL.md in $src"),
+    }
+    let .Some(skill) = skills_parse(text) else {
+        return .Err("SKILL.md in $src needs frontmatter with name and description")
+    }
+    let dest = join_path(join_path(join_path(workspace.clone(), ".claude"), "skills"), skill.name.clone())
+    if (std.sys.Fs.exists(dest.clone()) ?? false) && !force {
+        return .Err("skill '${skill.name}' already exists at $dest (use --force to overwrite)")
+    }
+    if std.sys.Fs.exists(dest.clone()) ?? false {
+        match try { std.sys.Fs.remove_tree(dest.clone())? } {
+            .Ok(_) => (),
+            .Err(_) => return .Err("could not replace $dest"),
+        }
+    }
+    match try { std.sys.Fs.make_dir_all(dest.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return .Err("could not create $dest"),
+    }
+    let opts = walk.Options { roots: [std.path.OsPath.from_str(src_abs.clone())], hidden: true, no_ignore: true }
+    let w = walk.Walk.new(move opts)
+    loop {
+        let nxt = w.next()
+        let .Some(e) = nxt else { break }
+        if e.kind is .File {
+            let full = e.path.to_str_lossy()
+            let rel = rel_path(src_abs, full)
+            let dst = join_path(dest, rel.clone())
+            let parent = path_parent(dst.clone())
+            if parent.len() > 0 {
+                match try { std.sys.Fs.make_dir_all(parent)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            let rd = try { std.sys.Fs.read(full)? }
+            if rd is .Ok(bytes) {
+                match try { std.sys.Fs.write(dst, bytes)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    let out: str = "installed skill "
+    out.push(skill.name.clone())
+    out.push(" into ")
+    out.push(dest)
+    .Ok(out)
+}
+
+/// Install the official Blood skill (skills/blood from anomalyco/blood at `tag`) into .claude/skills/blood.
+priv fn skills_install_blood(workspace: str, tag: str, force: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let base = match std.sys.Env.snapshot().get("TEMP") {
+        .Some(v) => v,
+        .None => match std.sys.Env.snapshot().get("TMPDIR") {
+            .Some(v) => v,
+            .None => ".".clone(),
+        },
+    }
+    let tmp: str = "plasma-blood-skill-"
+    std.text.push_u64(mut tmp, std.perf.now_ns())
+    let tmp_dir = join_path(base, tmp)
+    let url: str = "https://github.com/anomalyco/blood.git"
+    let c1 = std.sys.argv_command(["git", "clone", "--depth", "1", "--branch", tag.clone(), "--filter=blob:none", "--sparse", url, tmp_dir.clone()])
+    c1.timeout_ns = 60_000_000_000
+    match try { std.sys.Process.run_status(c1)? } {
+        .Ok(_) => (),
+        .Err(_) => return .Err("could not clone anomalyco/blood (git is required for the blood skill source)"),
+    }
+    let c2 = std.sys.argv_command(["git", "-C", tmp_dir.clone(), "sparse-checkout", "set", "skills/blood"])
+    c2.timeout_ns = 30_000_000_000
+    match try { std.sys.Process.run_status(c2)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let res = skills_install_dir(workspace, join_path(join_path(tmp_dir.clone(), "skills"), "blood"), force)
+    match try { std.sys.Fs.remove_tree(tmp_dir)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    res
+}

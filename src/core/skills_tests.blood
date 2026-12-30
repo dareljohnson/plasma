@@ -1,0 +1,134 @@
+namespace plasma
+
+priv fn sk_write(ws: str, rel: str, text: str) needs { std.sys.Fs } {
+    let p: str = ws.clone()
+    p.push("/")
+    p.push(rel.clone())
+    let parent = std.path.parent(p.clone()) ?? ""
+    if parent.len() > 0 {
+        match try { std.sys.Fs.make_dir_all(parent)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    match try { std.sys.Fs.write(p, std.bytes.of_str(text))? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn sk_md(name: str, desc: str, body: str) -> str {
+    let out: str = "---\nname: "
+    out.push(name.clone())
+    out.push("\ndescription: ")
+    out.push(desc.clone())
+    out.push("\nallowed-tools: read_file, grep\n---\n\n")
+    out.push(body.clone())
+    out.push("\n")
+    out
+}
+
+test "skills_parse reads frontmatter name description allowed-tools and body" {
+    let .Some(s) = skills_parse(sk_md("code-review".clone(), "Review a diff for bugs".clone(), "Step 1: read the diff".clone())) else {
+        assert false
+        return
+    }
+    assert s.name == "code-review"
+    assert s.description == "Review a diff for bugs"
+    assert s.allowed_tools.len() == 2
+    assert s.allowed_tools[0] == "read_file"
+    assert s.allowed_tools[1] == "grep"
+    assert s.body == "Step 1: read the diff"
+    assert skills_parse("no frontmatter here") is .None
+    assert skills_parse("---\nname: x\n---\nbody") is .None
+}
+
+test "skills_discover applies workspace then project then user precedence" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_skills")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.path(t)
+        let ws = join_path(root.clone(), "ws")
+        let home = join_path(root.clone(), "home")
+        sk_write(ws.clone(), ".claude/skills/code-review/SKILL.md", sk_md("code-review".clone(), "project review".clone(), "body-p".clone()))
+        sk_write(home.clone(), ".claude/skills/code-review/SKILL.md", sk_md("code-review".clone(), "user review".clone(), "body-u".clone()))
+        sk_write(home.clone(), ".claude/skills/deploy/SKILL.md", sk_md("deploy".clone(), "user deploy".clone(), "body-d".clone()))
+        sk_write(ws.clone(), ".plasma/skills/extra/SKILL.md", sk_md("extra".clone(), "workspace extra".clone(), "body-e".clone()))
+        let skills = skills_discover(ws.clone(), home.clone())
+        assert skills.len() == 3
+        let .Some(cr) = skills_find(skills.clone(), "code-review".clone()) else {
+            assert false
+            return
+        }
+        assert cr.description == "project review"
+        assert cr.source == "project"
+        let .Some(ex) = skills_find(skills.clone(), "extra".clone()) else {
+            assert false
+            return
+        }
+        assert ex.source == "workspace"
+        let section = skills_section(skills.clone())
+        assert section.contains("- code-review (project): project review")
+        assert section.contains("- deploy (user): user deploy")
+        assert !section.contains("user review")
+        let listing = skills_listing(skills)
+        assert listing.contains("extra [workspace] workspace extra")
+    }
+}
+
+test "skill tool returns body and directory or lists available skills" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_skills")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        sk_write(ws.clone(), ".claude/skills/code-review/SKILL.md", sk_md("code-review".clone(), "Review a diff".clone(), "Checklist: read then comment".clone()))
+        let out = tool_skill(ws.clone(), r#"{"name":"code-review"}"#)
+        assert !out.is_error
+        assert out.content.contains("Skill code-review (directory: ")
+        assert out.content.contains("Checklist: read then comment")
+        assert out.content.contains("code-review")
+        let unknown = tool_skill(ws.clone(), r#"{"name":"nope"}"#)
+        assert unknown.is_error
+        assert unknown.content.contains("unknown skill 'nope'")
+        assert unknown.content.contains("code-review")
+        assert tools_kind("skill") is .ReadOnly
+    }
+}
+
+test "skills install copies a directory and refuses invalid or overwritten skills" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_skills")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.path(t)
+        let ws = join_path(root.clone(), "ws")
+        let src = join_path(root.clone(), "srcskill")
+        sk_write(src.clone(), "SKILL.md", sk_md("code-review".clone(), "Review a diff".clone(), "Body".clone()))
+        sk_write(src.clone(), "references/checklist.md", "- read\n")
+        let ok = skills_install_dir(ws.clone(), src.clone(), false)
+        match ok {
+            .Ok(msg) => assert msg.contains("installed skill code-review"),
+            .Err(_) => assert false,
+        }
+        let installed = join_path(join_path(join_path(join_path(ws.clone(), ".claude"), "skills"), "code-review"), "SKILL.md")
+        assert (fs_read_text_opt(installed) ?? "").contains("Review a diff")
+        let ref_file = join_path(join_path(join_path(join_path(join_path(ws.clone(), ".claude"), "skills"), "code-review"), "references"), "checklist.md")
+        assert (fs_read_text_opt(ref_file) ?? "").contains("- read")
+        match skills_install_dir(ws.clone(), src.clone(), false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("already exists"),
+        }
+        match skills_install_dir(ws.clone(), src.clone(), true) {
+            .Ok(_) => assert true,
+            .Err(_) => assert false,
+        }
+        let bad = join_path(root.clone(), "badskill")
+        sk_write(bad.clone(), "README.md", "no skill here")
+        match skills_install_dir(ws.clone(), bad, false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("no SKILL.md"),
+        }
+        let prompt = context_system_prompt(ws)
+        assert prompt.contains("# Skills")
+        assert prompt.contains("- code-review (project): Review a diff")
+    }
+}
