@@ -1,0 +1,606 @@
+namespace plasma
+
+// Self-update (scn-24) and automatic delivery of released fixes to installed clients.
+// Releases are the GitHub Releases published by the release workflow (.github/workflows/release.yml).
+// Installed copies check the latest release on startup (PLASMA_AUTO_UPDATE=0 disables it), verify
+// the archive's SHA-256 against SHA256SUMS.txt fail-closed, and swap the binary atomically.
+
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+pub struct UpdateError {
+    pub message: str
+}
+
+pub struct ReleaseInfo {
+    pub tag: str
+    pub asset_name: str
+    pub asset_url: str
+    pub checksums_url: str
+}
+
+priv fn update_current_version() -> str {
+    "0.1.0"
+}
+
+priv fn update_u64(s: str) -> Option<u64> {
+    let n = std.num.parse_u64(s.trim()) ?? std.u64.MAX
+    if n == std.u64.MAX {
+        .None
+    } else {
+        .Some(n)
+    }
+}
+
+/// Parse `v1.2.3` or `1.2.3` (a `-pre`/`+build` suffix is ignored).
+pub fn update_parse_version(tag: str) -> Option<Version> {
+    let t = tag.trim()
+    let raw: view str = if t.starts_with("v") || t.starts_with("V") { t[1..] } else { t[0..] }
+    let body: str = raw.to_owned()
+    let mut_cut = body.len()
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '-' || b == '+' {
+            mut_cut = i
+            break
+        }
+        i += 1
+    }
+    let core_v: view str = body[0..mut_cut]
+    let core: str = core_v.to_owned()
+    let parts = core.split(".")
+    if parts.len() < 3 {
+        return .None
+    }
+    let .Some(major) = update_u64(parts[0].clone()) else { return .None }
+    let .Some(minor) = update_u64(parts[1].clone()) else { return .None }
+    let .Some(patch) = update_u64(parts[2].clone()) else { return .None }
+    .Some(Version { major, minor, patch })
+}
+
+pub fn update_newer(latest: Version, current: Version) -> bool {
+    if latest.major != current.major {
+        return latest.major > current.major
+    }
+    if latest.minor != current.minor {
+        return latest.minor > current.minor
+    }
+    latest.patch > current.patch
+}
+
+priv fn update_version_text(v: Version) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, v.major)
+    out.push(".")
+    std.text.push_u64(mut out, v.minor)
+    out.push(".")
+    std.text.push_u64(mut out, v.patch)
+    out
+}
+
+priv fn update_lower(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            let k: u64 = (b - 'A').to_u64()
+            out.push("abcdefghijklmnopqrstuvwxyz"[k..k + 1])
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn update_uname_arch() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["uname", "-m"])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.timeout_ns = 2_000_000_000
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => if o.timed_out {
+            .None
+        } else {
+            let s = o.stdout.trim().clone()
+            if s.len() > 0 {
+                .Some(s)
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Host target name used in release asset names.
+pub fn update_target(env: std.sys.EnvMap) -> str needs { std.sys.Process } {
+    let arch: str = if std.os.windows() {
+        match env.get("PROCESSOR_ARCHITECTURE") {
+            .Some(v) => v.trim().clone(),
+            .None => "AMD64".clone(),
+        }
+    } else {
+        update_uname_arch() ?? ""
+    }
+    if std.os.windows() {
+        if arch == "ARM64" {
+            "windows-arm64"
+        } else {
+            "windows-x64"
+        }
+    } else if std.os.macos() {
+        if arch == "arm64" {
+            "macos-arm64"
+        } else {
+            "macos-x64"
+        }
+    } else {
+        if arch == "aarch64" || arch == "arm64" {
+            "linux-arm64"
+        } else {
+            "linux-x64"
+        }
+    }
+}
+
+/// Release asset file name for `version` (no leading `v`) and `target`.
+pub fn update_asset_name(version: str, target: str) -> str {
+    let out: str = "plasma-"
+    out.push(version.clone())
+    out.push("-")
+    out.push(target.clone())
+    if target.starts_with("windows") {
+        out.push(".zip")
+    } else {
+        out.push(".tar.gz")
+    }
+    out
+}
+
+/// Parse a GitHub `releases/latest` payload for the host asset and `SHA256SUMS.txt`.
+priv fn update_parse_release(json: str, target: str) -> Option<ReleaseInfo> {
+    let c = std.json.Cursor.new(json)
+    let tag = match try { c.opt_str("tag_name")? } {
+        .Ok(v) => v ?? "",
+        .Err(std.json.Bad { .. }) => "",
+    }
+    let .Some(ver) = update_parse_version(tag) else { return .None }
+    let want = update_asset_name(update_version_text(ver), target)
+    let asset_url: str = ""
+    let checksums_url: str = ""
+    let assets: Option<std.json.Cursor> = match try { c.opt_field("assets")? } {
+        .Ok(v) => v,
+        .Err(std.json.Bad { .. }) => .None,
+    }
+    if assets is .Some(ac) {
+        let it = ac
+        loop {
+            let nxt: Option<std.json.Cursor> = match try { it.next_elem()? } {
+                .Ok(v) => v,
+                .Err(std.json.Bad { .. }) => .None,
+            }
+            let .Some(a) = nxt else { break }
+            let name = match try { a.opt_str("name")? } {
+                .Ok(v) => v ?? "",
+                .Err(std.json.Bad { .. }) => "",
+            }
+            let u = match try { a.opt_str("browser_download_url")? } {
+                .Ok(v) => v ?? "",
+                .Err(std.json.Bad { .. }) => "",
+            }
+            if name == want {
+                asset_url = u.clone()
+            }
+            if name == "SHA256SUMS.txt" {
+                checksums_url = u.clone()
+            }
+        }
+    }
+    if asset_url.len() == 0 {
+        return .None
+    }
+    .Some(ReleaseInfo { tag: tag.clone(), asset_name: want, asset_url, checksums_url })
+}
+
+/// The checksum line for `asset` in a `SHA256SUMS.txt` body (`<hex>  [*]<name>`).
+priv fn update_checksum_for(text: str, asset: str) -> Option<str> {
+    for line in text.lines() {
+        let l = line.trim()
+        if l.len() == 0 {
+            continue
+        }
+        let sp = l.find(" ") ?? 0
+        if sp == 0 || sp + 1 >= l.len() {
+            continue
+        }
+        let hex_v: view str = l[0..sp]
+        let hex: str = hex_v.to_owned()
+        let rest_v: view str = l[sp + 1..]
+        let rest: str = rest_v.to_owned().trim()
+        let name: str = if rest.starts_with("*") {
+            let rv: view str = rest[1..]
+            rv.to_owned()
+        } else {
+            rest.clone()
+        }
+        if name == asset {
+            return .Some(update_lower(hex.clone()))
+        }
+    }
+    .None
+}
+
+priv fn update_all_hex(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Lowercase hex SHA-256 of `path`, computed by the OS (`certutil` / `sha256sum` / `shasum`).
+priv fn update_sha256_hex(path: str) -> Option<str> needs { std.sys.Process } {
+    if std.os.windows() {
+        let cmd = std.sys.argv_command(["certutil", "-hashfile", path.clone(), "SHA256"])
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.timeout_ns = 15_000_000_000
+        let out = match try { std.sys.Process.run_status(cmd)? } {
+            .Ok(o) => o,
+            .Err(_) => return .None,
+        }
+        if out.timed_out {
+            return .None
+        }
+        for line in out.stdout.lines() {
+            let compact = line.trim().replace(" ", "")
+            if compact.len() == 64 && update_all_hex(compact.clone()) {
+                return .Some(update_lower(compact))
+            }
+        }
+        return .None
+    }
+    let cmd = if std.os.macos() {
+        std.sys.argv_command(["shasum", "-a", "256", path.clone()])
+    } else {
+        std.sys.argv_command(["sha256sum", path.clone()])
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.timeout_ns = 15_000_000_000
+    let out = match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let s = out.stdout.trim().clone()
+    if s.len() >= 64 {
+        let hex = s[0..64]
+        if update_all_hex(hex.clone()) {
+            return .Some(update_lower(hex.clone()))
+        }
+    }
+    .None
+}
+
+/// Download `url` to `dest`; `.None` on success, or the error message.
+priv fn update_download(url: str, dest: str) -> Option<str>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+    let cleartext = url.starts_with("http://")
+    let req0 = http.ClientRequest.get(url.clone())
+        .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 30_000 })
+    let req = match try { req0.with_header("user-agent", "plasma/0.1.0")? } {
+        .Ok(r) => r,
+        .Err(_) => return .Some("could not build the download request"),
+    }
+    let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext, max_body_bytes: .Some(67_108_864) }
+    let resp = match try { http.HttpStream.open(req, cfg)? } {
+        .Ok(r) => r,
+        .Err(_) => return .Some("could not reach $url"),
+    }
+    defer http.HttpStream.close(move resp)
+    if resp.status() != 200 {
+        return .Some(provider_http_error(resp.status(), ""))
+    }
+    let data = std.bytes.Bytes.new()
+    loop {
+        let chunk = match try { resp.next_chunk()? } {
+            .Ok(c) => c,
+            .Err(_) => return .Some("download interrupted"),
+        }
+        let .Some(bytes) = chunk else { break }
+        data.push_bytes(bytes)
+    }
+    match try { std.sys.Fs.write(dest, std.bytes.Bytes.into_vec(move data))? } {
+        .Ok(_) => .None,
+        .Err(_) => .Some("could not save the download to $dest"),
+    }
+}
+
+/// Fetch `releases/latest`; `.None` when the repository has no releases yet.
+priv fn update_fetch_release(api_base: str, repo: str, target: str) -> Result<Option<ReleaseInfo>, UpdateError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let base = api_base.trim()
+    let url: str = if base.ends_with("/") {
+        let v: view str = base[0..base.len() - 1]
+        v.to_owned()
+    } else {
+        base.clone()
+    }
+    url.push("/repos/")
+    url.push(repo.clone())
+    url.push("/releases/latest")
+    let cleartext = url.starts_with("http://")
+    let req0 = http.ClientRequest.get(url.clone())
+        .with_timeout(http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 8_000, idle_ms: 5_000 })
+    let req1 = match try { req0.with_header("accept", "application/vnd.github+json")? } {
+        .Ok(r) => r,
+        .Err(_) => return .Err(UpdateError { message: "could not build the request".clone() }),
+    }
+    let req = match try { req1.with_header("user-agent", "plasma/0.1.0")? } {
+        .Ok(r) => r,
+        .Err(_) => return .Err(UpdateError { message: "could not build the request".clone() }),
+    }
+    let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext }
+    let resp = match try { http.HttpStream.open(req, cfg)? } {
+        .Ok(r) => r,
+        .Err(_) => return .Err(UpdateError { message: "could not reach $api_base".clone() }),
+    }
+    defer http.HttpStream.close(move resp)
+    let status = resp.status()
+    let text = match try { resp.read_all_text()? } {
+        .Ok(t) => t,
+        .Err(_) => "".clone(),
+    }
+    if status == 404 {
+        return .Ok(.None)
+    }
+    if status != 200 {
+        return .Err(UpdateError { message: provider_http_error(status, text) })
+    }
+    match update_parse_release(text, target) {
+        .Some(info) => .Ok(.Some(info)),
+        .None => .Err(UpdateError { message: "the latest release has no asset for target $target".clone() }),
+    }
+}
+
+/// Extract `archive` into `dest_dir` and return the path of the plasma binary inside.
+priv fn update_extract(archive: str, dest_dir: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.argv_command(["tar", "-xf", archive.clone(), "-C", dest_dir.clone()])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.timeout_ns = 60_000_000_000
+    let out = match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    if out.timed_out {
+        return .None
+    }
+    let want = if std.os.windows() { "plasma.exe" } else { "plasma" }
+    let opts = walk.Options { roots: [std.path.OsPath.from_str(dest_dir.clone())], hidden: true, no_ignore: true }
+    let w = walk.Walk.new(move opts)
+    loop {
+        let nxt = w.next()
+        let .Some(e) = nxt else { break }
+        if e.kind is .File {
+            let name = e.name.to_str_lossy()
+            if name == want {
+                return .Some(e.path.to_str_lossy())
+            }
+        }
+    }
+    .None
+}
+
+/// Replace `current_path` with `new_binary`. Windows moves the running exe to `<path>.old` first
+/// (and rolls back on failure); Unix renames atomically over the running binary.
+priv fn update_replace_binary(current_path: str, new_binary: str) -> bool needs { std.sys.Fs } {
+    if std.os.windows() {
+        let old_path: str = current_path.clone()
+        old_path.push(".old")
+        if std.sys.Fs.exists(old_path.clone()) ?? false {
+            match try { std.sys.Fs.remove(old_path.clone())? } {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+        match try { std.sys.Fs.rename(current_path.clone(), old_path.clone())? } {
+            .Ok(_) => (),
+            .Err(_) => return false,
+        }
+        match try { std.sys.Fs.rename(new_binary.clone(), current_path.clone())? } {
+            .Ok(_) => true,
+            .Err(_) => {
+                match try { std.sys.Fs.rename(old_path, current_path)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                false
+            },
+        }
+    } else {
+        match try { std.sys.Fs.rename(new_binary.clone(), current_path.clone())? } {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+/// Remove a leftover `<self>.old` from a previous Windows update (best effort).
+priv fn update_cleanup_old(self_path: str) needs { std.sys.Fs } {
+    let old_path: str = self_path.clone()
+    old_path.push(".old")
+    if std.sys.Fs.exists(old_path.clone()) ?? false {
+        match try { std.sys.Fs.remove(old_path)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn update_self_path() -> Option<str> needs { std.sys.Process } {
+    match try { std.sys.Process.self_path()? } {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
+/// True when `path` looks like an installed copy (installer locations), not a dev build.
+priv fn update_is_installed(path: str) -> bool {
+    let p = update_lower(path.clone())
+    p.contains("programs\\plasma\\") || p.contains("programs/plasma/") || p.contains("\\.local\\plasma\\") || p.contains("/.local/plasma/") || p.contains("/.local/bin/plasma") || p.contains("\\.local\\bin\\plasma")
+}
+
+/// Core of `plasma update [--check]` and of the startup auto-update. Returns the exit code.
+priv fn update_run_with(env: std.sys.EnvMap, check_only: bool, current_path: str, current_version: str) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let api = match env.get("PLASMA_GITHUB_API") {
+        .Some(v) => v.trim().clone(),
+        .None => "https://api.github.com".clone(),
+    }
+    let repo = match env.get("PLASMA_UPDATE_REPO") {
+        .Some(v) => v.trim().clone(),
+        .None => "dareljohnson/plasma".clone(),
+    }
+    let target = update_target(env.clone())
+    let .Some(cur_v) = update_parse_version(current_version) else {
+        std.sys.Stdio.eprintln("plasma: invalid current version '$current_version'")
+        return 1
+    }
+    let release = match update_fetch_release(api, repo, target) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("plasma: update check failed: ${e.message}")
+            return 1
+        },
+    }
+    let .Some(info) = release else {
+        let msg: str = "plasma $current_version: no releases have been published yet"
+        std.sys.Stdio.write_out(msg) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+        return 0
+    }
+    let .Some(latest_v) = update_parse_version(info.tag) else {
+        std.sys.Stdio.eprintln("plasma: latest release tag '${info.tag}' is not a version")
+        return 1
+    }
+    let newer = update_newer(latest_v, cur_v)
+    if check_only {
+        let msg: str = "plasma $current_version; latest release ${info.tag}"
+        std.sys.Stdio.write_out(msg) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+        return if newer { 10 } else { 0 }
+    }
+    if !newer {
+        let msg: str = "plasma $current_version is already up to date"
+        std.sys.Stdio.write_out(msg) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+        return 0
+    }
+    if info.checksums_url.len() == 0 {
+        std.sys.Stdio.eprintln("plasma: release ${info.tag} has no SHA256SUMS.txt; refusing to update")
+        return 1
+    }
+    let tmp_base = match env.get("TEMP") {
+        .Some(v) => v.trim().clone(),
+        .None => match env.get("TMPDIR") {
+            .Some(v) => v.trim().clone(),
+            .None => ".".clone(),
+        },
+    }
+    let work: str = "plasma-update-"
+    std.text.push_u64(mut work, std.perf.now_ns())
+    let work_dir = join_path(tmp_base, work)
+    match try { std.sys.Fs.make_dir_all(work_dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Stdio.eprintln("plasma: could not create the update directory $work_dir")
+            return 1
+        },
+    }
+    let archive_path = join_path(work_dir.clone(), info.asset_name.clone())
+    let sums_path = join_path(work_dir.clone(), "SHA256SUMS.txt")
+    if update_download(info.asset_url.clone(), archive_path.clone()) is .Some(err) {
+        std.sys.Stdio.eprintln("plasma: download failed: $err")
+        return 1
+    }
+    if update_download(info.checksums_url.clone(), sums_path.clone()) is .Some(err) {
+        std.sys.Stdio.eprintln("plasma: could not download SHA256SUMS.txt: $err")
+        return 1
+    }
+    let sums = fs_read_text_opt(sums_path) ?? ""
+    let .Some(expected) = update_checksum_for(sums, info.asset_name.clone()) else {
+        std.sys.Stdio.eprintln("plasma: SHA256SUMS.txt has no entry for ${info.asset_name}; refusing to update")
+        return 1
+    }
+    let .Some(actual) = update_sha256_hex(archive_path.clone()) else {
+        std.sys.Stdio.eprintln("plasma: could not compute the SHA-256 of the download")
+        return 1
+    }
+    if actual != expected {
+        let msg: str = "plasma: checksum mismatch for ${info.asset_name} (expected $expected, got $actual); the installed binary was not changed"
+        std.sys.Stdio.eprintln(msg)
+        return 1
+    }
+    let exe_dir = join_path(work_dir.clone(), "x")
+    match try { std.sys.Fs.make_dir_all(exe_dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Stdio.eprintln("plasma: could not create $exe_dir")
+            return 1
+        },
+    }
+    let .Some(new_bin) = update_extract(archive_path.clone(), exe_dir) else {
+        std.sys.Stdio.eprintln("plasma: could not extract ${info.asset_name}")
+        return 1
+    }
+    if !update_replace_binary(current_path.clone(), new_bin) {
+        std.sys.Stdio.eprintln("plasma: could not replace $current_path")
+        return 1
+    }
+    let done: str = "plasma: updated to ${info.tag} (restart to use it)"
+    std.sys.Stdio.write_out(done) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+    match try { std.sys.Fs.remove_tree(work_dir)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    0
+}
+
+/// `plasma update [--check]` against the running binary.
+priv fn update_run(env: std.sys.EnvMap, check_only: bool) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(self_path) = update_self_path() else {
+        std.sys.Stdio.eprintln("plasma: could not locate the running plasma binary")
+        return 1
+    }
+    update_run_with(env, check_only, self_path, update_current_version())
+}
+
+/// Installed clients automatically pick up newly released fixes on startup (best effort, silent
+/// when up to date). PLASMA_AUTO_UPDATE=0 disables it; dev builds are never replaced.
+priv fn update_maybe_auto(env: std.sys.EnvMap) -> ()
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let flag = match env.get("PLASMA_AUTO_UPDATE") {
+        .Some(v) => update_lower(v.trim().clone()),
+        .None => "".clone(),
+    }
+    if flag == "0" || flag == "off" || flag == "false" || flag == "no" {
+        return
+    }
+    let .Some(self_path) = update_self_path() else { return }
+    update_cleanup_old(self_path.clone())
+    if !update_is_installed(self_path.clone()) {
+        return
+    }
+    let code = update_run_with(env, false, self_path, update_current_version())
+    let _ = code
+}
