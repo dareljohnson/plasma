@@ -244,18 +244,24 @@ priv fn tui_paint(mut u: TuiUi) needs { terminal.HostSys, std.os.Libc, std.os.Ex
     let _ = u.r.flush(mut u.h)
 }
 
-/// Paint, block for input and decode the events; `None` when the terminal is gone.
+/// Paint, wait for input and decode the events; `None` when the terminal is gone.
+/// Polls in 40 ms slices so the key decoder can time out partial sequences (a lone Esc).
 priv fn tui_wait_events(mut u: TuiUi) -> Option<Vec<terminal.Event>>
     needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     tui_paint(mut u)
     let scratch: [u8; 4096] = [0; 4096]
-    let ready = u.r.poll_host(mut u.h, u.wake, 0, mut scratch)
-    if ready < 0 {
-        return .None
-    }
     let events: Vec<terminal.Event> = []
-    u.r.step_bytes(b"", u.h.now(), mut events)
-    .Some(events)
+    loop {
+        let now = u.h.now()
+        let ready = u.r.poll_host(mut u.h, u.wake, now + 40_000_000, mut scratch)
+        if ready < 0 {
+            return .None
+        }
+        u.r.step_bytes(b"", u.h.now(), mut events)
+        if events.len() > 0 {
+            return .Some(events)
+        }
+    }
 }
 
 /// One poll step: paint, wait, and apply the keys that arrived.
@@ -504,13 +510,14 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys
 
 /// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
 pub fn tui_run(mut rt: Runtime) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process, std.sys.Env,
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Stdio,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let config = tui.RunConfig { title: "Plasma" }
     let h = tui.open_host(config)
     if !h.is_tty() {
-        let hc = terminal.Host.close(move h)
-        return if hc == 0 { 0 } else { 1 }
+        let _ = terminal.Host.close(move h)
+        std.sys.Stdio.eprintln("plasma: interactive mode needs a terminal; use -p \"...\" for non-interactive use")
+        return 1
     }
     let r = tui.Runtime.new<TuiMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let ws = h.size()
