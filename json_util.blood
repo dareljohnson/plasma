@@ -1,0 +1,66 @@
+namespace plasma
+
+priv fn json_hex_digit(n: u8) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        15 => "f",
+        _ => "0",
+    }
+}
+
+/// Quote `text` as a JSON string literal, including the surrounding quotes.
+priv fn json_quote(text: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 {
+            out.push("\\u00")
+            out.push(json_hex_digit(b >> 4))
+            out.push(json_hex_digit(b & 15))
+        } else if b < 0x80 {
+            out.push(text[i..i + 1])
+        } else {
+            let n: u64 = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+            out.push(text[i..i + n])
+            i += n - 1
+        }
+        i += 1
+    }
+    out.push("\"")
+    out
+}
+
+/// A tool-call argument string as a JSON object: blanks become `{}`.
+priv fn raw_json_object(args: str) -> str {
+    let t = args.trim()
+    if t.len() == 0 {
+        "{}"
+    } else {
+        t
+    }
+}

@@ -1,0 +1,52 @@
+namespace plasma
+
+/// One scripted model turn for the fake provider.
+pub struct FakeTurn {
+    pub text: str
+    pub tool_calls: Vec<ToolCall>
+    pub stop_reason: StopReason
+    pub usage: Usage
+    pub error: Option<ProviderError>
+}
+
+/// Scripted provider: records every request and replays turns in order. Used by tests and offline demos.
+pub struct FakeProvider {
+    pub turns: Vec<FakeTurn>
+    pub requests: Vec<ChatRequest>
+    pub next: u64
+}
+
+priv fn fake_provider(move turns: Vec<FakeTurn>) -> FakeProvider {
+    FakeProvider { turns, requests: [], next: 0 }
+}
+
+priv fn fake_text_turn(move text: str) -> FakeTurn {
+    FakeTurn { text, tool_calls: [], stop_reason: .EndTurn, usage: Usage { input_tokens: 10, output_tokens: 5 }, error: .None }
+}
+
+priv fn fake_tool_turn(move text: str, move calls: Vec<ToolCall>) -> FakeTurn {
+    FakeTurn { text, tool_calls: calls, stop_reason: .ToolUse, usage: Usage { input_tokens: 10, output_tokens: 5 }, error: .None }
+}
+
+priv fn fake_error_turn(move err: ProviderError) -> FakeTurn {
+    FakeTurn { text: "", tool_calls: [], stop_reason: .Other, usage: usage_zero(), error: .Some(err) }
+}
+
+/// Replay the next scripted turn, recording the request.
+priv fn fake_stream(mut provider: FakeProvider, req: ChatRequest, on_text: str -> ()) -> TurnResult fails { ProviderError } {
+    provider.requests.push(req.clone())
+    if provider.next >= provider.turns.len() {
+        fail ProviderError { message: "fake provider: no scripted turn left", retryable: false }
+    }
+    let idx = provider.next
+    provider.next += 1
+    let turn = provider.turns[idx].clone()
+    match move turn.error {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    if turn.text.len() > 0 {
+        on_text(turn.text)
+    }
+    TurnResult { text: turn.text, tool_calls: turn.tool_calls, stop_reason: turn.stop_reason, usage: turn.usage }
+}
