@@ -27,6 +27,7 @@ test "version parsing and comparison" {
 test "asset names follow the host target" {
     assert update_asset_name("0.2.0".clone(), "windows-x64".clone()) == "plasma-0.2.0-windows-x64.zip"
     assert update_asset_name("0.2.0".clone(), "macos-arm64".clone()) == "plasma-0.2.0-macos-arm64.tar.gz"
+    assert update_asset_name("0.2.0".clone(), "macos-x64".clone()) == "plasma-0.2.0-macos-x64.tar.gz"
     assert update_asset_name("0.2.0".clone(), "linux-x64".clone()) == "plasma-0.2.0-linux-x64.tar.gz"
     assert update_asset_name("0.2.0".clone(), "linux-arm64".clone()) == "plasma-0.2.0-linux-arm64.tar.gz"
 }

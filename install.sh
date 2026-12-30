@@ -1,5 +1,5 @@
 #!/bin/sh
-# Per-user installer for Plasma on macOS (15+, arm64) and Linux (x64, arm64).
+# Per-user installer for Plasma on macOS (15+, arm64 or Intel x64) and Linux (x64, arm64).
 #
 # Downloads plasma-<ver>-<target>.tar.gz and SHA256SUMS.txt from GitHub Releases, verifies the
 # SHA-256 fail-closed, installs under <root>/<ver>/plasma with a ~/.local/bin/plasma symlink, and
@@ -80,8 +80,11 @@ os="$(uname -s)"
 arch="$(uname -m)"
 case "$os" in
     Darwin)
-        [ "$arch" = "arm64" ] || die "macOS on $arch is not supported (macOS 15+ arm64 only)"
-        target="macos-arm64" ;;
+        case "$arch" in
+            arm64) target="macos-arm64" ;;
+            x86_64|amd64) target="macos-x64" ;;
+            *) die "macOS on $arch is not supported (macOS 15+ arm64 or x64 only)" ;;
+        esac ;;
     Linux)
         case "$arch" in
             x86_64|amd64) target="linux-x64" ;;

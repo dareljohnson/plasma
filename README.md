@@ -7,7 +7,7 @@ class of Claude Code and GitHub Copilot CLI. It streams responses from an LLM, c
 workspace (read/write/edit/search files, run shell commands, fetch web pages, spawn subagents, call MCP
 server tools), gates risky actions behind approval, and persists sessions.
 
-Runs on Windows 11, macOS (15+, Apple Silicon) and Linux (x64, arm64).
+Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 
 > Status: v0.2.0. Implemented and tested: providers (Anthropic, OpenAI-compatible Chat Completions, and the
 > OpenAI Responses API via `--provider responses` for reasoning models such as `gpt-6.3-astra`), the agent loop,
@@ -67,7 +67,7 @@ Options (Windows): `-Version`, `-Root`, `-Archive`, `-Checksums`, `-NoPath`, `-F
 - **Release gate:** merging a PR never publishes a release. `ci.yml` runs check/lint/test on
   `ubuntu-24.04`, `windows-latest`, `macos-15` for PRs and `main`. `release.yml` runs only on a
   `v*` tag (or a manual dispatch with a tag that matches `version` in `package.blood`), builds
-  `plasma-<ver>-{windows-x64,macos-arm64,linux-x64,linux-arm64}` archives plus `SHA256SUMS.txt`,
+  `plasma-<ver>-{windows-x64,macos-arm64,macos-x64,linux-x64,linux-arm64}` archives plus `SHA256SUMS.txt`,
   and publishes them in the `release` job, which runs in the protected GitHub **Environment**
   `release`. Enable the gate once in the repo: Settings → Environments → `release` → Required
   reviewers → add yourself (then every publish waits for approval).
