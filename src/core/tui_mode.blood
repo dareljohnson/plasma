@@ -32,6 +32,7 @@ pub struct TuiState {
     pub modal_title: str
     pub modal_body: Vec<str>
     pub modal_options: Vec<str>
+    pub endpoint: str
     pub model: str
     pub mode: str
     pub status: str
@@ -55,6 +56,7 @@ pub fn tui_state_new() -> TuiState {
         modal_title: "",
         modal_body: [],
         modal_options: [],
+        endpoint: "",
         model: "",
         mode: "",
         status: "ready".clone(),
@@ -107,7 +109,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             }
         }
         v.text("plasma> ${s.input}", .{ bold: true })
-        v.text("${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
+        v.text("${s.endpoint} | ${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
         v.text("Enter send | /help commands | /quit exit | Ctrl-C quits", .{ dim: true })
     }
     if s.modal != 0 {
@@ -422,14 +424,121 @@ priv fn tui_turn_with(
     } })
 }
 
-/// Handle one slash command in the TUI.
-priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys.Fs, std.sys.Env } {
+/// Rebuild `rt.tools`: built-in tools plus the specs of the currently connected MCP servers.
+priv fn tui_rebuild_tools(mut rt: Runtime) {
+    let base: Vec<ToolSpec> = []
+    for t in rt.tools {
+        if !t.name.starts_with("mcp__") {
+            base.push(t.clone())
+        }
+    }
+    for spec in mcp_manager_specs(rt.mcp) {
+        base.push(spec.clone())
+    }
+    rt.tools = base
+}
+
+/// Handle one slash command in the TUI (configuration commands persist to `.plasma/config.toml`).
+priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     let parts = line.split(" ")
     let cmd = parts[0].trim()
     if cmd == "/help" {
-        let help: str = "/help  this list\n/clear  clear the transcript\n/model [name]  show or change the model\n/mode [ask|accept-edits|yolo|plan]  show or change the permission mode\n/cost  token usage so far\n/mcp  MCP server status\n/memory  remembered rules\n/skills  discovered skills\n/quit  leave Plasma"
+        let help: str = "/help  this list\n/endpoint [name]  list endpoints or switch to one (openai, openrouter, kindi, ollama, anthropic, custom)\n/model [name]  show or change the model (saved to .plasma/config.toml)\n/key [value]  set the API key for this session only (never saved)\n/mode [ask|accept-edits|yolo|plan]  show or change the permission mode (saved)\n/mcp  MCP server status\n/mcp add <name> <command> [args...]  add an MCP server (saved, connected now)\n/mcp remove <name>  remove an MCP server (saved)\n/clear  clear the transcript\n/cost  token usage so far\n/memory  remembered rules\n/skills  discovered skills\n/quit  leave Plasma"
         for l in help.split("\n") {
             s.lines.push(l.clone())
+        }
+        return
+    }
+    if cmd == "/endpoint" {
+        if parts.len() >= 2 {
+            let name = parts[1].trim().clone()
+            let env = std.sys.Env.snapshot()
+            let project_text = config_read_project(rt.settings.cwd.clone())
+            let global_text = config_read_global(env)
+            let switched: Result<Settings, ConfigError> = try { config_switch_endpoint(rt.settings.clone(), name.clone(), project_text, global_text, env)? }
+            match switched {
+                .Ok(ns) => {
+                    rt.settings = ns.clone()
+                    if ns.model.len() > 0 {
+                        rt.model = ns.model.clone()
+                    }
+                    if ns.auto_model && rt.model.len() == 0 {
+                        let resolved: Result<str, ProviderError> = try { provider_resolve_model(rt.settings.clone())? }
+                        match resolved {
+                            .Ok(m) => {
+                                if m.len() > 0 {
+                                    rt.model = m.clone()
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                    s.endpoint = ns.endpoint_name.clone()
+                    s.model = rt.model.clone()
+                    if !config_project_set(rt.settings.project_dir.clone(), "endpoint".clone(), json_quote(name.clone())) {
+                        s.lines.push("warning: could not write .plasma/config.toml".clone())
+                    }
+                    let msg: str = "endpoint: "
+                    msg.push(ns.endpoint_name.clone())
+                    msg.push(" (")
+                    msg.push(ns.kind.name())
+                    msg.push(", ")
+                    msg.push(ns.base_url.clone())
+                    msg.push(")")
+                    s.lines.push(msg)
+                    if ns.key_env.len() > 0 && ns.api_key.is_none() {
+                        let km: str = "no API key in the environment: set "
+                        km.push(ns.key_env.clone())
+                        km.push(" or use /key <value> for this session")
+                        s.lines.push(km)
+                    }
+                },
+                .Err(e) => {
+                    let msg: str = "endpoint: "
+                    msg.push(e.message)
+                    msg.push(" (try /endpoint to list)")
+                    s.lines.push(msg)
+                },
+            }
+        } else {
+            let env = std.sys.Env.snapshot()
+            let listing: Result<str, ConfigError> = try { config_endpoints_listing(config_read_project(rt.settings.cwd.clone()), config_read_global(env))? }
+            match listing {
+                .Ok(text) => {
+                    for l in text.split("\n") {
+                        if l.len() > 0 {
+                            s.lines.push(l.clone())
+                        }
+                    }
+                },
+                .Err(e) => s.lines.push(e.message),
+            }
+            let cur: str = "current endpoint: "
+            cur.push(rt.settings.endpoint_name.clone())
+            s.lines.push(cur)
+        }
+        return
+    }
+    if cmd == "/key" {
+        if parts.len() >= 2 {
+            rt.settings.api_key = .Some(parts[1].clone())
+            let msg: str = "API key set for this session only (kept in memory, never written to disk)."
+            if rt.settings.key_env.len() > 0 {
+                msg.push(" To keep it, set the ")
+                msg.push(rt.settings.key_env.clone())
+                msg.push(" environment variable.")
+            }
+            s.lines.push(msg)
+        } else {
+            let msg: str = "key env: "
+            msg.push(rt.settings.key_env.clone())
+            if rt.settings.api_key.is_some() {
+                msg.push(" (set)")
+            } else {
+                msg.push(" (missing; use /key <value> for this session)")
+            }
+            s.lines.push(msg)
         }
         return
     }
@@ -442,6 +551,9 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys
         if parts.len() >= 2 {
             rt.model = parts[1].clone()
             s.model = rt.model.clone()
+            if !config_project_set(rt.settings.project_dir.clone(), "model".clone(), json_quote(rt.model.clone())) {
+                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            }
         }
         let msg: str = "model: "
         msg.push(rt.model.clone())
@@ -455,6 +567,10 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys
                     rt.settings.permission_mode = m
                     rt.gate = permission_gate(m)
                     s.mode = permission_mode_name(m)
+                    let saved = config_project_set(rt.settings.project_dir.clone(), "permission_mode".clone(), json_quote(permission_mode_name(m)))
+                    if !saved {
+                        s.lines.push("warning: could not write .plasma/config.toml".clone())
+                    }
                 },
                 .None => s.lines.push("unknown mode; use ask, accept-edits, yolo or plan".clone()),
             }
@@ -473,6 +589,51 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys
         return
     }
     if cmd == "/mcp" {
+        let sub: str = if parts.len() >= 2 { parts[1].trim().clone() } else { "list".clone() }
+        if sub == "add" {
+            if parts.len() < 4 {
+                s.lines.push("usage: /mcp add <name> <command> [args...]".clone())
+                return
+            }
+            let name = parts[2].trim().clone()
+            let command = parts[3].trim().clone()
+            let args: Vec<str> = []
+            for i in 4..parts.len() {
+                let a = parts[i].trim()
+                if a.len() > 0 {
+                    args.push(a.clone())
+                }
+            }
+            let spec = McpServerSpec { name: name.clone(), command, args }
+            mcp_manager_connect(mut rt.mcp, spec.clone())
+            tui_rebuild_tools(mut rt)
+            if !config_project_set_mcp(rt.settings.project_dir.clone(), rt.mcp.servers.clone()) {
+                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            }
+            let text = mcp_manager_status_text(rt.mcp)
+            for l in text.split("\n") {
+                if l.len() > 0 {
+                    s.lines.push(l.clone())
+                }
+            }
+            return
+        }
+        if sub == "remove" {
+            if parts.len() < 3 {
+                s.lines.push("usage: /mcp remove <name>".clone())
+                return
+            }
+            let name = parts[2].trim().clone()
+            mcp_manager_remove(mut rt.mcp, name.clone())
+            tui_rebuild_tools(mut rt)
+            if !config_project_set_mcp(rt.settings.project_dir.clone(), rt.mcp.servers.clone()) {
+                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            }
+            let msg: str = "MCP server removed: "
+            msg.push(name)
+            s.lines.push(msg)
+            return
+        }
         let text = mcp_manager_status_text(rt.mcp)
         for l in text.split("\n") {
             if l.len() > 0 {
@@ -526,9 +687,19 @@ pub fn tui_run(mut rt: Runtime) -> u8
     }
     let wake = terminal.WakeChannel.open()
     let state = tui_state_new()
+    state.endpoint = rt.settings.endpoint_name.clone()
     state.model = rt.model.clone()
     state.mode = permission_mode_name(rt.settings.permission_mode)
     state.lines.push("Plasma - type a prompt, /help for commands, /quit to exit".clone())
+    if rt.model.len() == 0 {
+        state.lines.push("No model configured yet: use /endpoint <name> and /model <name>, and /key <api key> when the key is not in the environment.".clone())
+    }
+    if rt.settings.key_env.len() > 0 && rt.settings.api_key.is_none() {
+        let hint: str = "No API key in the environment: set "
+        hint.push(rt.settings.key_env.clone())
+        hint.push(" or use /key <value> for this session only.")
+        state.lines.push(hint)
+    }
     let ui = std.sync.Shared.new_mutex<TuiUi>(TuiUi { state, r, h, wake })
     let quit: bool = false
     while !quit {

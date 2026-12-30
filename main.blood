@@ -136,7 +136,14 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
         return 2
     }
 
-    let settings = config_resolve(move options, env, project_text, global_text, cwd)?
+    // Interactive mode starts even with an incomplete configuration: model, endpoint, key, mode
+    // and MCP servers can all be set from inside the TUI (/help). Print mode keeps strict resolution.
+    let interactive = options.print.is_none()
+    let settings: Settings = if interactive {
+        config_resolve_interactive(options, env, project_text, global_text, cwd.clone())
+    } else {
+        config_resolve(move options, env, project_text, global_text, cwd)?
+    }
     // Installed clients pick up newly released fixes automatically (scn-24; PLASMA_AUTO_UPDATE=0 disables).
     update_maybe_auto(env)
     let maybe_prompt = settings.print.clone()
