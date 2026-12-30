@@ -21,7 +21,13 @@ usage: install.sh [options]
   --checksums FILE     Local SHA256SUMS.txt for --archive
   --no-modify-path     Do not write the shell rc block
   --force              Install even if this version is already present
+  --accept-policies    Accept the Terms of Use, Privacy Policy (incl. GDPR) and Data Usage Policy
+                       without prompting (for automated installs)
   -h, --help           Show this help
+
+Before anything is downloaded or installed you are asked to accept the Plasma Terms of Use,
+Privacy Policy (incl. GDPR) and Data Usage Policy. Acceptance is recorded locally in
+<root>/consent.txt and is never transmitted.
 EOF
 }
 
@@ -32,6 +38,7 @@ archive=""
 checksums=""
 modify_path=1
 force=0
+accept_policies=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -43,10 +50,30 @@ while [ $# -gt 0 ]; do
         --checksums) [ $# -ge 2 ] || die "--checksums needs a value"; checksums="$2"; shift 2 ;;
         --no-modify-path) modify_path=0; shift ;;
         --force) force=1; shift ;;
+        --accept-policies) accept_policies=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
     esac
 done
+
+# --- Policy opt-in: nothing is downloaded or installed until the user accepts.
+policy_version="1.0"
+say "Plasma asks you to accept its policies before installing:"
+say "  Terms of Use:          https://github.com/$repo/blob/main/legal/TERMS_OF_USE.md"
+say "  Privacy Policy (GDPR): https://github.com/$repo/blob/main/legal/PRIVACY_POLICY.md"
+say "  Data Usage Policy:     https://github.com/$repo/blob/main/legal/DATA_USAGE.md"
+say "Plasma runs locally, collects no telemetry, and contacts only the model endpoint and GitHub features you configure."
+if [ "$accept_policies" -eq 0 ]; then
+    if [ -t 0 ]; then
+        printf 'Do you accept the Terms of Use, Privacy Policy (incl. GDPR) and Data Usage Policy? [y/N] '
+        reply=""
+        read reply || reply=""
+        case "$reply" in
+            y|Y|yes|YES) accept_policies=1 ;;
+        esac
+    fi
+    [ "$accept_policies" -eq 1 ] || die "policies were not accepted; nothing was installed (re-run interactively or pass --accept-policies)"
+fi
 
 # --- host target
 os="$(uname -s)"
@@ -146,6 +173,19 @@ for doc in README.md LICENSE; do
     d="$(find "$tmp/x" -type f -name "$doc" | head -n 1)"
     [ -n "$d" ] && cp "$d" "$ver_dir/$doc"
 done
+if [ -d "$tmp/x/legal" ]; then
+    mkdir -p "$ver_dir/legal"
+    cp "$tmp/x/legal/"* "$ver_dir/legal/" 2>/dev/null || true
+fi
+# local record of the policy opt-in (never transmitted)
+mkdir -p "$root"
+{
+    printf 'plasma-policies-version=%s\n' "$policy_version"
+    printf 'accepted-at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'accepted-via=install.sh\n'
+    printf 'accepted-version=%s\n' "$ver"
+    printf 'policies=TERMS_OF_USE.md,PRIVACY_POLICY.md,DATA_USAGE.md\n'
+} > "$root/consent.txt"
 
 # --- shell environment: one managed block, idempotent
 if [ "$modify_path" -eq 1 ]; then
