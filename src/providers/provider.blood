@@ -215,10 +215,101 @@ priv fn openai_request_body(move req: ChatRequest) -> str {
     out
 }
 
+/// Request body for the OpenAI Responses API (`/responses`): `instructions` + typed `input`
+/// items (`message`, `function_call`, `function_call_output`) and flat function tools.
+priv fn responses_request_body(move req: ChatRequest) -> str {
+    let ChatRequest { model, system, messages, tools, max_tokens } = req
+    let out: str = "{\"model\":"
+    out.push(json_quote(model))
+    if system.len() > 0 {
+        out.push(",\"instructions\":")
+        out.push(json_quote(system))
+    }
+    out.push(",\"input\":[")
+    let first = true
+    for m in move messages {
+        match m {
+            .User { text } => {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push("{\"role\":\"user\",\"content\":")
+                out.push(json_quote(text))
+                out.push("}")
+            },
+            .Assistant { text, tool_calls } => {
+                if text.len() > 0 {
+                    if !first {
+                        out.push(",")
+                    }
+                    first = false
+                    out.push("{\"role\":\"assistant\",\"content\":")
+                    out.push(json_quote(text))
+                    out.push("}")
+                }
+                for tc in move tool_calls {
+                    if !first {
+                        out.push(",")
+                    }
+                    first = false
+                    out.push("{\"type\":\"function_call\",\"call_id\":")
+                    out.push(json_quote(tc.id))
+                    out.push(",\"name\":")
+                    out.push(json_quote(tc.name))
+                    out.push(",\"arguments\":")
+                    out.push(json_quote(raw_json_object(tc.arguments)))
+                    out.push("}")
+                }
+            },
+            .Tool { call_id, name, content, is_error } => {
+                let _ = name
+                let _ = is_error
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push("{\"type\":\"function_call_output\",\"call_id\":")
+                out.push(json_quote(call_id))
+                out.push(",\"output\":")
+                out.push(json_quote(content))
+                out.push("}")
+            },
+        }
+    }
+    out.push("]")
+    if tools.len() > 0 {
+        out.push(",\"tools\":[")
+        let first_tool = true
+        for t in move tools {
+            if !first_tool {
+                out.push(",")
+            }
+            first_tool = false
+            out.push("{\"type\":\"function\",\"name\":")
+            out.push(json_quote(t.name))
+            out.push(",\"description\":")
+            out.push(json_quote(t.description))
+            out.push(",\"parameters\":")
+            out.push(t.parameters_json)
+            out.push("}")
+        }
+        out.push("]")
+    }
+    // Reasoning tokens count against the output budget; keep room for tool arguments.
+    let budget: u64 = if max_tokens > 16_384 { max_tokens } else { 16_384 }
+    out.push(",\"max_output_tokens\":")
+    std.text.push_u64(mut out, budget)
+    out.push(",\"stream\":true,\"store\":false}")
+    out
+}
+
 /// Request body for the configured wire protocol.
 priv fn provider_request_body(settings: Settings, move req: ChatRequest) -> str {
     if settings.kind is .Anthropic {
         anthropic_request_body(move req)
+    } else if settings.kind is .Responses {
+        responses_request_body(move req)
     } else {
         openai_request_body(move req)
     }
@@ -412,6 +503,77 @@ priv fn openai_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str 
     }
 }
 
+/// Apply one OpenAI Responses API SSE payload: text deltas, completed function_call items and
+/// the final `response.completed` usage.
+priv fn responses_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
+    if data == "[DONE]" {
+        acc.done = true
+        return .None
+    }
+    let c = std.json.Cursor.new(data)
+    let ty = j_str(c, "type")?
+    if ty == "response.output_text.delta" {
+        let delta = j_str(c, "delta")?
+        if delta.len() > 0 {
+            acc.text.push(delta.clone())
+            emitted = true
+            on_text(delta)
+        }
+    } else if ty == "response.output_item.done" {
+        let item = c.opt_field("item")?
+        if item is .Some(ic) {
+            let ity = j_str(ic, "type")?
+            if ity == "function_call" {
+                let call_id = j_str(ic, "call_id")?
+                let name = j_str(ic, "name")?
+                let args = j_str(ic, "arguments")?
+                if name.len() > 0 {
+                    acc.tool_calls.push(ToolCallAcc { id: call_id, name, arguments: args, started: true })
+                }
+            }
+        }
+    } else if ty == "response.completed" {
+        let resp = c.opt_field("response")?
+        if resp is .Some(rc) {
+            let u = rc.opt_field("usage")?
+            if u is .Some(uc) {
+                acc.usage.input_tokens = j_u64(uc, "input_tokens", acc.usage.input_tokens)?
+                acc.usage.output_tokens = j_u64(uc, "output_tokens", acc.usage.output_tokens)?
+            }
+        }
+        acc.done = true
+    } else if ty == "response.failed" {
+        let msg: str = "response failed"
+        let resp = c.opt_field("response")?
+        if resp is .Some(rc) {
+            let err = rc.opt_field("error")?
+            if err is .Some(ec) {
+                let m = j_str(ec, "message")?
+                if m.len() > 0 {
+                    msg = m
+                }
+            }
+        }
+        return .Some(ProviderError { message: "provider error: $msg", retryable: false })
+    } else if ty == "error" {
+        let msg = j_str(c, "message")?
+        return .Some(ProviderError { message: "provider error: $msg", retryable: true })
+    }
+    .None
+}
+
+priv fn responses_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), mut emitted: bool) fails { ProviderError } {
+    if ev.data.len() == 0 {
+        return
+    }
+    let res = try { responses_apply_event(mut acc, ev.data, on_text, mut emitted)? }
+    match res {
+        .Ok(.Some(err)) => fail err,
+        .Ok(.None) => (),
+        .Err(std.json.Bad { .. }) => (),
+    }
+}
+
 /// Turn the accumulated stream into a `TurnResult`; refuse an empty stream as retryable.
 priv fn stream_finish(acc: StreamAcc) -> TurnResult fails { ProviderError } {
     let calls: Vec<ToolCall> = []
@@ -453,6 +615,8 @@ priv fn provider_messages_url(settings: Settings) -> str {
     let base = provider_trim_base(settings.base_url)
     if settings.kind is .Anthropic {
         "$base/v1/messages"
+    } else if settings.kind is .Responses {
+        "$base/responses"
     } else {
         "$base/chat/completions"
     }
@@ -580,6 +744,8 @@ priv fn provider_stream_attempt(settings: Settings, body: str, on_text: str -> (
         let .Some(ev) = next else { break }
         if settings.kind is .Anthropic {
             anthropic_handle_event(mut acc, ev, on_text, mut emitted)?
+        } else if settings.kind is .Responses {
+            responses_handle_event(mut acc, ev, on_text, mut emitted)?
         } else {
             openai_handle_event(mut acc, ev, on_text, mut emitted)?
         }

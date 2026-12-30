@@ -56,7 +56,7 @@ pub fn parse_custom_endpoints(text: str) -> Vec<Endpoint> fails { ConfigError } 
                 let kind: ProviderKind = match ProviderKind.parse(kind_s) {
                     .Some(.OpenAi) => .OpenAi,
                     .Some(.Anthropic) => .Anthropic,
-                    .Some(.Fake) => fail ConfigError { message: "endpoint '$name': kind must be openai or anthropic" },
+                    .Some(_) => fail ConfigError { message: "endpoint '$name': kind must be openai or anthropic" },
                     .None => fail ConfigError { message: "endpoint '$name': kind must be openai or anthropic" },
                 }
                 let base_url = e.value.get_str("base_url") ?? ""
