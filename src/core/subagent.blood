@@ -1,0 +1,84 @@
+namespace plasma
+
+// Subagent `task` tool (scn-16): an isolated agent loop with a fresh transcript, the workspace
+// tools without `task` (no nesting) and a 20-turn cap. Mutating/shell tools follow the parent's
+// gate; in `ask` mode they are denied because a subagent cannot prompt the user.
+
+priv fn subagent_system_prompt(description: str) -> str {
+    let out: str = "You are a Plasma subagent. Task: "
+    out.push(description.clone())
+    out.push("\nWork in the workspace with the provided tools; you cannot delegate further. ")
+    out.push("When done, reply with a concise report of what you found or changed.\n")
+    out
+}
+
+/// Tool definitions for a subagent: everything except `task`.
+priv fn subagent_tools() -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    for t in tools_specs() {
+        if t.name != "task" {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Run a subagent to completion. Returns its tool outcome and the tokens it used.
+pub struct SubagentRequest {
+    pub workspace: str
+    pub description: str
+    pub prompt: str
+    pub model: str
+}
+
+priv fn subagent_run(
+    move task: SubagentRequest,
+    gate: PermissionGate,
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
+    ask: AskRequest -> AskAnswer,
+) -> (ToolOutcome, Usage)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
+    let state = agent_state_new()
+    let cfg = AgentConfig {
+        model: task.model.clone(),
+        system: subagent_system_prompt(task.description.clone()),
+        tools: subagent_tools(),
+        max_tokens: 8192,
+        max_turns: 20,
+    }
+    let sub_gate = gate.clone()
+    let res = try {
+        agent_run_turn(
+        mut state,
+        cfg,
+        task.prompt.clone(),
+        stream,
+        { req => {
+            let call = ToolCall { id: "approval", name: req.tool.clone(), arguments: req.arguments.clone() }
+            match permission_evaluate(sub_gate.clone(), call) {
+                .Allow => .AllowOnce,
+                .Deny { .. } => .Deny,
+                .Ask => .Deny,
+            }
+        } },
+        { call, _s => tools_run(task.workspace.clone(), call, ask) },
+        { _ev => () },
+        )?
+    }
+    match move res {
+        .Ok(outcome) => {
+            let text = outcome.text.trim().clone()
+            if text.len() == 0 {
+                text = "(the subagent returned no text)".clone()
+            }
+            let content: str = "Subagent '"
+            content.push(task.description.clone())
+            content.push("' finished in ")
+            std.text.push_u64(mut content, outcome.turns)
+            content.push(" turns:\n")
+            content.push(text)
+            (ToolOutcome { content, is_error: false }, outcome.usage)
+        },
+        .Err(e) => (ToolOutcome { content: "subagent failed: ${e.message}", is_error: true }, usage_zero()),
+    }
+}
