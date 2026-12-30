@@ -28,6 +28,25 @@ Runs on Windows 11, macOS (15+, Apple Silicon) and Linux (x64, arm64).
 | `package.blood`, `package.lock` | Blood manifest, capabilities/grants, pinned dependencies |
 | `blood-lint.json` | Lint configuration |
 
+## Install
+
+Per-user installers verify the archive's SHA-256 fail-closed and set the OS environment
+(`PLASMA_HOME`, `PATH`; Windows User env + `WM_SETTINGCHANGE`; Unix rc block `# >>> plasma >>>`).
+
+```powershell
+# Windows 11 x64 (PowerShell)
+irm https://raw.githubusercontent.com/dareljohnson/plasma/main/install.ps1 | iex
+# or from a checkout with a local archive:
+pwsh -NoProfile -File .\install.ps1 -Archive .\plasma-0.2.0-windows-x64.zip -Checksums .\SHA256SUMS.txt
+```
+
+```sh
+# macOS 15+ arm64 / Linux x64+arm64
+curl -fsSL https://raw.githubusercontent.com/dareljohnson/plasma/main/install.sh | sh
+# options: --version X.Y.Z --root DIR --archive FILE --checksums FILE --no-modify-path --force
+```
+
+Options (Windows): `-Version`, `-Root`, `-Archive`, `-Checksums`, `-NoPath`, `-Force`, `-Repo`.
 ## Updating and releases
 
 - **Automatic delivery:** an installed copy (from `install.ps1` / `install.sh`) checks the latest

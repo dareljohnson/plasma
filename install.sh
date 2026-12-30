@@ -1,0 +1,177 @@
+#!/bin/sh
+# Per-user installer for Plasma on macOS (15+, arm64) and Linux (x64, arm64).
+#
+# Downloads plasma-<ver>-<target>.tar.gz and SHA256SUMS.txt from GitHub Releases, verifies the
+# SHA-256 fail-closed, installs under <root>/<ver>/plasma with a ~/.local/bin/plasma symlink, and
+# (unless --no-modify-path) writes one managed block into the user's shell rc file:
+#   # >>> plasma >>>  ... export PLASMA_HOME=...; PATH includes ~/.local/bin ... # <<< plasma <<<
+# Re-running is safe (the block is replaced, never duplicated).
+set -eu
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'plasma-install: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+usage: install.sh [options]
+  --version VER        Release version X.Y.Z (default: PLASMA_VERSION or "latest")
+  --repo OWNER/REPO    GitHub repository (default: dareljohnson/plasma)
+  --root DIR           Install root (default: PLASMA_HOME or $HOME/.local/plasma)
+  --archive FILE       Install from a local .tar.gz instead of downloading
+  --checksums FILE     Local SHA256SUMS.txt for --archive
+  --no-modify-path     Do not write the shell rc block
+  --force              Install even if this version is already present
+  -h, --help           Show this help
+EOF
+}
+
+version="${PLASMA_VERSION:-latest}"
+repo="dareljohnson/plasma"
+root="${PLASMA_HOME:-$HOME/.local/plasma}"
+archive=""
+checksums=""
+modify_path=1
+force=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version) [ $# -ge 2 ] || die "--version needs a value"; version="$2"; shift 2 ;;
+        --version=*) version="${1#*=}"; shift ;;
+        --repo) [ $# -ge 2 ] || die "--repo needs a value"; repo="$2"; shift 2 ;;
+        --root) [ $# -ge 2 ] || die "--root needs a value"; root="$2"; shift 2 ;;
+        --archive) [ $# -ge 2 ] || die "--archive needs a value"; archive="$2"; shift 2 ;;
+        --checksums) [ $# -ge 2 ] || die "--checksums needs a value"; checksums="$2"; shift 2 ;;
+        --no-modify-path) modify_path=0; shift ;;
+        --force) force=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1 (try --help)" ;;
+    esac
+done
+
+# --- host target
+os="$(uname -s)"
+arch="$(uname -m)"
+case "$os" in
+    Darwin)
+        [ "$arch" = "arm64" ] || die "macOS on $arch is not supported (macOS 15+ arm64 only)"
+        target="macos-arm64" ;;
+    Linux)
+        case "$arch" in
+            x86_64|amd64) target="linux-x64" ;;
+            aarch64|arm64) target="linux-arm64" ;;
+            *) die "Linux on $arch is not supported (x64 or arm64 only)" ;;
+        esac ;;
+    *) die "unsupported OS: $os (Windows: use install.ps1)" ;;
+esac
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/plasma-install.XXXXXX")"
+cleanup() { rm -rf "$tmp"; }
+trap cleanup EXIT INT TERM
+
+# --- download or use the local archive
+if [ -z "$archive" ]; then
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        die "curl or wget is required"
+    fi
+    fetch() { # url dest
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL -A plasma-install -o "$2" "$1"
+        else
+            wget -q -U plasma-install -O "$2" "$1"
+        fi
+    }
+    if [ "$version" = "latest" ]; then
+        api="${PLASMA_GITHUB_API:-https://api.github.com}"
+        api="${api%/}"
+        fetch "$api/repos/$repo/releases/latest" "$tmp/release.json" || die "could not resolve the latest release from $api"
+        version="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' "$tmp/release.json" | head -n 1)"
+        [ -n "$version" ] || die "could not read tag_name from the latest release"
+    fi
+    ver="${version#v}"
+    asset="plasma-$ver-$target.tar.gz"
+    base="https://github.com/$repo/releases/download/v$ver"
+    archive="$tmp/$asset"
+    fetch "$base/$asset" "$archive" || die "download failed: $base/$asset"
+    if [ -z "$checksums" ]; then
+        checksums="$tmp/SHA256SUMS.txt"
+        fetch "$base/SHA256SUMS.txt" "$checksums" || die "download failed: $base/SHA256SUMS.txt"
+    fi
+else
+    [ -f "$archive" ] || die "archive not found: $archive"
+    if [ "$version" = "latest" ] || [ -z "$version" ]; then
+        base_name="$(basename "$archive")"
+        case "$base_name" in
+            plasma-*-"$target".tar.gz) version="${base_name#plasma-}"; version="${version%-"$target".tar.gz}" ;;
+            *) die "--version is required with --archive (could not read it from the file name)" ;;
+        esac
+    fi
+    if [ -z "$checksums" ]; then
+        checksums="$(dirname "$archive")/SHA256SUMS.txt"
+    fi
+    [ -f "$checksums" ] || die "checksums file not found: $checksums"
+fi
+
+ver="${version#v}"
+asset="plasma-$ver-$target.tar.gz"
+
+# --- SHA-256 verification, fail-closed
+expected="$(awk -v name="$asset" '{ f=$2; sub(/^\*/, "", f); if (f == name) { print tolower($1); exit } }' "$checksums")"
+[ -n "$expected" ] || die "SHA256SUMS.txt has no entry for $asset"
+if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$archive" | awk '{ print tolower($1) }')"
+elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$archive" | awk '{ print tolower($1) }')"
+else
+    die "sha256sum or shasum is required"
+fi
+[ "$actual" = "$expected" ] || die "checksum mismatch for $asset (expected $expected, got $actual); nothing was installed"
+
+# --- extract and install
+mkdir -p "$tmp/x"
+tar -xzf "$archive" -C "$tmp/x" || die "could not extract $asset"
+bin="$(find "$tmp/x" -type f -name plasma | head -n 1)"
+[ -n "$bin" ] || die "the archive does not contain the plasma binary"
+ver_dir="$root/$ver"
+mkdir -p "$ver_dir" "$HOME/.local/bin"
+if [ "$force" -eq 0 ] && [ -x "$ver_dir/plasma" ]; then
+    say "plasma $ver is already installed at $ver_dir (use --force to reinstall)"
+fi
+cp "$bin" "$ver_dir/plasma"
+chmod 755 "$ver_dir/plasma"
+link="$HOME/.local/bin/plasma"
+ln -sf "$ver_dir/plasma" "$link"
+[ -x "$link" ] && "$link" --version >/dev/null || die "the installed binary did not start ($link --version)"
+# keep the docs beside the binary when present
+for doc in README.md LICENSE; do
+    d="$(find "$tmp/x" -type f -name "$doc" | head -n 1)"
+    [ -n "$d" ] && cp "$d" "$ver_dir/$doc"
+done
+
+# --- shell environment: one managed block, idempotent
+if [ "$modify_path" -eq 1 ]; then
+    begin="# >>> plasma >>>"
+    end="# <<< plasma <<<"
+    block="$begin
+export PLASMA_HOME=\"$root\"
+case \":\$PATH:\" in *\":\$HOME/.local/bin:\"*) ;; *) export PATH=\"\$HOME/.local/bin:\$PATH\" ;; esac
+$end"
+    rc=""
+    if [ -f "$HOME/.zshrc" ]; then rc="$HOME/.zshrc"; fi
+    if [ -f "$HOME/.bashrc" ]; then rc="${rc:-$HOME/.bashrc}"; fi
+    [ -n "$rc" ] || rc="$HOME/.profile"
+    if [ -f "$rc" ] && grep -q "^$begin\$" "$rc"; then
+        # replace the existing block in place
+        awk -v b="$begin" -v e="$end" -v blk="$block" '
+            $0 == b { print blk; skip = 1; next }
+            skip && $0 == e { skip = 0; next }
+            skip { next }
+            { print }' "$rc" > "$rc.plasma-tmp" && mv "$rc.plasma-tmp" "$rc"
+    else
+        printf '\n%s\n' "$block" >> "$rc"
+    fi
+    say "PLASMA_HOME=$root and ~/.local/bin on PATH exported in $rc (open a new shell)"
+else
+    say "environment not changed (--no-modify-path); add ~/.local/bin to PATH and set PLASMA_HOME=$root"
+fi
+
+say "plasma $ver installed: $ver_dir/plasma (command: $link)"
