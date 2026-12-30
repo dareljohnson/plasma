@@ -103,7 +103,8 @@ jobs:
           cp "$BIN" README.md LICENSE "dist/$name/"
           cp -r legal "dist/$name/legal"
           if [ "$TARGET" = "windows-x64" ]; then
-            (cd dist && zip -r "$name.zip" "$name")
+            # Windows runners have no `zip`; Compress-Archive is built into PowerShell.
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/$name' -DestinationPath 'dist/$name.zip' -Force"
           else
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           fi
