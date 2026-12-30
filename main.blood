@@ -1,6 +1,61 @@
 namespace plasma
 
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("plasma 0.1.0\n")?
-    0
+/// Plasma command line. `plasma --help` prints every flag.
+@derive(cli.Command)
+@cli.Command(name: "plasma", version: "plasma 0.1.0", about: "Plasma - an AI coding agent harness")
+pub struct Cli {
+    @cli.Command(short: "p", long: "print", value_name: "PROMPT", help: "Run one prompt non-interactively and print the result")
+    pub print: Option<str>,
+    @cli.Command(long: "endpoint", value_name: "NAME", help: "Endpoint preset or custom endpoint: openai, openrouter, kindi, ollama, anthropic")
+    pub endpoint: Option<str>,
+    @cli.Command(long: "provider", value_name: "KIND", help: "Wire protocol: anthropic, openai or fake")
+    pub provider: Option<str>,
+    @cli.Command(long: "model", value_name: "MODEL", help: "Model id")
+    pub model: Option<str>,
+    @cli.Command(long: "base-url", value_name: "URL", help: "Provider base URL (overrides the endpoint)")
+    pub base_url: Option<str>,
+    @cli.Command(long: "cwd", value_name: "DIR", help: "Workspace directory (default: current directory)")
+    pub cwd: Option<str>,
+    @cli.Command(long: "permission-mode", value_name: "MODE", help: "Permission mode: ask, accept-edits, yolo or plan")
+    pub permission_mode: Option<str>,
+    @cli.Command(long: "resume", value_name: "ID", help: "Resume a session by id or 'latest'")
+    pub resume: Option<str>,
+    @cli.Command(long: "output-format", value_name: "FORMAT", help: "Print mode output format: text or json")
+    pub output_format: Option<str>,
+    @cli.Command(long: "max-turns", value_name: "N", help: "Maximum model turns per prompt")
+    pub max_turns: Option<u64>,
+    @cli.Command(positional: true, value_name: "COMMAND", help: "Optional subcommand: endpoints")
+    pub command: Vec<str>,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys } {
+        try {
+            run_cli()?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("plasma: I/O error")
+                1
+            },
+            u => cli.report(u),
+        }
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, cli.Usage } {
+    let args = cli.parse<Cli>(std.os.args())?
+    if args.command.len() > 0 {
+        if args.command[0] != "endpoints" {
+            std.sys.Stdio.eprintln("plasma: unknown command '${args.command[0]}' (try: plasma endpoints)")
+            return 2
+        }
+        std.sys.Stdio.write_out("endpoints: openai, openrouter, kindi, ollama, anthropic\n")?
+        return 0
+    }
+    if args.print is .Some(_) {
+        std.sys.Stdio.eprintln("plasma: print mode is not implemented yet")
+        return 1
+    }
+    std.sys.Stdio.eprintln("plasma: interactive mode is not implemented yet")
+    1
 }
