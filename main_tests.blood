@@ -1,0 +1,87 @@
+namespace plasma
+
+test "cli parses every documented flag" {
+    let c = cli.parse<Cli>([
+        "-p", "hello world",
+        "--endpoint", "kindi",
+        "--provider", "openai",
+        "--model", "m1",
+        "--base-url", "http://127.0.0.1:9999/v1",
+        "--cwd", "some/dir",
+        "--permission-mode", "yolo",
+        "--resume", "latest",
+        "--output-format", "json",
+        "--max-turns", "5",
+    ])?
+    assert c.print == .Some("hello world")
+    assert c.endpoint == .Some("kindi")
+    assert c.provider == .Some("openai")
+    assert c.model == .Some("m1")
+    assert c.base_url == .Some("http://127.0.0.1:9999/v1")
+    assert c.cwd == .Some("some/dir")
+    assert c.permission_mode == .Some("yolo")
+    assert c.resume == .Some("latest")
+    assert c.output_format == .Some("json")
+    assert c.max_turns == .Some(5)
+}
+
+test "cli parses the endpoints subcommand" {
+    let c = cli.parse<Cli>(["endpoints"])?
+    assert c.command.len() == 1
+    assert c.command[0] == "endpoints"
+}
+
+test "version prints plasma 0.1.0 and exits 0" {
+    provide { std.sys.Stdio.Capture } {
+        let r = try { cli.parse<Cli>(["--version"])? }
+        match move r {
+            .Err(u) => {
+                let code = cli.report(u)
+                assert code == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("plasma 0.1.0")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "help lists the documented flags" {
+    provide { std.sys.Stdio.Capture } {
+        let r = try { cli.parse<Cli>(["--help"])? }
+        match move r {
+            .Err(u) => {
+                let code = cli.report(u)
+                assert code == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("--print")
+                assert out.contains("--endpoint")
+                assert out.contains("--provider")
+                assert out.contains("--model")
+                assert out.contains("--base-url")
+                assert out.contains("--cwd")
+                assert out.contains("--permission-mode")
+                assert out.contains("--resume")
+                assert out.contains("--output-format")
+                assert out.contains("--max-turns")
+                assert out.contains("--version")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "unknown flag exits 2 with a usage error" {
+    provide { std.sys.Stdio.Capture } {
+        let r = try { cli.parse<Cli>(["--definitely-not-a-flag"])? }
+        match move r {
+            .Err(u) => {
+                let code = cli.report(u)
+                assert code == 2
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert err.contains("--definitely-not-a-flag")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}

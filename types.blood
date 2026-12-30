@@ -1,0 +1,85 @@
+namespace plasma
+
+/// Wire protocol used to talk to the model.
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    Anthropic
+    OpenAi
+    Fake
+}
+
+/// How tool calls that change state are authorised.
+@derive(Copy, Eq, Show)
+pub enum PermissionMode {
+    Ask
+    AcceptEdits
+    Yolo
+    Plan
+}
+
+/// Output format of print mode (`-p`).
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Text
+    Json
+}
+
+pub fn ProviderKind.name(k: ProviderKind) -> str {
+    match k {
+        .Anthropic => "anthropic",
+        .OpenAi => "openai",
+        .Fake => "fake",
+    }
+}
+
+pub fn ProviderKind.parse(s: str) -> Option<ProviderKind> {
+    if s == "anthropic" {
+        .Some(.Anthropic)
+    } else if s == "openai" {
+        .Some(.OpenAi)
+    } else if s == "fake" {
+        .Some(.Fake)
+    } else {
+        .None
+    }
+}
+
+pub fn PermissionMode.name(m: PermissionMode) -> str {
+    match m {
+        .Ask => "ask",
+        .AcceptEdits => "accept-edits",
+        .Yolo => "yolo",
+        .Plan => "plan",
+    }
+}
+
+pub fn PermissionMode.parse(s: str) -> Option<PermissionMode> {
+    if s == "ask" {
+        .Some(.Ask)
+    } else if s == "accept-edits" {
+        .Some(.AcceptEdits)
+    } else if s == "yolo" {
+        .Some(.Yolo)
+    } else if s == "plan" {
+        .Some(.Plan)
+    } else {
+        .None
+    }
+}
+
+pub fn OutputFormat.name(f: OutputFormat) -> str {
+    match f {
+        .Text => "text",
+        .Json => "json",
+    }
+}
+
+pub fn OutputFormat.parse(s: str) -> Option<OutputFormat> {
+    if s == "text" {
+        .Some(.Text)
+    } else if s == "json" {
+        .Some(.Json)
+    } else {
+        .None
+    }
+}
