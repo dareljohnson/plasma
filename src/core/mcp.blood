@@ -1,0 +1,516 @@
+namespace plasma
+
+/// One MCP server entry from `[[mcp]]` in a Plasma config file.
+pub struct McpServerSpec {
+    pub name: str
+    pub command: str
+    pub args: Vec<str>
+}
+
+/// One tool advertised by an MCP server (`tools/list`).
+pub struct McpTool {
+    pub server: str
+    pub name: str
+    pub description: str
+    pub input_schema: str
+}
+
+/// A parsed `mcp__<server>__<tool>` name.
+pub struct McpToolRef {
+    pub server: str
+    pub tool: str
+}
+
+pub struct McpError {
+    pub message: str
+}
+
+/// Tools discovered from one configured MCP server at startup.
+pub struct McpCatalog {
+    pub name: str
+    pub ok: bool
+    pub detail: str
+    pub tools: Vec<McpTool>
+}
+
+/// Configured MCP servers and the outcome of each server's handshake (connected or failed).
+pub struct McpManager {
+    pub servers: Vec<McpServerSpec>
+    pub catalogs: Vec<McpCatalog>
+}
+
+pub fn mcp_manager_new() -> McpManager {
+    McpManager { servers: [], catalogs: [] }
+}
+
+/// Full tool name exposed to the model: `mcp__<server>__<tool>`.
+pub fn mcp_tool_name(server: str, tool: str) -> str {
+    let out: str = "mcp__"
+    out.push(server.clone())
+    out.push("__")
+    out.push(tool)
+    out
+}
+
+/// Split a model-facing `mcp__<server>__<tool>` name; `None` when it is not an MCP name.
+pub fn mcp_split_tool(full: str) -> Option<McpToolRef> {
+    if !full.starts_with("mcp__") {
+        return .None
+    }
+    let rest = full[5..full.len()]
+    let idx = match try { rest.find("__")? } {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    if idx == 0 || idx + 2 >= rest.len() {
+        return .None
+    }
+    .Some(McpToolRef { server: rest[0..idx].clone(), tool: rest[idx + 2..rest.len()].clone() })
+}
+
+/// One JSON-RPC 2.0 request line (no trailing newline; the transport adds it).
+pub fn mcp_request_line(id: u64, method: str, params_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    std.text.push_u64(mut out, id)
+    out.push(",\"method\":")
+    out.push(json_quote(method))
+    out.push(",\"params\":")
+    out.push(params_json)
+    out.push("}")
+    out
+}
+
+/// One JSON-RPC 2.0 notification line (no id, no response expected).
+pub fn mcp_notification_line(method: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"method\":"
+    out.push(json_quote(method))
+    out.push("}")
+    out
+}
+
+/// `"MCP error <code>: <message>"` when the response carries an `error` object.
+priv fn mcp_parse_error(line: str) -> Option<str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let e = c.opt_field("error")?
+    if e is .Some(ec) {
+        let msg = ec.str_or("message", "unknown error")?
+        let code = ec.opt_i64("code")?
+        let s: str = "MCP error"
+        if code is .Some(n) {
+            s.push(" ")
+            std.text.push_i64(mut s, n)
+        }
+        s.push(": ")
+        s.push(msg)
+        return .Some(s)
+    }
+    .None
+}
+
+/// Turn a raw response line into the line to parse, or the server's JSON-RPC error.
+priv fn mcp_response_line(raw: str) -> Result<str, McpError> {
+    match try { mcp_parse_error(raw.clone())? } {
+        .Ok(.Some(msg)) => .Err(McpError { message: msg }),
+        .Ok(.None) => .Ok(raw.clone()),
+        .Err(_) => .Err(McpError { message: "MCP: server sent invalid JSON" }),
+    }
+}
+
+/// Parse a `tools/list` response. Malformed entries are skipped.
+priv fn mcp_parse_tools(raw: str, server: str) -> Vec<McpTool> fails { std.json.Bad } {
+    let out: Vec<McpTool> = []
+    let c = std.json.Cursor.new(raw)
+    let res = c.opt_field("result")?
+    if res is .Some(rc) {
+        let list = rc.opt_field("tools")?
+        if list is .Some(lc) {
+            let it = lc
+            loop {
+                let nxt = it.next_elem()?
+                let .Some(tc) = nxt else { break }
+                let name = tc.str_or("name", "")?
+                if name.len() > 0 {
+                    let desc = tc.str_or("description", "")?
+                    let schema: str = "{\"type\":\"object\",\"properties\":{}}"
+                    let sc = tc.opt_field("inputSchema")?
+                    if sc is .Some(scv) {
+                        let rawb = scv.raw()?
+                        match try { std.text.from_utf8_slice(rawb)? } {
+                            .Ok(text) => {
+                                if text.len() > 0 {
+                                    schema = text
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                    out.push(McpTool { server: server.clone(), name, description: desc, input_schema: schema })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse a `tools/call` response into (text, is_error).
+priv fn mcp_parse_call(raw: str) -> (str, bool) fails { std.json.Bad } {
+    let text: str = ""
+    let is_error: bool = false
+    let c = std.json.Cursor.new(raw)
+    let res = c.opt_field("result")?
+    if res is .Some(rc) {
+        let ie = rc.opt_bool("isError")?
+        if ie is .Some(flag) {
+            is_error = flag
+        }
+        let content = rc.opt_field("content")?
+        if content is .Some(cc) {
+            let it = cc
+            loop {
+                let nxt = it.next_elem()?
+                let .Some(item) = nxt else { break }
+                let ty = item.str_or("type", "")?
+                if ty == "text" {
+                    let t = item.str_or("text", "")?
+                    if text.len() > 0 {
+                        text.push("\n")
+                    }
+                    text.push(t)
+                } else {
+                    text.push("[")
+                    text.push(ty)
+                    text.push("]")
+                }
+            }
+        }
+    }
+    (text, is_error)
+}
+
+/// MCP `initialize` request followed by the `notifications/initialized` notification.
+/// `send` delivers one line: an id-bearing request returns the server's response line,
+/// a notification line is delivered and returns an empty string.
+pub fn mcp_handshake(send: (str) -> Result<str, McpError>) -> Result<(), McpError> {
+    let params: str = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"plasma\",\"version\":\"0.1.0\"}}"
+    let resp = send(mcp_request_line(1, "initialize", params))?
+    let _ = mcp_response_line(resp)?
+    let _ = send(mcp_notification_line("notifications/initialized"))?
+    .Ok(())
+}
+
+/// MCP `tools/list`: the tools a server advertises.
+pub fn mcp_list_tools(send: (str) -> Result<str, McpError>, server: str) -> Result<Vec<McpTool>, McpError> {
+    let resp = send(mcp_request_line(2, "tools/list", "{}"))?
+    let line = mcp_response_line(resp)?
+    match try { mcp_parse_tools(line.clone(), server.clone())? } {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err(McpError { message: "MCP: invalid tools/list response" }),
+    }
+}
+
+/// MCP `tools/call`: returns (text, is_error). `tool` is the server's own tool name.
+pub fn mcp_call_tool(send: (str) -> Result<str, McpError>, tool: str, arguments_json: str) -> Result<(str, bool), McpError> {
+    let trimmed = arguments_json.trim()
+    let args: str = if trimmed.len() == 0 { "{}" } else { trimmed.clone() }
+    let params: str = "{\"name\":"
+    params.push(json_quote(tool))
+    params.push(",\"arguments\":")
+    params.push(args)
+    params.push("}")
+    let resp = send(mcp_request_line(3, "tools/call", params))?
+    let line = mcp_response_line(resp)?
+    match try { mcp_parse_call(line.clone())? } {
+        .Ok(pair) => {
+            if pair.0.len() == 0 && !pair.1 {
+                .Ok(("(no content)".clone(), false))
+            } else {
+                .Ok(pair)
+            }
+        },
+        .Err(_) => .Err(McpError { message: "MCP: invalid tools/call response" }),
+    }
+}
+
+/// Handshake then one `tools/call` on the same transport closure.
+priv fn mcp_handshake_and_call(send: (str) -> Result<str, McpError>, tool: str, arguments_json: str) -> Result<(str, bool), McpError> {
+    let _ = mcp_handshake(send)?
+    mcp_call_tool(send, tool, arguments_json)
+}
+
+/// Write one protocol line to the child's stdin (appending the newline delimiter).
+priv fn mcp_stdio_write(mut child: std.sys.IoChild, line: str) -> Result<(), McpError> {
+    let data: str = line.clone()
+    if !data.ends_with("\n") {
+        data.push("\n")
+    }
+    let bytes = std.bytes.of_str(data)
+    match try { child.write_all(bytes)? } {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(McpError { message: "MCP: could not write to the server's stdin" }),
+    }
+}
+
+/// One request/response exchange over a child's stdio, newline-delimited JSON-RPC 2.0.
+/// Lines without an `id` are notifications and return an empty string without reading.
+priv fn mcp_stdio_exchange(mut child: std.sys.IoChild, mut pending: Vec<u8>, line: str) -> Result<str, McpError> {
+    if !line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":") {
+        let _ = mcp_stdio_write(mut child, line)?
+        return .Ok("")
+    }
+    let _ = mcp_stdio_write(mut child, line)?
+    loop {
+        let nl: Option<u64> = .None
+        for i in 0..pending.len() {
+            if pending[i] == '\n' {
+                nl = .Some(i)
+                break
+            }
+        }
+        if nl is .Some(k) {
+            let text_res = try { std.text.from_utf8(pending.slice(0, k))? }
+            pending = pending.slice(k + 1, pending.len())
+            match text_res {
+                .Ok(s) => return .Ok(s),
+                .Err(_) => return .Err(McpError { message: "MCP: server wrote invalid UTF-8" }),
+            }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n: u64 = match try { child.read_stdout_within(mut chunk, 60_000_000_000)? } {
+            .Ok(v) => v,
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .TimedOut {
+                    return .Err(McpError { message: "MCP: timed out waiting for the server" })
+                }
+                return .Err(McpError { message: "MCP: could not read the server's stdout" })
+            },
+        }
+        if n == 0 {
+            return .Err(McpError { message: "MCP: server closed its stdout" })
+        }
+        let cv = chunk.view_of()
+        for i in 0..cv.len() {
+            pending.push(cv[i])
+        }
+    }
+}
+
+/// Start a server, run the handshake and `tools/list` over one transport closure.
+priv fn mcp_connect_with(send: (str) -> Result<str, McpError>, server: str) -> Result<Vec<McpTool>, McpError> {
+    let _ = mcp_handshake(send)?
+    mcp_list_tools(send, server)
+}
+
+/// Ask a child to exit: close stdin, give it a second, then kill it.
+priv fn mcp_stdio_close(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    child.abort()
+}
+
+/// Spawn a stdio MCP server process (stdin pipe, stdout captured, stderr discarded).
+priv fn mcp_stdio_spawn(spec: McpServerSpec) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let argv: Vec<str> = [spec.command.clone()]
+    for a in spec.args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false }
+    match try { std.sys.spawn_io(cmd, opts)? } {
+        .Ok(c) => .Some(c),
+        .Err(std.sys.IoError { .. }) => .None,
+    }
+}
+
+/// Spawn a stdio MCP server, handshake, list its tools and record the catalog. The child is
+/// closed again right away; each tool call opens its own short session. Failures are recorded
+/// per server and never abort the run.
+pub fn mcp_manager_connect(mut mgr: McpManager, spec: McpServerSpec) needs { std.sys.Process } {
+    mgr.servers.push(spec.clone())
+    let spawned = mcp_stdio_spawn(spec.clone())
+    let .Some(child) = spawned else {
+        mgr.catalogs.push(McpCatalog { name: spec.name.clone(), ok: false, detail: "could not start '${spec.command}'", tools: [] })
+        return
+    }
+    let pending: Vec<u8> = []
+    let result = mcp_connect_with({ line => mcp_stdio_exchange(mut child, mut pending, line) }, spec.name.clone())
+    mcp_stdio_close(move child)
+    match result {
+        .Ok(tools) => mgr.catalogs.push(McpCatalog { name: spec.name.clone(), ok: true, detail: "connected".clone(), tools }),
+        .Err(e) => mgr.catalogs.push(McpCatalog { name: spec.name.clone(), ok: false, detail: e.message, tools: [] }),
+    }
+}
+
+/// Model-facing `ToolSpec`s for every tool of every connected server.
+pub fn mcp_manager_specs(mgr: McpManager) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    for c in mgr.catalogs {
+        let server_name: str = c.name.clone()
+        for t in c.tools {
+            let desc: str = t.description.clone()
+            if desc.len() == 0 {
+                desc.push("MCP tool ")
+                desc.push(t.name)
+                desc.push(" from server ")
+                desc.push(server_name)
+            }
+            out.push(ToolSpec {
+                name: mcp_tool_name(server_name, t.name),
+                description: desc,
+                parameters_json: t.input_schema.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Human-readable per-server status lines (`plasma mcp list`).
+pub fn mcp_manager_status_text(mgr: McpManager) -> str {
+    let out: str = ""
+    if mgr.catalogs.len() == 0 {
+        out.push("no MCP servers configured (add [[mcp]] entries to .plasma/config.toml)\n")
+        return out
+    }
+    for s in mgr.catalogs {
+        out.push("  ")
+        out.push(s.name.clone())
+        if s.ok {
+            out.push(": connected (")
+            std.text.push_u64(mut out, s.tools.len())
+            out.push(" tools)\n")
+        } else {
+            out.push(": failed: ")
+            out.push(s.detail.clone())
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Whether `server` completed its handshake at startup.
+priv fn mcp_catalog_ok(mgr: McpManager, server: str) -> bool {
+    for c in mgr.catalogs {
+        if c.name == server {
+            return c.ok
+        }
+    }
+    false
+}
+
+/// The configured launch spec for `server`, if any.
+priv fn mcp_find_spec(mgr: McpManager, server: str) -> Option<McpServerSpec> {
+    for s in mgr.servers {
+        if s.name == server {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Dispatch a model tool call named `mcp__<server>__<tool>`: a short stdio session runs the
+/// MCP handshake and `tools/call`, then the child is closed.
+pub fn mcp_manager_call(mgr: McpManager, full_name: str, arguments_json: str) -> ToolOutcome needs { std.sys.Process } {
+    let parts = mcp_split_tool(full_name.clone())
+    let .Some(names) = parts else {
+        return tool_err("MCP: unknown tool '${full_name}'")
+    }
+    if !mcp_catalog_ok(mgr, names.server.clone()) {
+        return tool_err("MCP: server '${names.server}' is not connected")
+    }
+    let spec = mcp_find_spec(mgr, names.server.clone())
+    let .Some(server_spec) = spec else {
+        return tool_err("MCP: server '${names.server}' is not configured")
+    }
+    let spawned = mcp_stdio_spawn(server_spec.clone())
+    let .Some(child) = spawned else {
+        return tool_err("MCP: could not start '${server_spec.command}'")
+    }
+    let pending: Vec<u8> = []
+    let res = mcp_handshake_and_call({ line => mcp_stdio_exchange(mut child, mut pending, line) }, names.tool.clone(), arguments_json)
+    mcp_stdio_close(move child)
+    match res {
+        .Ok(pair) => {
+            if pair.1 {
+                let msg: str = pair.0.clone()
+                if msg.len() == 0 {
+                    msg = "MCP: tool returned an error"
+                }
+                tool_err(msg)
+            } else {
+                tool_ok(pair.0)
+            }
+        },
+        .Err(e) => tool_err(e.message),
+    }
+}
+
+/// One-shot sessions keep no children alive; clear the catalog state.
+pub fn mcp_manager_shutdown(mut mgr: McpManager) {
+    mgr.catalogs.clear()
+}
+
+/// Parse `[[mcp]]` entries (array of tables) from one config file's text. Invalid TOML or
+/// entries without both `name` and `command` are skipped.
+pub fn parse_mcp_servers(text: str) -> Vec<McpServerSpec> {
+    let out: Vec<McpServerSpec> = []
+    if text.trim().len() == 0 {
+        return out
+    }
+    let parsed = match try { toml.parse(text)? } {
+        .Ok(v) => v,
+        .Err(toml.Error { .. }) => return out,
+    }
+    let entries = parsed.get_array("mcp")
+    if entries is .Some(items) {
+        for item in items {
+            let name = item.get_str("name") ?? ""
+            let command = item.get_str("command") ?? ""
+            if name.len() > 0 && command.len() > 0 {
+                let args: Vec<str> = []
+                let raw_args = item.get_array("args")
+                if raw_args is .Some(values) {
+                    for v in values {
+                        if v is .Str { v: text_value } {
+                            args.push(text_value.clone())
+                        }
+                    }
+                }
+                out.push(McpServerSpec { name: name.clone(), command: command.clone(), args })
+            }
+        }
+    }
+    out
+}
+
+/// Merge project and global MCP servers: a project entry wins over a global one with the same name.
+pub fn merge_mcp_servers(project: Vec<McpServerSpec>, global: Vec<McpServerSpec>) -> Vec<McpServerSpec> {
+    let out: Vec<McpServerSpec> = []
+    for p in project {
+        out.push(p.clone())
+    }
+    for g in global {
+        let dup: bool = false
+        for o in out {
+            if o.name == g.name {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(g.clone())
+        }
+    }
+    out
+}
+
+/// Load `[[mcp]]` servers from the project and global config files and merge them.
+pub fn mcp_servers_load(project_dir: str, global_dir: str) -> Vec<McpServerSpec> needs { std.sys.Fs } {
+    let project: Vec<McpServerSpec> = []
+    let project_text = fs_read_text_opt(join_path(project_dir, "config.toml"))
+    if project_text is .Some(t) {
+        project = parse_mcp_servers(t)
+    }
+    let global: Vec<McpServerSpec> = []
+    let global_text = fs_read_text_opt(join_path(global_dir, "config.toml"))
+    if global_text is .Some(t) {
+        global = parse_mcp_servers(t)
+    }
+    merge_mcp_servers(project, global)
+}
