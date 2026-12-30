@@ -12,7 +12,12 @@
 .EXAMPLE
     pwsh -NoProfile -File install.ps1
     pwsh -NoProfile -File install.ps1 -Version 0.2.0
-    pwsh -NoProfile -File install.ps1 -Archive .\plasma-0.1.0-windows-x64.zip -Checksums .\SHA256SUMS.txt -Root .\out -NoPath
+    pwsh -NoProfile -File install.ps1 -Archive .\plasma-0.1.0-windows-x64.zip -Checksums .\SHA256SUMS.txt -Root .\out -NoPath -AcceptPolicies
+
+.NOTES
+    The installer shows the Plasma Terms of Use, Privacy Policy (incl. GDPR) and Data Usage Policy
+    and asks you to opt in before anything is downloaded or installed. Automated installs pass
+    -AcceptPolicies. Acceptance is recorded locally in <Root>\consent.txt.
 #>
 [CmdletBinding()]
 param(
@@ -22,7 +27,8 @@ param(
     [string]$Archive = "",
     [string]$Checksums = "",
     [switch]$NoPath,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$AcceptPolicies
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +44,23 @@ if (-not $Root) {
 }
 if (-not $Version) {
     $Version = if ($env:PLASMA_VERSION) { $env:PLASMA_VERSION } else { "latest" }
+}
+
+# --- Policy opt-in: nothing is downloaded or installed until the user accepts.
+$policyVersion = "1.0"
+Write-Host "Plasma asks you to accept its policies before installing:"
+Write-Host "  Terms of Use:          https://github.com/$Repo/blob/main/legal/TERMS_OF_USE.md"
+Write-Host "  Privacy Policy (GDPR): https://github.com/$Repo/blob/main/legal/PRIVACY_POLICY.md"
+Write-Host "  Data Usage Policy:     https://github.com/$Repo/blob/main/legal/DATA_USAGE.md"
+Write-Host "Plasma runs locally, collects no telemetry, and contacts only the model endpoint and GitHub features you configure."
+if (-not $AcceptPolicies) {
+    $answer = ""
+    if (-not [Console]::IsInputRedirected) {
+        $answer = Read-Host "Do you accept the Terms of Use, Privacy Policy (incl. GDPR) and Data Usage Policy? [y/N]"
+    }
+    if ($answer -notmatch '^(?i)(y|yes)$') {
+        Fail "policies were not accepted; nothing was installed (re-run interactively or pass -AcceptPolicies)"
+    }
 }
 
 $tmp = Join-Path $env:TEMP ("plasma-install-" + [guid]::NewGuid().ToString("N"))
@@ -110,8 +133,24 @@ try {
         $d = Get-ChildItem -Path $stage -Recurse -Filter $doc -File | Select-Object -First 1
         if ($d) { Copy-Item -LiteralPath $d.FullName -Destination (Join-Path $verDir $doc) -Force }
     }
+    $legalSrc = Get-ChildItem -Path $stage -Recurse -Directory -Filter "legal" | Select-Object -First 1
+    if ($legalSrc) {
+        $legalDst = Join-Path $verDir "legal"
+        New-Item -ItemType Directory -Force -Path $legalDst | Out-Null
+        Copy-Item -Path (Join-Path $legalSrc.FullName "*") -Destination $legalDst -Force
+    }
     & $shim --version | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "the installed binary did not start ($shim --version exit $LASTEXITCODE)" }
+
+    # --- local record of the policy opt-in (never transmitted).
+    $stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Set-Content -LiteralPath (Join-Path $Root "consent.txt") -Encoding ascii -Value @(
+        "plasma-policies-version=$policyVersion",
+        "accepted-at=$stamp",
+        "accepted-via=install.ps1",
+        "accepted-version=$ver",
+        "policies=TERMS_OF_USE.md,PRIVACY_POLICY.md,DATA_USAGE.md"
+    )
 
     # --- OS environment variables (User scope), idempotent.
     if (-not $NoPath) {

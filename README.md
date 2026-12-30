@@ -143,6 +143,14 @@ Recorded from real CLI runs against the local kindi endpoint (frames render the 
 | Live tool loop | JSON output | Update check |
 |---|---|---|
 | ![plasma -p read_file tool loop](docs/demo/demo-3-tools.png) | ![plasma -p --output-format json](docs/demo/demo-4-json.png) | ![plasma update --check](docs/demo/demo-5-update.png) |
+## Policies
+
+Installing or using Plasma requires accepting its policies. Both installers show them and ask you to opt in before anything is downloaded or installed (automated installs pass `-AcceptPolicies` for `install.ps1` or `--accept-policies` for `install.sh`). Acceptance is recorded locally in `<install root>/consent.txt` and never transmitted; the documents ship in every release archive under `legal/`.
+
+- [Terms of Use](legal/TERMS_OF_USE.md)
+- [Privacy Policy (including GDPR information)](legal/PRIVACY_POLICY.md)
+- [Data Usage Policy](legal/DATA_USAGE.md)
+
 ## License
 
 GNU Affero General Public License v3.0 (AGPL-3.0) — see [LICENSE](LICENSE).
