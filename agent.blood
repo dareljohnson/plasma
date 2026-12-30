@@ -1,0 +1,181 @@
+namespace plasma
+
+/// Static configuration for one agent run.
+pub struct AgentConfig {
+    pub model: str
+    pub system: str
+    pub tools: Vec<ToolSpec>
+    pub max_tokens: u64
+    pub max_turns: u64
+}
+
+/// Conversation state carried across prompts.
+pub struct AgentState {
+    pub messages: Vec<Message>
+    pub usage: Usage
+    pub turns: u64
+}
+
+priv fn agent_state_new() -> AgentState {
+    AgentState { messages: [], usage: usage_zero(), turns: 0 }
+}
+
+/// Events the engine reports to its caller (TUI, print mode, tests).
+pub enum AgentEvent {
+    TextDelta { text: str }
+    AssistantMessage { text: str, tool_calls: Vec<ToolCall> }
+    ToolStarted { call: ToolCall }
+    ToolFinished { call: ToolCall, content: str, is_error: bool }
+    Usage { turn: Usage, total: Usage }
+    TurnComplete { stop_reason: StopReason }
+}
+
+/// What the approver answers for one tool call.
+@derive(Copy, Eq, Show)
+pub enum ApprovalDecision {
+    AllowOnce
+    AllowSession
+    Deny
+}
+
+/// Everything the approver needs to decide.
+pub struct ApprovalRequest {
+    pub tool: str
+    pub summary: str
+    pub arguments: str
+    pub preview: str
+}
+
+/// Result of running a tool.
+pub struct ToolOutcome {
+    pub content: str
+    pub is_error: bool
+}
+
+/// An engine-level failure with a user-facing message.
+@derive(Show)
+pub struct AgentError {
+    pub message: str
+}
+
+/// What one user prompt produced.
+pub struct TurnOutcome {
+    pub text: str
+    pub stop_reason: StopReason
+    pub turns: u64
+    pub usage: Usage
+}
+
+/// Short one-line summary of a tool call for approval prompts and logs.
+priv fn agent_tool_summary(call: ToolCall) -> str {
+    let out: str = call.name.clone()
+    let args = call.arguments.trim()
+    if args.len() > 0 {
+        out.push(" ")
+        if args.len() > 100 {
+            let head: view str = args[0..100]
+            out.push(head.to_owned())
+            out.push("...")
+        } else {
+            out.push(args)
+        }
+    }
+    out
+}
+
+/// Run one user prompt to completion.
+///
+/// The engine owns the transcript and the loop; transport (`stream`), approval (`approve`),
+/// tool execution (`run_tool`) and observation (`on_event`) are injected, so the same loop serves
+/// the TUI, print mode and tests.
+priv fn agent_run_turn(
+    mut state: AgentState,
+    cfg: AgentConfig,
+    move prompt: str,
+    stream: (ChatRequest, (str -> ()), std.tasks.CancelToken) -> Result<TurnResult, ProviderError>,
+    cancel: std.tasks.CancelToken,
+    approve: ApprovalRequest -> ApprovalDecision,
+    run_tool: ToolCall -> ToolOutcome,
+    on_event: AgentEvent -> (),
+) -> TurnOutcome needs { std.tasks.Tasks } fails { AgentError } {
+    state.messages.push(Message.User { text: prompt })
+    let total = usage_zero()
+    let text: str = ""
+    let turns: u64 = 0
+    let stop: StopReason = .Other
+    loop {
+        if cancel.is_cancelled() {
+            stop = .Cancelled
+            break
+        }
+        if turns >= cfg.max_turns {
+            fail AgentError { message: "reached the maximum of ${cfg.max_turns} model turns without finishing" }
+        }
+        let req = ChatRequest {
+            model: cfg.model.clone(),
+            system: cfg.system.clone(),
+            messages: state.messages.clone(),
+            tools: cfg.tools.clone(),
+            max_tokens: cfg.max_tokens,
+        }
+        let res = stream(req, { delta => on_event(AgentEvent.TextDelta { text: delta.clone() }) }, cancel)
+        let turn = match res {
+            .Ok(t) => t,
+            .Err(err) => {
+                if cancel.is_cancelled() {
+                    stop = .Cancelled
+                    break
+                }
+                fail AgentError { message: err.message.clone() }
+            },
+        }
+        turns += 1
+        state.turns += 1
+        total.input_tokens += turn.usage.input_tokens
+        total.output_tokens += turn.usage.output_tokens
+        state.usage = usage_add(state.usage, turn.usage)
+        on_event(AgentEvent.Usage { turn: turn.usage, total })
+        state.messages.push(Message.Assistant { text: turn.text.clone(), tool_calls: turn.tool_calls.clone() })
+        on_event(AgentEvent.AssistantMessage { text: turn.text.clone(), tool_calls: turn.tool_calls.clone() })
+        if turn.text.len() > 0 {
+            text.push(turn.text)
+        }
+        stop = turn.stop_reason
+        if !(turn.stop_reason is .ToolUse) || turn.tool_calls.len() == 0 {
+            break
+        }
+        for call in move turn.tool_calls {
+            if cancel.is_cancelled() {
+                stop = .Cancelled
+                break
+            }
+            let approval = ApprovalRequest {
+                tool: call.name.clone(),
+                summary: agent_tool_summary(call),
+                arguments: call.arguments.clone(),
+                preview: "",
+            }
+            let decision = approve(approval)
+            let outcome: ToolOutcome = if decision is .Deny {
+                ToolOutcome { content: "User denied this tool call.", is_error: true }
+            } else {
+                on_event(AgentEvent.ToolStarted { call: call.clone() })
+                run_tool(call.clone())
+            }
+            let content: str = if outcome.is_error {
+                let c: str = "Error: "
+                c.push(outcome.content)
+                c
+            } else {
+                outcome.content
+            }
+            state.messages.push(Message.Tool { call_id: call.id.clone(), name: call.name.clone(), content: content.clone(), is_error: outcome.is_error })
+            on_event(AgentEvent.ToolFinished { call: call.clone(), content, is_error: outcome.is_error })
+        }
+        if stop is .Cancelled {
+            break
+        }
+    }
+    on_event(AgentEvent.TurnComplete { stop_reason: stop })
+    TurnOutcome { text, stop_reason: stop, turns, usage: total }
+}

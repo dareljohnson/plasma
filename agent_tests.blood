@@ -1,0 +1,165 @@
+namespace plasma
+
+priv fn agent_cfg(max_turns: u64) -> AgentConfig {
+    AgentConfig {
+        model: "fake-model",
+        system: "You are a test.",
+        tools: [ToolSpec { name: "read_file", description: "Read a file", parameters_json: "{\"type\":\"object\"}" }],
+        max_tokens: 1024,
+        max_turns,
+    }
+}
+
+priv fn tool_call(id: str, name: str, args: str) -> ToolCall {
+    ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() }
+}
+
+test "agent streams text, runs the tool, feeds the result back and finishes" {
+    provide { http.Client.Host, http.tls.Live } {
+        let fake = fake_provider([
+            fake_tool_turn("Let me read it.", [tool_call("t1", "read_file", "{\"path\":\"a.txt\"}")]),
+            fake_text_turn("The file says hi."),
+        ])
+        let state = agent_state_new()
+        let events: Vec<AgentEvent> = []
+        let approvals: Vec<str> = []
+        let ran: Vec<str> = []
+        let outcome = scope {
+            let cancel = std.tasks.scope_token()
+            agent_run_turn(
+                mut state,
+                agent_cfg(10),
+                "what is in a.txt?",
+                { req, on_text, _c => try { fake_stream(mut fake, req, on_text)? } },
+                cancel,
+                { req => {
+                    approvals.push(req.tool.clone())
+                    .AllowOnce
+                } },
+                { call => {
+                    ran.push(call.name.clone())
+                    ToolOutcome { content: "file body", is_error: false }
+                } },
+                { ev => events.push(ev.clone()) },
+            )?
+        }
+        assert outcome.stop_reason is .EndTurn
+        assert outcome.turns == 2
+        assert outcome.usage.input_tokens == 20
+        assert outcome.usage.output_tokens == 10
+        assert outcome.text == "Let me read it.The file says hi."
+        assert approvals == ["read_file"]
+        assert ran == ["read_file"]
+        assert state.messages.len() == 4
+        assert state.messages[2] is .Tool { content: "file body", is_error: false }
+        if state.messages[2] is .Tool { call_id, content, is_error, .. } {
+            assert call_id == "t1"
+            assert content == "file body"
+            assert !is_error
+        }
+        assert fake.requests.len() == 2
+        assert fake.requests[1].messages.len() == 3
+        assert fake.requests[1].messages[2] is .Tool { content: "file body", is_error: false }
+        let saw_complete = false
+        for ev in events {
+            if ev is .TurnComplete { stop_reason } {
+                assert stop_reason is .EndTurn
+                saw_complete = true
+            }
+        }
+        assert saw_complete
+    }
+}
+
+test "agent stops at max turns" {
+    provide { http.Client.Host, http.tls.Live } {
+        let fake = fake_provider([
+            fake_tool_turn("one", [tool_call("t1", "read_file", "{}")]),
+            fake_tool_turn("two", [tool_call("t2", "read_file", "{}")]),
+        ])
+        let state = agent_state_new()
+        let res: Result<TurnOutcome, AgentError> = scope {
+            let cancel = std.tasks.scope_token()
+            try {
+                agent_run_turn(
+                    mut state,
+                    agent_cfg(1),
+                    "loop forever",
+                    { req, on_text, _c => try { fake_stream(mut fake, req, on_text)? } },
+                    cancel,
+                    { _req => .AllowOnce },
+                    { _call => ToolOutcome { content: "ok", is_error: false } },
+                    { _ev => () },
+                )?
+            }
+        }
+        match move res {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("maximum of 1 model turns"),
+        }
+        assert fake.requests.len() == 1
+        assert state.messages.len() == 3
+    }
+}
+
+test "agent records a denied tool call and lets the model continue" {
+    provide { http.Client.Host, http.tls.Live } {
+        let fake = fake_provider([
+            fake_tool_turn("", [tool_call("t1", "read_file", "{}")]),
+            fake_text_turn("Okay, I will not."),
+        ])
+        let state = agent_state_new()
+        let ran: Vec<str> = []
+        let outcome = scope {
+            let cancel = std.tasks.scope_token()
+            agent_run_turn(
+                mut state,
+                agent_cfg(10),
+                "read it",
+                { req, on_text, _c => try { fake_stream(mut fake, req, on_text)? } },
+                cancel,
+                { _req => .Deny },
+                { call => {
+                    ran.push(call.name.clone())
+                    ToolOutcome { content: "should not run", is_error: false }
+                } },
+                { _ev => () },
+            )?
+        }
+        assert ran.len() == 0
+        assert outcome.stop_reason is .EndTurn
+        assert outcome.text == "Okay, I will not."
+        assert state.messages.len() == 4
+        if state.messages[2] is .Tool { content, is_error, .. } {
+            assert is_error
+            assert content == "Error: User denied this tool call."
+        } else {
+            assert false
+        }
+    }
+}
+
+test "agent stops when cancelled before the first call" {
+    provide { http.Client.Host, http.tls.Live } {
+        let fake = fake_provider([fake_text_turn("never sent")])
+        let state = agent_state_new()
+        let outcome = scope {
+            let cancel = std.tasks.scope_token()
+            std.tasks.CancelToken.cancel(cancel)
+            agent_run_turn(
+                mut state,
+                agent_cfg(10),
+                "hello",
+                { req, on_text, _c => try { fake_stream(mut fake, req, on_text)? } },
+                cancel,
+                { _req => .AllowOnce },
+                { _call => ToolOutcome { content: "", is_error: false } },
+                { _ev => () },
+            )?
+        }
+        assert outcome.stop_reason is .Cancelled
+        assert outcome.turns == 0
+        assert fake.requests.len() == 0
+        assert state.messages.len() == 1
+    }
+}
