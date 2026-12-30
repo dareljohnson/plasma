@@ -1,0 +1,11 @@
+.artifacts/
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/plasma
+/plasma.exe
