@@ -1,0 +1,383 @@
+namespace plasma
+
+priv fn ws_write(ws: str, rel: str, text: str) needs { std.sys.Fs } {
+    let p: str = ws.clone()
+    p.push("/")
+    p.push(rel)
+    let parent = std.path.parent(p) ?? ""
+    if parent.len() > 0 {
+        let _ = try { std.sys.Fs.make_dir_all(parent)? }
+    }
+    let _ = try { std.sys.Fs.write(p, std.bytes.of_str(text))? }
+}
+
+priv fn no_ask(_r: AskRequest) -> AskAnswer {
+    AskAnswer { selected: [], cancelled: true }
+}
+
+priv fn call_args(name: str, args: str) -> ToolCall {
+    ToolCall { id: "t1", name: name.clone(), arguments: args.clone() }
+}
+
+// ------------------------------------------------------------------ fs tools
+
+test "read_file numbers lines with offset and limit and rejects escapes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_fs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        ws_write(ws, "a.txt", "one\ntwo\nthree\nfour\n")
+        let out = tool_read_file(ws, "{\"path\":\"a.txt\"}")
+        assert !out.is_error
+        assert out.content == "1: one\n2: two\n3: three\n4: four\n"
+        let paged = tool_read_file(ws, r#"{"path":"a.txt","offset":2,"limit":2}"#)
+        assert !paged.is_error
+        assert paged.content.contains("2: two\n3: three\n")
+        assert !paged.content.contains("1: one")
+        assert paged.content.contains("showing 2..3")
+        let missing = tool_read_file(ws, r#"{"path":"missing.txt"}"#)
+        assert missing.is_error
+        assert missing.content.contains("cannot read")
+        let escape = tool_read_file(ws, r#"{"path":"../outside.txt"}"#)
+        assert escape.is_error
+        assert escape.content.contains("outside the workspace")
+        assert ws_resolve(ws, "../x") is .None
+        assert ws_resolve(ws, "") is .None
+        assert ws_resolve(ws, "a.txt") is .Some(_)
+    }
+}
+
+test "write_file creates parent directories and overwrites" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_fs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let w1 = tool_write_file(ws, r#"{"path":"deep/nested/new.txt","content":"first"}"#)
+        assert !w1.is_error
+        assert w1.content.contains("wrote 5 bytes to deep/nested/new.txt")
+        let r1 = tool_read_file(ws, r#"{"path":"deep/nested/new.txt"}"#)
+        assert r1.content == "1: first\n"
+        let w2 = tool_write_file(ws, r#"{"path":"deep/nested/new.txt","content":"second"}"#)
+        assert !w2.is_error
+        let r2 = tool_read_file(ws, r#"{"path":"deep/nested/new.txt"}"#)
+        assert r2.content == "1: second\n"
+        let esc = tool_write_file(ws, r#"{"path":"../../evil.txt","content":"x"}"#)
+        assert esc.is_error
+    }
+}
+
+test "edit_file replaces a unique match and refuses ambiguous or missing ones" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_fs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        ws_write(ws, "code.txt", "alpha\nbeta\ngamma\n")
+        let ok = tool_edit_file(ws, "{\"path\":\"code.txt\",\"old_string\":\"beta\",\"new_string\":\"BETA\"}")
+        assert !ok.is_error
+        assert ok.content == "edited code.txt (1 replacement)"
+        assert tool_read_file(ws, r#"{"path":"code.txt"}"#).content == "1: alpha\n2: BETA\n3: gamma\n"
+        let missing = tool_edit_file(ws, "{\"path\":\"code.txt\",\"old_string\":\"delta\",\"new_string\":\"x\"}")
+        assert missing.is_error
+        assert missing.content.contains("not found")
+        ws_write(ws, "dup.txt", "x x x\n")
+        let ambiguous = tool_edit_file(ws, "{\"path\":\"dup.txt\",\"old_string\":\"x\",\"new_string\":\"y\"}")
+        assert ambiguous.is_error
+        assert ambiguous.content.contains("occurs 3 times")
+        let all = tool_edit_file(ws, "{\"path\":\"dup.txt\",\"old_string\":\"x\",\"new_string\":\"y\",\"replace_all\":true}")
+        assert !all.is_error
+        assert all.content == "edited dup.txt (3 replacements)"
+        let empty = tool_edit_file(ws, "{\"path\":\"dup.txt\",\"old_string\":\"\",\"new_string\":\"y\"}")
+        assert empty.is_error
+    }
+}
+
+test "edit_preview shows removed and added lines" {
+    let p = edit_preview("src/a.blood", "old line", "new line")
+    assert p.contains("--- a/src/a.blood")
+    assert p.contains("+++ b/src/a.blood")
+    assert p.contains("- old line")
+    assert p.contains("+ new line")
+}
+
+test "glob matches files, honors gitignore and sorts by path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_glob")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        ws_write(ws, ".gitignore", "ignored.md\n")
+        ws_write(ws, "docs/b.md", "b")
+        ws_write(ws, "docs/a.md", "a")
+        ws_write(ws, "src/main.blood", "fn main() {}")
+        ws_write(ws, "ignored.md", "ignored")
+        let md = tool_glob(ws, r#"{"pattern":"**/*.md"}"#)
+        assert !md.is_error
+        assert md.content.contains("docs/a.md")
+        assert md.content.contains("docs/b.md")
+        assert !md.content.contains("ignored.md")
+        let blood = tool_glob(ws, r#"{"pattern":"*.blood"}"#)
+        assert blood.content.contains("src/main.blood")
+        let none = tool_glob(ws, r#"{"pattern":"*.rs"}"#)
+        assert none.content.contains("no files matched")
+        let sorted = tool_glob(ws, r#"{"pattern":"**/*.md"}"#)
+        let a_at = sorted.content.find("docs/a.md") ?? 0
+        let b_at = sorted.content.find("docs/b.md") ?? 0
+        assert a_at < b_at
+    }
+}
+
+test "grep returns path line text, honors ignore_case and skips binary" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_grep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        ws_write(ws, "src/lib.txt", "fn Needle here\nnothing\nsecond needle line\n")
+        ws_write(ws, "other.txt", "needle in other\n")
+        let bin = "b.bin"
+        let bin_path: str = ws.clone()
+        bin_path.push("/")
+        bin_path.push(bin)
+        let raw: Vec<u8> = [110u8, 101u8, 101u8, 100u8, 108u8, 101u8, 0u8, 110u8, 101u8, 101u8, 100u8, 108u8, 101u8]
+        let _ = try { std.sys.Fs.write(bin_path, raw)? }
+        let out = tool_grep(ws, r#"{"pattern":"needle"}"#)
+        assert !out.is_error
+        assert out.content.contains("src/lib.txt:3: second needle line")
+        assert out.content.contains("other.txt:1: needle in other")
+        assert !out.content.contains("Needle")
+        assert !out.content.contains("b.bin")
+        let ic = tool_grep(ws, r#"{"pattern":"needle","ignore_case":true}"#)
+        assert ic.content.contains("src/lib.txt:1: fn Needle here")
+        let scoped = tool_grep(ws, r#"{"pattern":"needle","glob":"*.txt","path":"src"}"#)
+        assert scoped.content.contains("src/lib.txt")
+        assert !scoped.content.contains("other.txt")
+        let bad = tool_grep(ws, r#"{"pattern":"(["}"#)
+        assert bad.is_error
+    }
+}
+
+// ------------------------------------------------------------------ shell tool
+
+test "run_shell captures output cwd and exit codes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_shell")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let o1 = tool_run_shell(ws, r#"{"command":"echo hello-plasma"}"#)
+        assert !o1.is_error
+        assert o1.content.contains("hello-plasma")
+        assert o1.content.contains("[exit 0]")
+        let exit_cmd = if std.os.windows() { "exit /b 3" } else { "exit 3" }
+        let a2: str = "{\"command\":"
+        a2.push(json_quote(exit_cmd))
+        a2.push("}")
+        let o2 = tool_run_shell(ws, a2)
+        assert o2.content.contains("[exit 3]")
+        let cwd_cmd = if std.os.windows() { "cd" } else { "pwd" }
+        let a3: str = "{\"command\":"
+        a3.push(json_quote(cwd_cmd))
+        a3.push("}")
+        let o3 = tool_run_shell(ws, a3)
+        let name = std.path.file_name_in(std.path.host_flavor(), ws) ?? ""
+        assert name.len() > 0
+        assert o3.content.contains(name)
+        let sleep_cmd = if std.os.windows() { "ping -n 6 127.0.0.1 > nul" } else { "sleep 5" }
+        let a4: str = "{\"command\":"
+        a4.push(json_quote(sleep_cmd))
+        a4.push(",\"timeout_ms\":400}")
+        let o4 = tool_run_shell(ws, a4)
+        assert o4.content.contains("timed out after 400ms")
+        let missing = tool_run_shell(ws, r#"{"command":""}"#)
+        assert missing.is_error
+    }
+}
+
+test "truncate_middle keeps head and tail with a marker" {
+    let big: str = ""
+    for i in 0..50 {
+        big.push("abcdefghij")
+    }
+    assert big.len() == 500
+    let cut = truncate_middle(big, 100)
+    assert cut.len() < 300
+    assert cut.contains("500 chars truncated to 100")
+    assert cut.contains("abcdefghij")
+    assert truncate_middle("short", 100) == "short"
+}
+
+// ------------------------------------------------------------------ web tool
+
+priv struct WebReply {
+    pub status: u16 = 200,
+    pub content_type: str = "text/html",
+    pub body: str = "",
+    pub location: str = "",
+}
+
+priv fn web_serve(listener: std.os.Fd, replies: Vec<WebReply>) needs { std.sys.Net } {
+    for i in 0..replies.len() {
+        let acc = try { std.sys.Net.accept(listener)? }
+        let conn = match move acc {
+            .Ok(c) => c,
+            .Err(_) => continue,
+        }
+        let buf = std.bytes.Bytes.new()
+        let rounds: u64 = 0
+        while rounds < 100 {
+            rounds += 1
+            let n = std.sys.Net.recv(conn, mut buf) ?? 0
+            let v = buf.view_of()
+            if std.bytes.find(v, 0, v.len(), b"\r\n\r\n") < v.len() {
+                break
+            }
+            if n == 0 {
+                break
+            }
+        }
+        let r = replies[i].clone()
+        let head: str = "HTTP/1.1 "
+        std.text.push_u64(mut head, r.status.to_u64())
+        head.push(" X\r\ncontent-type: ")
+        head.push(r.content_type)
+        head.push("\r\ncontent-length: ")
+        std.text.push_u64(mut head, r.body.len())
+        head.push("\r\nconnection: close\r\n")
+        if r.location.len() > 0 {
+            head.push("location: ")
+            head.push(r.location)
+            head.push("\r\n")
+        }
+        head.push("\r\n")
+        let _ = try { std.sys.Net.send(conn, head)? }
+        let _ = try { std.sys.Net.send(conn, r.body)? }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "web_fetch converts html to text and follows redirects" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let replies: Vec<WebReply> = [
+            WebReply { status: 302, body: "", location: "/page" },
+            WebReply { body: "<html><head><style>body{color:red}</style><script>alert('x')</script></head><body><h1>Hello &amp; welcome</h1><p>Line &lt;one&gt;</p></body></html>" },
+        ]
+        let out: ToolOutcome = scope {
+            let srv = fork { web_serve(listener, replies) }
+            let o = tool_web_fetch(".", "{\"url\":\"http://127.0.0.1:$port/start\"}")
+            let _ = std.tasks.Task.join_ok(move srv)
+            o
+        }
+        assert !out.is_error
+        assert out.content.contains("Hello & welcome")
+        assert out.content.contains("Line <one>")
+        assert !out.content.contains("alert")
+        assert !out.content.contains("color:red")
+    }
+}
+
+test "web_fetch reports http errors, bad schemes and truncates long text" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let replies: Vec<WebReply> = [
+            WebReply { status: 404, body: "missing" },
+            WebReply { content_type: "text/plain", body: "abcdefghijklmnopqrstuvwxyz" },
+        ]
+        let (not_found, capped): (ToolOutcome, ToolOutcome) = scope {
+            let srv = fork { web_serve(listener, replies) }
+            let a = tool_web_fetch(".", "{\"url\":\"http://127.0.0.1:$port/missing\"}")
+            let b = tool_web_fetch(".", "{\"url\":\"http://127.0.0.1:$port/big\",\"max_chars\":10}")
+            let _ = std.tasks.Task.join_ok(move srv)
+            (a, b)
+        }
+        assert not_found.is_error
+        assert not_found.content.contains("HTTP 404")
+        assert !capped.is_error
+        assert capped.content.contains("abcdefghij")
+        assert capped.content.contains("... (truncated)")
+        let bad = tool_web_fetch(".", r#"{"url":"file:///etc/passwd"}"#)
+        assert bad.is_error
+        assert bad.content.contains("must start with http:// or https://")
+    }
+}
+
+// ------------------------------------------------------------------ ask + todo
+
+test "ask_user_question returns the selected label and rejects bad options" {
+    let out = tool_ask_user_question(
+        r#"{"header":"Pick","question":"Which database?","options":[{"label":"Postgres","description":"relational"},{"label":"Cosmos","description":"document"}]}"#,
+        { _r => AskAnswer { selected: ["Postgres"], cancelled: false } },
+    )
+    assert !out.is_error
+    assert out.content == "User answered: Postgres"
+    let cancelled = tool_ask_user_question(
+        r#"{"question":"Which?","options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}"#,
+        no_ask,
+    )
+    assert cancelled.is_error
+    assert cancelled.content.contains("dismissed")
+    let too_few = tool_ask_user_question(r#"{"question":"Which?","options":[{"label":"A","description":"a"}]}"#, no_ask)
+    assert too_few.is_error
+    assert too_few.content.contains("at least two options")
+    let got: AskRequest = AskRequest { header: "", question: "", options: [], multi_select: false }
+    let multi = tool_ask_user_question(
+        r#"{"header":"H","question":"Q?","multi_select":true,"options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}"#,
+        { r => {
+            got = r.clone()
+            AskAnswer { selected: ["A", "B"], cancelled: false }
+        } },
+    )
+    assert multi.content == "User answered: A, B"
+    assert got.multi_select
+    assert got.question == "Q?"
+    assert got.options.len() == 2
+}
+
+test "todo_write summarizes completed in-progress and pending items" {
+    let out = tool_todo_write(r#"{"todos":[{"content":"read","status":"completed"},{"content":"edit","status":"in_progress"},{"content":"test","status":"pending"},{"content":"ship","status":"pending"}]}"#)
+    assert !out.is_error
+    assert out.content == "Updated todo list: 4 items (1 completed, 1 in progress, 2 pending)"
+    let empty = tool_todo_write(r#"{"todos":[]}"#)
+    assert empty.is_error
+}
+
+test "tool kinds separate read-only, mutating and shell tools" {
+    assert tools_kind("read_file") is .ReadOnly
+    assert tools_kind("glob") is .ReadOnly
+    assert tools_kind("grep") is .ReadOnly
+    assert tools_kind("web_fetch") is .ReadOnly
+    assert tools_kind("ask_user_question") is .ReadOnly
+    assert tools_kind("todo_write") is .ReadOnly
+    assert tools_kind("write_file") is .Mutating
+    assert tools_kind("edit_file") is .Mutating
+    assert tools_kind("memory") is .Mutating
+    assert tools_kind("run_shell") is .Shell
+    let specs = tools_specs()
+    assert specs.len() >= 9
+    let names = ""
+    for s in specs {
+        names.push(s.name)
+        names.push(",")
+    }
+    assert names.contains("ask_user_question")
+    assert names.contains("todo_write")
+    assert names.contains("run_shell")
+}
+
+test "tools_run dispatches by name and rejects unknown tools" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_dispatch")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let w = tools_run(ws, call_args("write_file", r#"{"path":"x.txt","content":"hello"}"#), no_ask)
+        assert !w.is_error
+        let r = tools_run(ws, call_args("read_file", r#"{"path":"x.txt"}"#), no_ask)
+        assert r.content == "1: hello\n"
+        let todo = tools_run(ws, call_args("todo_write", r#"{"todos":[{"content":"a","status":"completed"}]}"#), no_ask)
+        assert todo.content.contains("1 completed")
+        let unknown = tools_run(ws, call_args("nope", "{}"), no_ask)
+        assert unknown.is_error
+        assert unknown.content.contains("unknown tool")
+    }
+}

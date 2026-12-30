@@ -1,0 +1,253 @@
+namespace plasma
+
+/// How a tool is authorised. Read-only tools never prompt; shell and mutating tools do.
+@derive(Copy, Eq, Show)
+pub enum ToolKind {
+    ReadOnly
+    Mutating
+    Shell
+}
+
+pub struct AskOption {
+    pub label: str
+    pub description: str
+}
+
+pub struct AskRequest {
+    pub header: str
+    pub question: str
+    pub options: Vec<AskOption>
+    pub multi_select: bool
+}
+
+pub struct AskAnswer {
+    pub selected: Vec<str>
+    pub cancelled: bool
+}
+
+pub struct TodoItem {
+    pub content: str
+    pub status: str
+}
+
+priv fn tool_ok(move content: str) -> ToolOutcome {
+    ToolOutcome { content, is_error: false }
+}
+
+priv fn tool_err(move content: str) -> ToolOutcome {
+    ToolOutcome { content, is_error: true }
+}
+
+priv fn tool_arg_str(args: str, key: str) -> Option<str> {
+    let c = std.json.Cursor.new(args)
+    match try { c.opt_str(key)? } {
+        .Ok(v) => v,
+        .Err(std.json.Bad { .. }) => .None,
+    }
+}
+
+priv fn tool_arg_u64(args: str, key: str) -> Option<u64> {
+    let c = std.json.Cursor.new(args)
+    match try { c.opt_u64(key)? } {
+        .Ok(v) => v,
+        .Err(std.json.Bad { .. }) => .None,
+    }
+}
+
+priv fn tool_arg_bool(args: str, key: str) -> bool {
+    let c = std.json.Cursor.new(args)
+    match try { c.opt_bool(key)? } {
+        .Ok(v) => v ?? false,
+        .Err(std.json.Bad { .. }) => false,
+    }
+}
+
+/// Tool definitions offered to the model.
+priv fn tools_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "read_file",
+            description: "Read a text file inside the workspace. Returns numbered lines. Use offset (1-based line) and limit to page through large files.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path relative to the workspace\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-based first line to return\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of lines (default 2000)\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "write_file",
+            description: "Create or overwrite a file inside the workspace, creating parent directories. Prefer edit_file for small changes.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path relative to the workspace\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content\"}},\"required\":[\"path\",\"content\"]}",
+        },
+        ToolSpec {
+            name: "edit_file",
+            description: "Replace an exact string in a workspace file. old_string must occur exactly once unless replace_all is true.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace every occurrence\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}",
+        },
+        ToolSpec {
+            name: "glob",
+            description: "Find files by glob pattern (e.g. '**/*.ts', '*.md'), honoring .gitignore. Returns workspace-relative paths sorted by path.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob pattern\"},\"path\":{\"type\":\"string\",\"description\":\"Directory relative to the workspace (default .)\"}},\"required\":[\"pattern\"]}",
+        },
+        ToolSpec {
+            name: "grep",
+            description: "Search file contents with a regular expression inside the workspace. Returns 'path:line: text' matches; binary files are skipped.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regular expression\"},\"path\":{\"type\":\"string\",\"description\":\"Directory relative to the workspace (default .)\"},\"glob\":{\"type\":\"string\",\"description\":\"Only search files matching this glob\"},\"ignore_case\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}",
+        },
+        ToolSpec {
+            name: "run_shell",
+            description: "Run a shell command in the workspace (cmd.exe on Windows, /bin/sh elsewhere) and return its exit status and combined output.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command \"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in milliseconds (default 120000, max 600000)\"}},\"required\":[\"command\"]}",
+        },
+        ToolSpec {
+            name: "web_fetch",
+            description: "Fetch an http(s) URL and return its visible text (HTML is converted to text).",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum characters to return (default 50000)\"}},\"required\":[\"url\"]}",
+        },
+        ToolSpec {
+            name: "ask_user_question",
+            description: "Ask the user a multiple-choice question. Provide a short header, the question, and 2-4 options with label and description. Use when a decision is genuinely the user's.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"header\":{\"type\":\"string\",\"description\":\"Very short label (max 12 chars)\"},\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"}},\"required\":[\"label\",\"description\"]}},\"multi_select\":{\"type\":\"boolean\"}},\"required\":[\"question\",\"options\"]}",
+        },
+        ToolSpec {
+            name: "todo_write",
+            description: "Replace the task list shown to the user. Each item has content and status: pending, in_progress or completed.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"todos\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"completed\"]}},\"required\":[\"content\",\"status\"]}}},\"required\":[\"todos\"]}",
+        },
+    ]
+}
+
+/// Authorisation class of a tool by name (unknown tools are read-only and rejected by dispatch).
+priv fn tools_kind(name: str) -> ToolKind {
+    if name == "run_shell" {
+        .Shell
+    } else if name == "write_file" || name == "edit_file" || name == "memory" {
+        .Mutating
+    } else {
+        .ReadOnly
+    }
+}
+
+/// Run a tool call by name. `ask` lets ask_user_question reach the interactive user.
+priv fn tools_run(workspace: str, call: ToolCall, ask: AskRequest -> AskAnswer) -> ToolOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, http.Tls, std.sys.Process, std.sys.Env } {
+    let name = call.name.clone()
+    if name == "read_file" {
+        tool_read_file(workspace, call.arguments)
+    } else if name == "write_file" {
+        tool_write_file(workspace, call.arguments)
+    } else if name == "edit_file" {
+        tool_edit_file(workspace, call.arguments)
+    } else if name == "glob" {
+        tool_glob(workspace, call.arguments)
+    } else if name == "grep" {
+        tool_grep(workspace, call.arguments)
+    } else if name == "run_shell" {
+        tool_run_shell(workspace, call.arguments)
+    } else if name == "web_fetch" {
+        tool_web_fetch(workspace, call.arguments)
+    } else if name == "ask_user_question" {
+        tool_ask_user_question(call.arguments, ask)
+    } else if name == "todo_write" {
+        tool_todo_write(call.arguments)
+    } else {
+        tool_err("unknown tool '${name}'")
+    }
+}
+
+priv fn tool_ask_user_question(args: str, ask: AskRequest -> AskAnswer) -> ToolOutcome {
+    let question = tool_arg_str(args, "question") ?? ""
+    if question.len() == 0 {
+        return tool_err("ask_user_question: question is required")
+    }
+    let header = tool_arg_str(args, "header") ?? ""
+    let multi = tool_arg_bool(args, "multi_select")
+    let options: Vec<AskOption> = []
+    let c = std.json.Cursor.new(args)
+    let opts: Option<std.json.Cursor> = match try { c.opt_field("options")? } {
+        .Ok(v) => v,
+        .Err(std.json.Bad { .. }) => .None,
+    }
+    if opts is .Some(oc) {
+        let it = oc
+        loop {
+            let nxt: Option<std.json.Cursor> = match try { it.next_elem()? } {
+                .Ok(v) => v,
+                .Err(std.json.Bad { .. }) => .None,
+            }
+            let .Some(oe) = nxt else { break }
+            let label = match try { oe.opt_str("label")? } {
+                .Ok(v) => v ?? "",
+                .Err(std.json.Bad { .. }) => "",
+            }
+            let desc = match try { oe.opt_str("description")? } {
+                .Ok(v) => v ?? "",
+                .Err(std.json.Bad { .. }) => "",
+            }
+            if label.len() > 0 {
+                options.push(AskOption { label, description: desc })
+            }
+        }
+    }
+    if options.len() < 2 {
+        return tool_err("ask_user_question: provide at least two options with labels")
+    }
+    let answer = ask(AskRequest { header, question, options, multi_select: multi })
+    if answer.cancelled {
+        return tool_err("ask_user_question: the user dismissed the question")
+    }
+    if answer.selected.len() == 0 {
+        return tool_err("ask_user_question: no option was selected")
+    }
+    let out: str = "User answered: "
+    for i in 0..answer.selected.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(answer.selected[i].clone())
+    }
+    tool_ok(out)
+}
+
+priv fn tool_todo_write(args: str) -> ToolOutcome {
+    let c = std.json.Cursor.new(args)
+    let todos: Option<std.json.Cursor> = match try { c.opt_field("todos")? } {
+        .Ok(v) => v,
+        .Err(std.json.Bad { .. }) => .None,
+    }
+    let total: u64 = 0
+    let pending: u64 = 0
+    let progress: u64 = 0
+    let completed: u64 = 0
+    if todos is .Some(tc) {
+        let it = tc
+        loop {
+            let nxt: Option<std.json.Cursor> = match try { it.next_elem()? } {
+                .Ok(v) => v,
+                .Err(std.json.Bad { .. }) => .None,
+            }
+            let .Some(te) = nxt else { break }
+            let status = match try { te.opt_str("status")? } {
+                .Ok(v) => v ?? "",
+                .Err(std.json.Bad { .. }) => "",
+            }
+            total += 1
+            if status == "completed" {
+                completed += 1
+            } else if status == "in_progress" {
+                progress += 1
+            } else {
+                pending += 1
+            }
+        }
+    }
+    if total == 0 {
+        return tool_err("todo_write: todos must be a non-empty array")
+    }
+    let out: str = "Updated todo list: "
+    std.text.push_u64(mut out, total)
+    out.push(" items (")
+    std.text.push_u64(mut out, completed)
+    out.push(" completed, ")
+    std.text.push_u64(mut out, progress)
+    out.push(" in progress, ")
+    std.text.push_u64(mut out, pending)
+    out.push(" pending)")
+    tool_ok(out)
+}
