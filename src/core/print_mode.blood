@@ -1,0 +1,132 @@
+namespace plasma
+
+priv fn stop_reason_name(r: StopReason) -> str {
+    match r {
+        .EndTurn => "end_turn",
+        .ToolUse => "tool_use",
+        .MaxTokens => "max_tokens",
+        .StopSequence => "stop_sequence",
+        .Refused => "refused",
+        .Cancelled => "cancelled",
+        .Other => "other",
+    }
+}
+
+/// JSON result of one print-mode prompt (no secrets: text is the model's answer).
+priv fn print_json_result(text: str, calls: Vec<str>, usage: Usage, session_id: str, stop: StopReason) -> str {
+    let out: str = "{\"text\":"
+    out.push(json_quote(text))
+    out.push(",\"usage\":{\"input_tokens\":")
+    std.text.push_u64(mut out, usage.input_tokens)
+    out.push(",\"output_tokens\":")
+    std.text.push_u64(mut out, usage.output_tokens)
+    out.push("},\"tool_calls\":[")
+    for i in 0..calls.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(json_quote(calls[i].clone()))
+    }
+    out.push("],\"session_id\":")
+    out.push(json_quote(session_id))
+    out.push(",\"stop_reason\":")
+    out.push(json_quote(stop_reason_name(stop)))
+    out.push("}")
+    out
+}
+
+/// Captured output of one print-mode prompt.
+pub struct PrintResult {
+    pub code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Core of print mode (`-p`) with an injected stream: captures stdout/stderr text without
+/// touching the terminal. Approvals never wait for input (anything that would ask is denied).
+priv fn print_execute(
+    mut rt: Runtime,
+    move prompt: str,
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
+    format: OutputFormat,
+) -> PrintResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
+    let calls: Vec<str> = []
+    let out: str = ""
+    let err: str = ""
+    let res: Result<TurnOutcome, AgentError> = try {
+        runtime_run_with(
+            mut rt,
+            prompt,
+            stream,
+            { ev => {
+                match ev.clone() {
+                    .TextDelta { text } => {
+                        if format is .Text {
+                            out.push(text)
+                        }
+                    },
+                    .ToolStarted { call } => {
+                        let line: str = "> "
+                        line.push(call.name)
+                        line.push("\n")
+                        err.push(line)
+                    },
+                    .ToolFinished { call, is_error, .. } => {
+                        calls.push(call.name.clone())
+                        let line: str = if is_error { "x " } else { "ok " }
+                        line.push(call.name)
+                        line.push("\n")
+                        err.push(line)
+                    },
+                    _ => (),
+                }
+            } },
+            { req => {
+                let _ = req
+                .Deny
+            } },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )?
+    }
+    match move res {
+        .Ok(outcome) => {
+            let stdout: str = out
+            if format is .Json {
+                let json = print_json_result(outcome.text.clone(), calls.clone(), outcome.usage, rt.session_id.clone(), outcome.stop_reason)
+                stdout.push(json)
+                stdout.push("\n")
+            } else {
+                stdout.push("\n")
+            }
+            let code: u8 = if outcome.stop_reason is .Cancelled { 130 } else { 0 }
+            PrintResult { code, stdout, stderr: err }
+        },
+        .Err(e) => {
+            let stderr: str = "plasma: "
+            stderr.push(e.message)
+            PrintResult { code: 1, stdout: out, stderr }
+        },
+    }
+}
+
+/// Print mode writing to the process stdio.
+priv fn print_run_with(
+    mut rt: Runtime,
+    move prompt: str,
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
+    format: OutputFormat,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
+    let result = print_execute(mut rt, prompt, stream, format)
+    std.sys.Stdio.write_out(result.stdout.clone()) ?? ()
+    if result.stderr.len() > 0 {
+        std.sys.Stdio.eprintln(result.stderr.clone())
+    }
+    result.code
+}
+
+/// Print mode against the configured provider.
+priv fn print_run(mut rt: Runtime, move prompt: str, format: OutputFormat) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
+    let settings = rt.settings.clone()
+    print_run_with(mut rt, prompt, { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } }, format)
+}
