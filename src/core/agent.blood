@@ -94,7 +94,7 @@ priv fn agent_run_turn(
     move prompt: str,
     stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
     approve: ApprovalRequest -> ApprovalDecision,
-    run_tool: ToolCall -> ToolOutcome,
+    run_tool: (ToolCall, (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>) -> ToolOutcome,
     on_event: AgentEvent -> (),
 ) -> TurnOutcome fails { AgentError } {
     state.messages.push(Message.User { text: prompt })
@@ -151,7 +151,7 @@ priv fn agent_run_turn(
                 ToolOutcome { content: "User denied this tool call.", is_error: true }
             } else {
                 on_event(AgentEvent.ToolStarted { call: call.clone() })
-                run_tool(call.clone())
+                run_tool(call.clone(), stream)
             }
             let content: str = if outcome.is_error {
                 let c: str = "Error: "
