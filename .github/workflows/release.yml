@@ -180,7 +180,18 @@ jobs:
           done
 
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          # Release number: 1 + the published releases created before this one (stable when an
+          # existing release is re-uploaded). The version is the tag (vX.Y.Z); the release number
+          # is the sequential count shown in the title, notes and manifest.
+          release_number=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate \
+            --jq --arg tag "$TAG" '[.[] | select(.draft == false)] | sort_by(.created_at) | (map(.tag_name) | index($tag)) as $i | if $i == null then length + 1 else $i + 1 end')
+          echo "release number: ${release_number}"
+          echo "$release_number" > RELEASE_NUMBER
+
           {
+            echo "# Plasma ${TAG} — Release #${release_number}"
+            echo
             echo "## Pull requests grouped into ${TAG}"
             echo
             if [ "$(jq 'length' <<<"$prs_json")" = "0" ]; then
@@ -198,8 +209,9 @@ jobs:
 
           jq -n --arg tag "$TAG" --arg version "${TAG#v}" --arg prev "$prev" --arg repo "${GITHUB_REPOSITORY}" \
             --arg commit "${GITHUB_SHA}" --arg run_id "${GITHUB_RUN_ID}" --arg run_url "$run_url" \
-            --argjson prs "$prs_json" \
-            '{tag: $tag, version: $version, previous_tag: (if $prev == "" then null else $prev end),
+            --argjson number "$release_number" --argjson prs "$prs_json" \
+            '{release_number: $number, tag: $tag, version: $version,
+              previous_tag: (if $prev == "" then null else $prev end),
               repository: $repo, commit: $commit,
               builds: [{run_id: $run_id, url: $run_url, targets: ["windows-x64", "macos-arm64", "linux-x64", "linux-arm64"]}],
               pull_requests: $prs}' > dist/release-manifest.json
@@ -210,9 +222,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          number=$(cat RELEASE_NUMBER 2>/dev/null || echo 1)
+          title="Plasma ${TAG} — Release #${number}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file NOTES.md
+            gh release edit "$TAG" --title "$title" --notes-file NOTES.md
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --title "Plasma ${TAG}" --notes-file NOTES.md
+            gh release create "$TAG" dist/* --title "$title" --notes-file NOTES.md
           fi
