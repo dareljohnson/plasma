@@ -52,6 +52,12 @@ test "reporting is on by default and can be disabled" {
     assert report_enabled(rt_env([("PLASMA_REPORT_ERRORS", "1")])?)
 }
 
+test "github token comes from PLASMA_GITHUB_TOKEN or GITHUB_TOKEN" {
+    assert report_token(rt_env([("GITHUB_TOKEN", "gh-token")])?) == .Some("gh-token")
+    assert report_token(rt_env([("GITHUB_TOKEN", "gh-token"), ("PLASMA_GITHUB_TOKEN", "plasma-token")])?) == .Some("plasma-token")
+    assert report_token(rt_env([])?) is .None
+}
+
 test "report_timezone prefers TZ env" {
     provide { std.sys.Host } {
         let tz = report_timezone(rt_env([("TZ", "Europe/Berlin")])?)

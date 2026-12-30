@@ -258,11 +258,16 @@ priv fn report_repo(env: std.sys.EnvMap) -> str {
     }
 }
 
-/// Only the explicit PLASMA_GITHUB_TOKEN enables sending the report to GitHub.
+/// GITHUB_TOKEN (the user GitHub token configured on the machine) or PLASMA_GITHUB_TOKEN enables
+/// sending the report to GitHub; without either nothing leaves the machine.
 priv fn report_token(env: std.sys.EnvMap) -> Option<str> {
     let t = report_env(env, "PLASMA_GITHUB_TOKEN")
     if t.len() > 0 {
         return .Some(t)
+    }
+    let g = report_env(env, "GITHUB_TOKEN")
+    if g.len() > 0 {
+        return .Some(g)
     }
     .None
 }
@@ -370,7 +375,7 @@ priv fn report_failure(project_dir: str, workspace: str, message: str, env: std.
         },
         .NeedsUser { url, saved_path } => {
             std.sys.Stdio.eprintln("plasma: error report saved to $saved_path (nothing was sent)")
-            std.sys.Stdio.eprintln("plasma: file it at $url, or set PLASMA_GITHUB_TOKEN to file automatically")
+            std.sys.Stdio.eprintln("plasma: file it at $url, or set GITHUB_TOKEN / PLASMA_GITHUB_TOKEN to file automatically")
         },
         .Failed { message: fail_msg } => {
             std.sys.Stdio.eprintln("plasma: could not file the error report: $fail_msg")
