@@ -44,6 +44,12 @@ Runs on Windows 11, macOS (15+, Apple Silicon) and Linux (x64, arm64).
   and publishes them in the `release` job, which runs in the protected GitHub **Environment**
   `release`. Enable the gate once in the repo: Settings → Environments → `release` → Required
   reviewers → add yourself (then every publish waits for approval).
+- **Grouping PRs and builds into a release:** each release collects the PRs merged between the
+  previous release tag and this tag (plus any PR numbers named in the `pull_requests` input of a
+  manual dispatch). They are listed in the release notes together with the build run, and
+  `release-manifest.json` (attached to the release) records `tag`, `version`, `previous_tag`,
+  `commit`, `builds` and `pull_requests` as data. A merged PR is therefore grouped into whichever
+  release tag first includes it.
 
 ## Error reports
 
