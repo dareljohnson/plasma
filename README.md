@@ -1,5 +1,7 @@
 # Plasma
 
+![Plasma](assets/plasma-wordmark.svg)
+
 An AI coding agent harness written in [Blood](https://github.com/anomalyco/blood) — a terminal agent in the
 class of Claude Code and GitHub Copilot CLI. It streams responses from an LLM, calls tools against your
 workspace (read/write/edit/search files, run shell commands, fetch web pages, spawn subagents, call MCP
