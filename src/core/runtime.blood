@@ -86,6 +86,15 @@ priv fn runtime_run_with(
     let checkpoints = rt.checkpoints.clone()
     checkpoint_begin_turn(mut checkpoints, turn)
     session_append(project_dir.clone(), session_id.clone(), Message.User { text: prompt.clone() })
+    // Auto-compaction (scn-14): when the transcript outgrows the context window, summarize all
+    // but the last 6 messages through the provider (no tools).
+    if rt.state.messages.len() > 6 && compact_needed(rt.state.messages.clone(), rt.settings.context_window) {
+        let compacted = compact_transcript(rt.state.messages.clone(), stream, rt.model.clone(), 6)
+        match move compacted {
+            .Ok(newer) => rt.state.messages = newer,
+            .Err(e) => fail AgentError { message: "context compaction failed: ${e.message}" },
+        }
+    }
     let workspace = rt.workspace.clone()
     let gate = rt.gate.clone()
     let outcome = agent_run_turn(
