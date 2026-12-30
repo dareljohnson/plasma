@@ -1,0 +1,65 @@
+namespace plasma
+
+test "session jsonl stores header and transcript with secrets masked" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_sess")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let project_dir = join_path(ws, ".plasma")
+        let id = session_new_id(1_798_000_000_000_000_000)
+        assert id.starts_with("s")
+        session_create(project_dir, SessionHeader { id: id.clone(), cwd: ws, provider: "openai", model: "gpt-test", now_ns: 1_798_000_000_000_000_000 })
+        session_append(project_dir, id, Message.User { text: "login ada@example.com password=hunter2 sk-abc1234567890" })
+        session_append(project_dir, id, Message.Assistant {
+            text: "Checking file",
+            tool_calls: [ToolCall { id: "t1", name: "read_file", arguments: "{\"path\":\"a.txt\"}" }],
+        })
+        session_append(project_dir, id, Message.Tool { call_id: "t1", name: "read_file", content: "token=zzz999", is_error: false })
+        session_append_usage(project_dir, id, Usage { input_tokens: 25, output_tokens: 7 })
+        let path: str = join_path(join_path(project_dir, "sessions"), id.clone())
+        path.push(".jsonl")
+        let raw = fs_read_text_opt(path) ?? ""
+        assert raw.contains("\"type\":\"header\"")
+        assert raw.contains("\"provider\":\"openai\"")
+        assert raw.contains("[REDACTED:EMAIL]")
+        assert raw.contains("[REDACTED:SECRET]")
+        assert !raw.contains("hunter2")
+        assert !raw.contains("sk-abc1234567890")
+        assert !raw.contains("ada@example.com")
+        assert !raw.contains("zzz999")
+        assert raw.contains("\"type\":\"usage\"")
+        assert raw.contains("\"output_tokens\":7")
+        let loaded = session_load(project_dir, id)
+        assert loaded.len() == 3
+        assert loaded[0] is .User { text: "login [REDACTED:EMAIL] password=[REDACTED:SECRET] [REDACTED:SECRET]" }
+        assert loaded[1] is .Assistant { text: "Checking file", .. }
+        assert loaded[2] is .Tool { is_error: false, .. }
+        if loaded[2] is .Tool { content, .. } {
+            assert content == "token=[REDACTED:SECRET]"
+        }
+    }
+}
+
+test "session list and latest order by id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_sess")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let project_dir = join_path(ws, ".plasma")
+        assert session_latest(project_dir) is .None
+        let id1 = session_new_id(1_798_000_000_000_000_000)
+        let id2 = session_new_id(1_798_000_100_000_000_000)
+        assert id1 != id2
+        session_create(project_dir, SessionHeader { id: id1.clone(), cwd: ws.clone(), provider: "openai", model: "m1", now_ns: 1_798_000_000_000_000_000 })
+        session_append(project_dir, id1, Message.User { text: "first session title" })
+        session_create(project_dir, SessionHeader { id: id2.clone(), cwd: ws, provider: "anthropic", model: "claude-test", now_ns: 1_798_000_100_000_000_000 })
+        session_append(project_dir, id2, Message.User { text: "second session title" })
+        let list = session_list(project_dir)
+        assert list.len() == 2
+        assert list[0].id == id2
+        assert list[0].title == "second session title"
+        assert list[0].model == "claude-test"
+        assert list[1].id == id1
+        assert session_latest(project_dir) == .Some(id2)
+    }
+}

@@ -1,0 +1,84 @@
+namespace plasma
+
+priv fn cp_write(ws: str, rel: str, text: str) needs { std.sys.Fs } {
+    let p: str = ws.clone()
+    p.push("/")
+    p.push(rel.clone())
+    match try { std.sys.Fs.write(p, std.bytes.of_str(text))? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn cp_read(ws: str, rel: str) -> str needs { std.sys.Fs } {
+    let p: str = ws.clone()
+    p.push("/")
+    p.push(rel.clone())
+    fs_read_text_opt(p) ?? ""
+}
+
+test "checkpoint snapshots edited and created files and restores them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_cp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let project_dir = join_path(ws, ".plasma")
+        cp_write(ws, "a.txt", "original a\n")
+        let store = checkpoint_store(project_dir)
+        checkpoint_begin_turn(mut store, 1)
+        let full_a = join_path(ws, "a.txt")
+        checkpoint_snapshot(mut store, ws, "a.txt", full_a)
+        checkpoint_snapshot(mut store, ws, "a.txt", full_a)
+        checkpoint_snapshot(mut store, ws, "new.txt", join_path(ws, "new.txt"))
+        cp_write(ws, "a.txt", "changed a\n")
+        cp_write(ws, "new.txt", "brand new\n")
+        assert cp_read(ws, "a.txt") == "changed a\n"
+        assert checkpoint_list(store).len() == 1
+        assert checkpoint_list(store)[0] == 1
+        let actions = checkpoint_restore(store, ws, 1)
+        assert actions.len() == 2
+        assert cp_read(ws, "a.txt") == "original a\n"
+        assert !(std.sys.Fs.exists(join_path(ws, "new.txt")) ?? true)
+    }
+}
+
+test "sensitive files are recorded but never snapshotted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_cp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let project_dir = join_path(ws, ".plasma")
+        cp_write(ws, ".env", "API_KEY=supersecret123\n")
+        let store = checkpoint_store(project_dir)
+        checkpoint_begin_turn(mut store, 1)
+        checkpoint_snapshot(mut store, ws, ".env", join_path(ws, ".env"))
+        cp_write(ws, ".env", "API_KEY=changed\n")
+        let actions = checkpoint_restore(store, ws, 1)
+        assert actions.len() == 1
+        assert actions[0].contains("skipped sensitive file .env")
+        assert cp_read(ws, ".env") == "API_KEY=changed\n"
+        // No blob anywhere under the checkpoint turn directory contains the secret.
+        let dir = join_path(join_path(project_dir, "checkpoints"), "turn-0001")
+        let manifest = fs_read_text_opt(join_path(dir, "manifest.jsonl")) ?? ""
+        assert manifest.contains("\"kind\":\"sensitive\"")
+        assert !manifest.contains("supersecret123")
+    }
+}
+
+test "checkpoint retention prunes turns older than 20" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_cp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let project_dir = join_path(ws, ".plasma")
+        cp_write(ws, "a.txt", "v0")
+        let store = checkpoint_store(project_dir)
+        checkpoint_begin_turn(mut store, 1)
+        checkpoint_snapshot(mut store, ws, "a.txt", join_path(ws, "a.txt"))
+        checkpoint_begin_turn(mut store, 22)
+        checkpoint_snapshot(mut store, ws, "a.txt", join_path(ws, "a.txt"))
+        let turns = checkpoint_list(store)
+        assert turns.len() == 1
+        assert turns[0] == 22
+    }
+}

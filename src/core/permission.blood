@@ -1,0 +1,70 @@
+namespace plasma
+
+/// Session-scoped permission state: mode, session allowlist and current-turn skill pre-approvals.
+pub struct PermissionGate {
+    pub mode: PermissionMode
+    pub session_allows: Vec<str>
+    pub turn_preapproved: Vec<str>
+}
+
+pub enum GateResult {
+    Allow
+    Ask
+    Deny { reason: str }
+}
+
+priv fn permission_gate(mode: PermissionMode) -> PermissionGate {
+    PermissionGate { mode, session_allows: [], turn_preapproved: [] }
+}
+
+/// Stable key for "allow for session": tool + its target (path, command or memory scope).
+priv fn permission_key(call: ToolCall) -> str {
+    let out: str = call.name.clone()
+    out.push(":")
+    if call.name == "run_shell" {
+        out.push(tool_arg_str(call.arguments, "command") ?? "")
+    } else if call.name == "memory" {
+        out.push(tool_arg_str(call.arguments, "scope") ?? "project")
+    } else {
+        out.push(tool_arg_str(call.arguments, "path") ?? "")
+    }
+    out
+}
+
+/// Decide whether a tool call may run, must ask, or is denied by the current mode.
+priv fn permission_evaluate(gate: PermissionGate, call: ToolCall) -> GateResult {
+    let kind = tools_kind(call.name)
+    if kind is .ReadOnly {
+        return .Allow
+    }
+    // `memory` list is a read; add/remove follow the edit rules.
+    if call.name == "memory" && (tool_arg_str(call.arguments, "action") ?? "") == "list" {
+        return .Allow
+    }
+    if gate.mode is .Plan {
+        return .Deny { reason: "plan mode: ${call.name} is disabled; present a plan instead of changing anything" }
+    }
+    if gate.mode is .Yolo {
+        return .Allow
+    }
+    for approved in gate.turn_preapproved {
+        if approved == call.name {
+            return .Allow
+        }
+    }
+    if gate.session_allows.contains(permission_key(call.clone())) {
+        return .Allow
+    }
+    if gate.mode is .AcceptEdits && (kind is .Mutating) {
+        return .Allow
+    }
+    .Ask
+}
+
+/// Remember an "allow for session" decision.
+priv fn permission_remember(mut gate: PermissionGate, call: ToolCall) {
+    let key = permission_key(call)
+    if !gate.session_allows.contains(key.clone()) {
+        gate.session_allows.push(key)
+    }
+}
