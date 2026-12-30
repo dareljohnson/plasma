@@ -1,0 +1,158 @@
+namespace plasma
+
+// Durable agent memory (scn-22): project memory in <workspace>/.plasma/memory.md and global
+// memory in the user config directory. Rules are markdown bullet lines; writes are redacted
+// (D31); the system prompt includes project memory then global memory.
+
+priv fn memory_path(project_dir: str, global_dir: str, scope: str) -> str {
+    if scope == "global" {
+        join_path(global_dir.clone(), "memory.md")
+    } else {
+        join_path(project_dir.clone(), "memory.md")
+    }
+}
+
+/// Bullet entries (`- text`) of a memory file.
+priv fn memory_entries(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = fs_read_text_opt(path.clone()) ?? ""
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("- ") {
+            let v: view str = l[2..]
+            let e = v.to_owned().trim()
+            if e.len() > 0 {
+                out.push(e)
+            }
+        }
+    }
+    out
+}
+
+/// Rewrite the memory file from `entries` (creating parent directories).
+priv fn memory_write(path: str, entries: Vec<str>) -> bool needs { std.sys.Fs } {
+    let parent = path_parent(path.clone())
+    if parent.len() > 0 {
+        match try { std.sys.Fs.make_dir_all(parent)? } {
+            .Ok(_) => (),
+            .Err(_) => return false,
+        }
+    }
+    let text: str = ""
+    for e in entries {
+        text.push("- ")
+        text.push(e)
+        text.push("\n")
+    }
+    match try { std.sys.Fs.write(path, std.bytes.of_str(text))? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Append a rule to the memory file (redacted, single line).
+priv fn memory_add(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let clean = redact_text(text).replace("\n", " ").replace("\r", " ").trim().clone()
+    if clean.len() == 0 {
+        return false
+    }
+    let entries = memory_entries(path.clone())
+    entries.push(clean)
+    memory_write(path, entries)
+}
+
+/// Remove entry `index` (1-based).
+priv fn memory_remove(path: str, index: u64) -> bool needs { std.sys.Fs } {
+    let entries = memory_entries(path.clone())
+    if index == 0 || index > entries.len() {
+        return false
+    }
+    let kept: Vec<str> = []
+    for i in 0..entries.len() {
+        if i + 1 != index {
+            kept.push(entries[i].clone())
+        }
+    }
+    memory_write(path, kept)
+}
+
+/// Numbered entries for tool output and `/memory`.
+priv fn memory_numbered(path: str) -> str needs { std.sys.Fs } {
+    let entries = memory_entries(path.clone())
+    if entries.len() == 0 {
+        return "(no memory entries)"
+    }
+    let out: str = ""
+    for i in 0..entries.len() {
+        std.text.push_u64(mut out, i + 1)
+        out.push(". ")
+        out.push(entries[i].clone())
+        out.push("\n")
+    }
+    out
+}
+
+/// System-prompt section: project memory then global memory (empty when neither has entries).
+priv fn memory_section(project_dir: str, global_dir: str) -> str needs { std.sys.Fs } {
+    let p = memory_entries(memory_path(project_dir.clone(), global_dir.clone(), "project"))
+    let g = memory_entries(memory_path(project_dir, global_dir, "global"))
+    if p.len() == 0 && g.len() == 0 {
+        return ""
+    }
+    let out: str = "\n# Memory (rules the user asked you to remember)\n"
+    if p.len() > 0 {
+        out.push("## Project memory (.plasma/memory.md)\n")
+        for e in p {
+            out.push("- ")
+            out.push(e)
+            out.push("\n")
+        }
+    }
+    if g.len() > 0 {
+        out.push("## Global memory\n")
+        for e in g {
+            out.push("- ")
+            out.push(e)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// The `memory` tool: list, add (text) or remove (1-based index) durable rules.
+priv fn tool_memory(workspace: str, args: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Env } {
+    let action = tool_arg_str(args, "action") ?? ""
+    let scope_raw = tool_arg_str(args, "scope") ?? "project"
+    let scope: str = if scope_raw == "global" { "global" } else { "project" }
+    let project_dir = join_path(workspace.clone(), ".plasma")
+    let global_dir = config_global_dir(std.sys.Env.snapshot())
+    let path = memory_path(project_dir, global_dir, scope)
+    if action == "list" {
+        let out: str = "Memory ($scope):\n"
+        out.push(memory_numbered(path))
+        return tool_ok(out)
+    }
+    if action == "add" {
+        let text = tool_arg_str(args, "text") ?? ""
+        if text.trim().len() == 0 {
+            return tool_err("memory: 'text' is required for add")
+        }
+        if memory_add(path, text) {
+            let out: str = "remembered ($scope): "
+            out.push(redact_text(text).replace("\n", " ").trim().clone())
+            return tool_ok(out)
+        }
+        return tool_err("memory: could not write the memory file")
+    }
+    if action == "remove" {
+        let idx = tool_arg_u64(args, "index") ?? 0
+        if memory_remove(path, idx) {
+            let out: str = "removed memory entry "
+            std.text.push_u64(mut out, idx)
+            out.push(" ($scope)")
+            return tool_ok(out)
+        }
+        return tool_err("memory: no entry $idx in $scope memory")
+    }
+    tool_err("memory: action must be list, add or remove")
+}

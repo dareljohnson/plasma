@@ -1,0 +1,102 @@
+namespace plasma
+
+priv fn mem_ws_write(ws: str, rel: str, text: str) needs { std.sys.Fs } {
+    let p: str = ws.clone()
+    p.push("/")
+    p.push(rel.clone())
+    let parent = std.path.parent(p.clone()) ?? ""
+    if parent.len() > 0 {
+        match try { std.sys.Fs.make_dir_all(parent)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    match try { std.sys.Fs.write(p, std.bytes.of_str(text))? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "memory add list remove redact on project and global files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_mem")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let project_dir = join_path(ws, ".plasma")
+        let global_dir = join_path(ws, "global")
+        let p = memory_path(project_dir.clone(), global_dir.clone(), "project")
+        let g = memory_path(project_dir.clone(), global_dir.clone(), "global")
+        assert memory_add(p.clone(), "Always run blood test before committing")
+        assert memory_add(p.clone(), "password=hunter2 is the staging password")
+        assert memory_numbered(p.clone()) == "1. Always run blood test before committing\n2. password=[REDACTED:SECRET] is the staging password\n"
+        assert memory_add(g.clone(), "Prefer short answers")
+        assert memory_numbered(g.clone()) == "1. Prefer short answers\n"
+        assert memory_remove(p.clone(), 1)
+        assert memory_numbered(p.clone()) == "1. password=[REDACTED:SECRET] is the staging password\n"
+        assert !memory_remove(p.clone(), 5)
+        assert !memory_add(p.clone(), "   ")
+        assert p.ends_with("memory.md")
+        assert p.contains(".plasma")
+    }
+}
+
+test "memory_section lists project memory before global memory" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_mem")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let project_dir = join_path(ws, ".plasma")
+        let global_dir = join_path(ws, "global")
+        assert memory_section(project_dir.clone(), global_dir.clone()) == ""
+        let p = memory_path(project_dir.clone(), global_dir.clone(), "project")
+        let g = memory_path(project_dir.clone(), global_dir.clone(), "global")
+        assert memory_add(p, "Rule A")
+        assert memory_add(g, "Rule G")
+        let s = memory_section(project_dir, global_dir)
+        assert s.contains("Project memory (.plasma/memory.md)")
+        assert s.contains("- Rule A")
+        assert s.contains("Global memory")
+        assert s.contains("- Rule G")
+        let a_at = s.find("Rule A") ?? 0
+        let g_at = s.find("Rule G") ?? 0
+        assert a_at < g_at
+    }
+}
+
+test "memory tool lists adds and removes entries" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_mem")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let out = tool_memory(ws, r#"{"action":"add","scope":"project","text":"Use two spaces"}"#)
+        assert !out.is_error
+        assert out.content == "remembered (project): Use two spaces"
+        let list = tool_memory(ws, r#"{"action":"list","scope":"project"}"#)
+        assert !list.is_error
+        assert list.content.contains("1. Use two spaces")
+        let rem = tool_memory(ws, r#"{"action":"remove","scope":"project","index":1}"#)
+        assert rem.content == "removed memory entry 1 (project)"
+        let bad = tool_memory(ws, r#"{"action":"add","scope":"project","text":""}"#)
+        assert bad.is_error
+        let bad2 = tool_memory(ws, r#"{"action":"explode"}"#)
+        assert bad2.is_error
+        assert tools_kind("memory") is .Mutating
+    }
+}
+
+test "context prompt includes project memory after PLASMA.md" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_mem")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        mem_ws_write(ws, "PLASMA.md", "project-rule-line\n")
+        mem_ws_write(ws, ".plasma/memory.md", "- remembered-rule-line\n")
+        let prompt = context_system_prompt(ws)
+        assert prompt.contains("remembered-rule-line")
+        let p_at = prompt.find("project-rule-line") ?? 0
+        let m_at = prompt.find("remembered-rule-line") ?? 0
+        assert p_at > 0
+        assert m_at > p_at
+        assert prompt.contains("# Memory (rules the user asked you to remember)")
+    }
+}
