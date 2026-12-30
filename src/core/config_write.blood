@@ -1,0 +1,150 @@
+namespace plasma
+
+/// Whether `line` is a top-level `key = ...` assignment for `key`.
+priv fn config_toml_line_key(line: str, key: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with(key.clone()) {
+        return false
+    }
+    let rest = t[key.len()..t.len()].trim()
+    rest.starts_with("=")
+}
+
+/// Set a top-level `key = value` line in a TOML document text (`value_toml` is a TOML literal).
+/// Replaces the existing line, inserts before the first `[table]`, or appends when there is none.
+pub fn config_toml_set(text: str, key: str, value_toml: str) -> str {
+    let lines = text.split("\n")
+    let found: i64 = -1
+    let section: i64 = -1
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("[") {
+            if section < 0 {
+                section = i.to_i64()
+            }
+        } else if found < 0 && section < 0 && config_toml_line_key(lines[i], key) {
+            found = i.to_i64()
+        }
+    }
+    let new_line: str = key.clone()
+    new_line.push(" = ")
+    new_line.push(value_toml.clone())
+    let out: Vec<str> = []
+    if found >= 0 {
+        let fi = found.to_u64()
+        for i in 0..lines.len() {
+            if i == fi {
+                out.push(new_line.clone())
+            } else {
+                out.push(lines[i].clone())
+            }
+        }
+    } else if section >= 0 {
+        let si = section.to_u64()
+        for i in 0..lines.len() {
+            if i == si {
+                out.push(new_line.clone())
+            }
+            out.push(lines[i].clone())
+        }
+    } else {
+        let has_trailing_newline = lines.len() > 0 && lines[lines.len() - 1].len() == 0
+        for i in 0..lines.len() {
+            if has_trailing_newline && i + 1 == lines.len() {
+                out.push(new_line.clone())
+                out.push("".clone())
+            } else {
+                out.push(lines[i].clone())
+            }
+        }
+        if lines.len() == 0 {
+            out.push(new_line.clone())
+            out.push("".clone())
+        } else if !has_trailing_newline {
+            out.push(new_line.clone())
+            out.push("".clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Rewrite the `[[mcp]]` tables of a TOML document from `servers` (all other content is kept).
+pub fn config_toml_set_mcp(text: str, servers: Vec<McpServerSpec>) -> str {
+    let kept: Vec<str> = []
+    let skipping: bool = false
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t == "[[mcp]]" {
+            skipping = true
+        } else if skipping && t.starts_with("[") {
+            skipping = false
+            kept.push(line.clone())
+        } else if !skipping {
+            kept.push(line.clone())
+        }
+    }
+    let n = kept.len()
+    while n > 0 && kept[n - 1].trim().len() == 0 {
+        n -= 1
+    }
+    let out: Vec<str> = []
+    for i in 0..n {
+        out.push(kept[i].clone())
+    }
+    for s in servers {
+        out.push("".clone())
+        out.push("[[mcp]]".clone())
+        let l1: str = "name = "
+        l1.push(json_quote(s.name))
+        out.push(l1)
+        let l2: str = "command = "
+        l2.push(json_quote(s.command))
+        out.push(l2)
+        if s.args.len() > 0 {
+            let l3: str = "args = ["
+            let first = true
+            for a in s.args {
+                if !first {
+                    l3.push(", ")
+                }
+                first = false
+                l3.push(json_quote(a.clone()))
+            }
+            l3.push("]")
+            out.push(l3)
+        }
+    }
+    let joined = std.text.join(out, "\n")
+    joined.push("\n")
+    joined
+}
+
+/// Write a top-level key into `<project_dir>/config.toml`. Returns false when the file cannot be written.
+pub fn config_project_set(project_dir: str, key: str, value_toml: str) -> bool needs { std.sys.Fs } {
+    let path = join_path(project_dir.clone(), "config.toml")
+    let current = fs_read_text_opt(path.clone()) ?? ""
+    let next = config_toml_set(current, key, value_toml)
+    match try { std.sys.Fs.make_dir_all(project_dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    match try { std.sys.Fs.write(path, std.bytes.of_str(next))? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Rewrite the `[[mcp]]` tables of `<project_dir>/config.toml`. Returns false when it cannot be written.
+pub fn config_project_set_mcp(project_dir: str, servers: Vec<McpServerSpec>) -> bool needs { std.sys.Fs } {
+    let path = join_path(project_dir.clone(), "config.toml")
+    let current = fs_read_text_opt(path.clone()) ?? ""
+    let next = config_toml_set_mcp(current, servers)
+    match try { std.sys.Fs.make_dir_all(project_dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    match try { std.sys.Fs.write(path, std.bytes.of_str(next))? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}

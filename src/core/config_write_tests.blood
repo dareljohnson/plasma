@@ -1,0 +1,73 @@
+namespace plasma
+
+test "config_toml_set replaces, inserts before tables and appends top-level keys" {
+    let a = config_toml_set("", "model".clone(), json_quote("gpt-x"))
+    assert a == "model = \"gpt-x\"\n"
+    let b = config_toml_set(a, "model".clone(), json_quote("gpt-y"))
+    assert b == "model = \"gpt-y\"\n"
+    let c = config_toml_set("endpoint = \"ollama\"\n[ui]\nmodel = \"nested\"\n".clone(), "model".clone(), json_quote("m1"))
+    assert c == "endpoint = \"ollama\"\nmodel = \"m1\"\n[ui]\nmodel = \"nested\"\n"
+    let d = config_toml_set("endpoint = \"x\"\n".clone(), "model".clone(), json_quote("m2"))
+    assert d == "endpoint = \"x\"\nmodel = \"m2\"\n"
+    let e = config_toml_set("model_extra = \"keep\"\n".clone(), "model".clone(), json_quote("m3"))
+    assert e.contains("model_extra = \"keep\"")
+    assert e.contains("model = \"m3\"")
+}
+
+test "config_toml_set_mcp rewrites mcp blocks and keeps other content" {
+    let text = "endpoint = \"openai\"\n\n[[mcp]]\nname = \"old\"\ncommand = \"node\"\nargs = [\"a.js\"]\n\n[ui]\ntheme = \"dark\"\n"
+    let servers: Vec<McpServerSpec> = [McpServerSpec { name: "demo".clone(), command: "node".clone(), args: ["srv.js".clone(), "--x".clone()] }]
+    let out = config_toml_set_mcp(text.clone(), servers)
+    assert !out.contains("old")
+    assert out.contains("endpoint = \"openai\"")
+    assert out.contains("[ui]\ntheme = \"dark\"")
+    assert out.contains("[[mcp]]\nname = \"demo\"\ncommand = \"node\"\nargs = [\"srv.js\", \"--x\"]\n")
+    let cleared = config_toml_set_mcp(out, [])
+    assert !cleared.contains("[[mcp]]")
+    assert cleared.contains("[ui]\ntheme = \"dark\"")
+}
+
+test "interactive settings fall back to defaults and endpoint switching retargets" {
+    let env = std.sys.EnvMap.from([]) catch { std.Malformed { .. } => {
+        assert false
+        return
+    } }
+    let cli = CliOptions {
+        print: .None,
+        command: [],
+        endpoint: .None,
+        provider: .None,
+        model: .None,
+        base_url: .None,
+        permission_mode: .None,
+        resume: .None,
+        output_format: .None,
+        max_turns: .None,
+    }
+    let s = config_resolve_interactive(cli.clone(), env.clone(), .None, .None, "C:/ws".clone())
+    assert s.endpoint_name == "openai"
+    assert s.kind is .OpenAi
+    assert s.model == ""
+    assert s.api_key.is_none()
+    assert s.base_url == "https://api.openai.com/v1"
+    assert s.project_dir.contains(".plasma")
+    let switched: Result<Settings, ConfigError> = try { config_switch_endpoint(s.clone(), "anthropic".clone(), .None, .None, env.clone())? }
+    let .Ok(a) = switched else {
+        assert false
+        return
+    }
+    assert a.endpoint_name == "anthropic"
+    assert a.kind is .Anthropic
+    assert a.key_env == "ANTHROPIC_API_KEY"
+    assert a.base_url == "https://api.anthropic.com"
+    let bad: Result<Settings, ConfigError> = try { config_switch_endpoint(s.clone(), "nope".clone(), .None, .None, env.clone())? }
+    assert bad.is_err()
+    let env2 = std.sys.EnvMap.from([("OPENAI_API_KEY", "k")]) catch { std.Malformed { .. } => {
+        assert false
+        return
+    } }
+    let s2 = config_resolve_interactive(cli.clone(), env2, .Some("model = \"gpt-x\"\n".clone()), .None, "C:/ws".clone())
+    assert s2.model == "gpt-x"
+    assert s2.api_key is .Some("k")
+    let _ = cli
+}
