@@ -33,6 +33,10 @@ pub fn main() -> u8 {
         try {
             run_cli()?
         } catch {
+            ConfigError { message } => {
+                std.sys.Stdio.eprintln("plasma: $message")
+                1
+            },
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("plasma: I/O error")
                 1
@@ -42,18 +46,41 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, cli.Usage } {
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { ConfigError, std.sys.IoError, cli.Usage } {
     let args = cli.parse<Cli>(std.os.args())?
-    if args.command.len() > 0 {
-        if args.command[0] != "endpoints" {
-            std.sys.Stdio.eprintln("plasma: unknown command '${args.command[0]}' (try: plasma endpoints)")
-            return 2
-        }
-        std.sys.Stdio.write_out("endpoints: openai, openrouter, kindi, ollama, anthropic\n")?
-        return 0
+    let options = CliOptions {
+        print: args.print,
+        command: args.command,
+        endpoint: args.endpoint,
+        provider: args.provider,
+        model: args.model,
+        base_url: args.base_url,
+        permission_mode: args.permission_mode,
+        resume: args.resume,
+        output_format: args.output_format,
+        max_turns: args.max_turns,
     }
-    if args.print is .Some(_) {
-        std.sys.Stdio.eprintln("plasma: print mode is not implemented yet")
+    let cwd = match args.cwd {
+        .Some(c) => c,
+        .None => std.sys.cwd() ?? ".",
+    }
+    let env = std.sys.Env.snapshot()
+    let project_text = config_read_project(cwd)
+    let global_text = config_read_global(env)
+
+    if options.command.len() > 0 {
+        if options.command[0] == "endpoints" {
+            let listing = config_endpoints_listing(project_text, global_text)?
+            std.sys.Stdio.write_out(listing)?
+            return 0
+        }
+        std.sys.Stdio.eprintln("plasma: unknown command '${options.command[0]}' (try: plasma endpoints)")
+        return 2
+    }
+
+    let settings = config_resolve(move options, env, project_text, global_text, cwd)?
+    if settings.print is .Some(prompt) {
+        std.sys.Stdio.eprintln("plasma: print mode is not implemented yet (prompt: $prompt)")
         return 1
     }
     std.sys.Stdio.eprintln("plasma: interactive mode is not implemented yet")

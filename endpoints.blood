@@ -1,0 +1,171 @@
+namespace plasma
+
+/// A configuration or CLI failure with a user-facing message.
+@derive(Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// One model endpoint: a built-in preset or a `[endpoints.<name>]` config entry.
+pub struct Endpoint {
+    pub name: str
+    pub kind: ProviderKind
+    pub base_url: str
+    pub key_env: str
+    pub key_required: bool
+    pub model: str
+    pub auto_model: bool
+    pub is_builtin: bool
+}
+
+/// Built-in endpoints in display order. Kindi and Ollama need no key and pick their first model.
+pub fn builtin_endpoints() -> Vec<Endpoint> {
+    [
+        Endpoint { name: "openai", kind: .OpenAi, base_url: "https://api.openai.com/v1", key_env: "OPENAI_API_KEY", key_required: true, model: "", auto_model: false, is_builtin: true },
+        Endpoint { name: "openrouter", kind: .OpenAi, base_url: "https://openrouter.ai/api/v1", key_env: "OPENROUTER_API_KEY", key_required: true, model: "", auto_model: false, is_builtin: true },
+        Endpoint { name: "kindi", kind: .OpenAi, base_url: "http://127.0.0.1:8093/v1", key_env: "KINDI_API_KEY", key_required: false, model: "", auto_model: true, is_builtin: true },
+        Endpoint { name: "ollama", kind: .OpenAi, base_url: "http://127.0.0.1:11434/v1", key_env: "OLLAMA_API_KEY", key_required: false, model: "", auto_model: true, is_builtin: true },
+        Endpoint { name: "anthropic", kind: .Anthropic, base_url: "https://api.anthropic.com", key_env: "ANTHROPIC_API_KEY", key_required: true, model: "claude-sonnet-5-6", auto_model: false, is_builtin: true },
+    ]
+}
+
+/// First endpoint with `name` in `list`, cloned.
+pub fn find_endpoint(list: [Endpoint], name: str) -> Option<Endpoint> {
+    for e in list {
+        if e.name == name {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Parse `[endpoints.<name>]` tables from a config document. An empty text yields no endpoints.
+pub fn parse_custom_endpoints(text: str) -> Vec<Endpoint> fails { ConfigError } {
+    let out: Vec<Endpoint> = []
+    if text.trim().len() == 0 {
+        return out
+    }
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { msg, .. } => fail ConfigError { message: "invalid TOML: $msg" },
+    }
+    if doc.get_table("endpoints") is .Some(t) {
+        if t is .Table { entries } {
+            for e in entries {
+                let name = e.key
+                let kind_s = e.value.get_str("kind") ?? "openai"
+                let kind: ProviderKind = match ProviderKind.parse(kind_s) {
+                    .Some(.OpenAi) => .OpenAi,
+                    .Some(.Anthropic) => .Anthropic,
+                    .Some(.Fake) => fail ConfigError { message: "endpoint '$name': kind must be openai or anthropic" },
+                    .None => fail ConfigError { message: "endpoint '$name': kind must be openai or anthropic" },
+                }
+                let base_url = e.value.get_str("base_url") ?? ""
+                if base_url == "" {
+                    fail ConfigError { message: "endpoint '$name': base_url is required" }
+                }
+                let key_env = e.value.get_str("api_key_env") ?? ""
+                let key_required = key_env.len() > 0
+                let model = e.value.get_str("model") ?? ""
+                let auto_model = e.value.get_bool("auto_model") ?? false
+                out.push(Endpoint {
+                    name: name.clone(),
+                    kind,
+                    base_url,
+                    key_env,
+                    key_required,
+                    model,
+                    auto_model,
+                    is_builtin: false,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Merge built-in presets with custom entries: project overrides global overrides built-in.
+pub fn merge_endpoints(project_custom: Vec<Endpoint>, global_custom: Vec<Endpoint>) -> Vec<Endpoint> {
+    let builtins = builtin_endpoints()
+    let names: Vec<str> = []
+    for b in builtins {
+        names.push(b.name.clone())
+    }
+    for g in global_custom {
+        if !names.contains(g.name) {
+            names.push(g.name.clone())
+        }
+    }
+    for p in project_custom {
+        if !names.contains(p.name) {
+            names.push(p.name.clone())
+        }
+    }
+    let out: Vec<Endpoint> = []
+    for name in names {
+        let found = or_opt(find_endpoint(project_custom, name), or_opt(find_endpoint(global_custom, name), find_endpoint(builtins, name)))
+        let .Some(e) = found else { continue }
+        out.push(e)
+    }
+    out
+}
+
+/// `a` when it is `.Some`, otherwise `b`.
+pub fn or_opt<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
+    match move a {
+        .Some(v) => .Some(v),
+        .None => b,
+    }
+}
+
+/// Comma-separated endpoint names for error messages.
+pub fn endpoint_names(list: [Endpoint]) -> str {
+    let out: str = ""
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(list[i].name.clone())
+    }
+    out
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+/// One-line description of an endpoint. Never includes a secret value.
+pub fn format_endpoint(e: Endpoint) -> str {
+    let s: str = ""
+    s.push(pad_right(e.name, 11))
+    s.push(" kind=")
+    s.push(pad_right(e.kind.name(), 10))
+    s.push(" base=")
+    s.push(pad_right(e.base_url, 34))
+    s.push(" key=")
+    if e.key_env == "" {
+        s.push(pad_right("(none)", 26))
+    } else {
+        let k: str = "$$"
+        k.push(e.key_env)
+        k.push(if e.key_required { " (required)" } else { " (optional)" })
+        s.push(pad_right(k, 26))
+    }
+    s.push(" model=")
+    if e.model != "" {
+        s.push(pad_right(e.model, 22))
+    } else if e.auto_model {
+        s.push(pad_right("(auto from /models)", 22))
+    } else {
+        s.push(pad_right("(required)", 22))
+    }
+    if e.is_builtin {
+        s.push("builtin")
+    } else {
+        s.push("custom")
+    }
+    s
+}

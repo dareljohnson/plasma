@@ -44,15 +44,6 @@ pub fn ProviderKind.parse(s: str) -> Option<ProviderKind> {
     }
 }
 
-pub fn PermissionMode.name(m: PermissionMode) -> str {
-    match m {
-        .Ask => "ask",
-        .AcceptEdits => "accept-edits",
-        .Yolo => "yolo",
-        .Plan => "plan",
-    }
-}
-
 pub fn PermissionMode.parse(s: str) -> Option<PermissionMode> {
     if s == "ask" {
         .Some(.Ask)
@@ -64,13 +55,6 @@ pub fn PermissionMode.parse(s: str) -> Option<PermissionMode> {
         .Some(.Plan)
     } else {
         .None
-    }
-}
-
-pub fn OutputFormat.name(f: OutputFormat) -> str {
-    match f {
-        .Text => "text",
-        .Json => "json",
     }
 }
 
