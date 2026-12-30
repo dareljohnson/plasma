@@ -50,6 +50,7 @@ priv fn fake_runtime(ws: str, mode: PermissionMode) -> Runtime needs { std.sys.F
         session_id: id,
         model: "fake",
         turn_seq: 0,
+        mcp: mcp_manager_new(),
     }
 }
 
