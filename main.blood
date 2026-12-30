@@ -1,0 +1,6 @@
+namespace plasma
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("plasma 0.1.0\n")?
+    0
+}
