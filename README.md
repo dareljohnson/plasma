@@ -9,11 +9,19 @@ server tools), gates risky actions behind approval, and persists sessions.
 
 Runs on Windows 11, macOS (15+, Apple Silicon) and Linux (x64, arm64).
 
-> Status: under active construction (v0.1.0). The provider layer (Anthropic + OpenAI-compatible), agent loop,
-> workspace tools (read/write/edit/glob/grep, shell, web_fetch, ask_user_question, todo_write), permission gate,
-> checkpoints, sessions, secret/PII redaction, endpoint presets and CLI/config are implemented and tested.
-> The TUI, print mode wiring, context/memory/skills/compaction, subagent, MCP client, installers and updater are
-> still in progress; see the feature spec for requirements, plan and validation.
+> Status: v0.1.0. Implemented and tested: providers (Anthropic, OpenAI-compatible Chat Completions, and the
+> OpenAI Responses API via `--provider responses` for reasoning models such as `gpt-6.3-astra`), the agent loop,
+> workspace tools (read/write/edit/glob/grep, shell, web_fetch, ask_user_question, todo_write, memory, skill,
+> task subagent), permission gate, checkpoints, sessions, secret/PII redaction, context (PLASMA.md/AGENTS.md),
+> auto-compaction, MCP stdio client, skills (incl. `plasma skills install blood`), endpoint presets, print mode
+> (`-p`, text/JSON), the interactive full-screen TUI (`tui` package), installers (`install.ps1` / `install.sh`),
+> self-update and error reports. See the feature spec for requirements, plan and validation.
+>
+> Interactive mode: run `plasma` (optionally `--endpoint`, `--model`, `--permission-mode`, `--resume`). The TUI
+> streams replies into the transcript, runs slash commands (`/help /clear /model /mode /cost /mcp /memory /skills
+> /quit`), and records every turn to `.plasma/sessions/<id>.jsonl`. While a turn runs the UI waits for it to
+> finish, so tools that need approval are denied in `ask` mode — use `accept-edits` or `yolo` to let edits and
+> shell commands run.
 
 ## Layout
 

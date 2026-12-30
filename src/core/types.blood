@@ -5,6 +5,9 @@ namespace plasma
 pub enum ProviderKind {
     Anthropic
     OpenAi
+    /// OpenAI Responses API (`/responses`): needed for reasoning models that reject function
+    /// tools on Chat Completions.
+    Responses
     Fake
 }
 
@@ -28,6 +31,7 @@ pub fn ProviderKind.name(k: ProviderKind) -> str {
     match k {
         .Anthropic => "anthropic",
         .OpenAi => "openai",
+        .Responses => "responses",
         .Fake => "fake",
     }
 }
@@ -37,6 +41,8 @@ pub fn ProviderKind.parse(s: str) -> Option<ProviderKind> {
         .Some(.Anthropic)
     } else if s == "openai" {
         .Some(.OpenAi)
+    } else if s == "responses" || s == "openai-responses" {
+        .Some(.Responses)
     } else if s == "fake" {
         .Some(.Fake)
     } else {
