@@ -1,0 +1,317 @@
+namespace plasma
+
+/// Widget message type for the TUI view (the TUI handles keys directly in `tui_on_event`).
+@derive(Copy)
+pub enum TuiMsg {
+    Noop
+}
+
+priv fn permission_mode_name(m: PermissionMode) -> str {
+    match m {
+        .Ask => "ask",
+        .AcceptEdits => "accept-edits",
+        .Yolo => "yolo",
+        .Plan => "plan",
+    }
+}
+
+/// Screen state of the interactive TUI (owned by `tui.run`).
+pub struct TuiState {
+    pub lines: Vec<str>
+    pub input: str
+    pub busy: bool
+    pub streaming: bool
+    pub modal: u8
+    pub modal_title: str
+    pub modal_body: Vec<str>
+    pub model: str
+    pub mode: str
+    pub status: str
+}
+
+pub fn tui_state_new() -> TuiState {
+    TuiState {
+        lines: [],
+        input: "",
+        busy: false,
+        streaming: false,
+        modal: 0,
+        modal_title: "",
+        modal_body: [],
+        model: "",
+        mode: "",
+        status: "ready".clone(),
+    }
+}
+
+/// Append streamed assistant text, splitting on newlines; consecutive deltas share one block.
+priv fn tui_append_delta(mut s: TuiState, text: str) {
+    if !s.streaming {
+        s.lines.push("".clone())
+        s.streaming = true
+    }
+    let parts = text.split("\n")
+    for i in 0..parts.len() {
+        if i == 0 {
+            let last = s.lines.len() - 1
+            s.lines[last].push(parts[i].clone())
+        } else {
+            s.lines.push(parts[i].clone())
+        }
+    }
+}
+
+/// No widget messages are used; the TUI handles keys directly.
+pub fn tui_on(mut s: TuiState, msg: TuiMsg) -> tui.Action {
+    let _ = s
+    match msg {
+        .Noop => .None,
+    }
+}
+
+/// Draw the whole screen from the UI state.
+pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1) }) { mut v =>
+        v.scroll("transcript", tui.Scroll { width: .Fill, height: .Fill }) { mut v =>
+            for line in s.lines {
+                v.text_untrusted(line)
+            }
+        }
+        v.text("plasma> ${s.input}", .{ bold: true })
+        v.text("${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
+        v.text("Enter send | /help commands | /quit exit | Ctrl-C quits", .{ dim: true })
+    }
+    if s.modal != 0 {
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
+            v.text(s.modal_title.clone(), .{ bold: true })
+            for line in s.modal_body {
+                v.text_untrusted(line)
+            }
+        }
+    }
+}
+
+/// Run one prompt on the UI thread, streaming its events into the transcript.
+priv fn tui_turn_with(mut s: TuiState, mut rt: Runtime, prompt: str, stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
+    s.busy = true
+    s.streaming = false
+    s.status = "thinking...".clone()
+    let shown: str = "you> "
+    shown.push(prompt.clone())
+    s.lines.push(shown)
+    let res: Result<TurnOutcome, AgentError> = try {
+        runtime_run_with(
+            mut rt,
+            prompt.clone(),
+            stream,
+            { ev => {
+                match ev {
+                    .TextDelta { text } => tui_append_delta(mut s, text.clone()),
+                    .ToolStarted { call } => {
+                        s.streaming = false
+                        let l: str = "> "
+                        l.push(call.name.clone())
+                        s.lines.push(l)
+                    },
+                    .ToolFinished { call, is_error, .. } => {
+                        s.streaming = false
+                        let l: str = if is_error { "x ".clone() } else { "ok ".clone() }
+                        l.push(call.name.clone())
+                        s.lines.push(l)
+                    },
+                    _ => (),
+                }
+            } },
+            { req => {
+                // The event loop is blocked while a turn runs, so gated tools are denied here;
+                // use accept-edits or yolo mode to let edits and shell commands run.
+                let _ = req
+                .Deny
+            } },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )?
+    }
+    s.busy = false
+    s.streaming = false
+    match move res {
+        .Ok(outcome) => {
+            if outcome.stop_reason is .Cancelled {
+                s.status = "cancelled".clone()
+            } else {
+                s.status = "ready".clone()
+            }
+        },
+        .Err(e) => {
+            s.status = "error".clone()
+            let l: str = "error: "
+            l.push(e.message)
+            s.lines.push(l)
+        },
+    }
+}
+
+/// Run one prompt against the configured provider on the UI thread.
+priv fn tui_turn(mut s: TuiState, mut rt: Runtime, prompt: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process, std.sys.Env } {
+    let settings = rt.settings.clone()
+    tui_turn_with(mut s, mut rt, prompt, { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } })
+}
+
+/// Handle one slash command in the TUI.
+priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str) needs { std.sys.Fs, std.sys.Env } {
+    let parts = line.split(" ")
+    let cmd = parts[0].trim()
+    if cmd == "/help" {
+        let help: str = "/help  this list\n/clear  clear the transcript\n/model [name]  show or change the model\n/mode [ask|accept-edits|yolo|plan]  show or change the permission mode\n/cost  token usage so far\n/mcp  MCP server status\n/memory  remembered rules\n/skills  discovered skills\n/quit  leave Plasma"
+        for l in help.split("\n") {
+            s.lines.push(l.clone())
+        }
+        return
+    }
+    if cmd == "/clear" {
+        rt.state.messages = []
+        s.lines.push("conversation cleared (the session file keeps the history)".clone())
+        return
+    }
+    if cmd == "/model" {
+        if parts.len() >= 2 {
+            rt.model = parts[1].clone()
+        }
+        let msg: str = "model: "
+        msg.push(rt.model.clone())
+        s.lines.push(msg)
+        return
+    }
+    if cmd == "/mode" {
+        if parts.len() >= 2 {
+            match PermissionMode.parse(parts[1].trim()) {
+                .Some(m) => {
+                    rt.settings.permission_mode = m
+                    rt.gate = permission_gate(m)
+                },
+                .None => s.lines.push("unknown mode; use ask, accept-edits, yolo or plan".clone()),
+            }
+        }
+        let msg: str = "mode: "
+        msg.push(permission_mode_name(rt.settings.permission_mode))
+        s.lines.push(msg)
+        return
+    }
+    if cmd == "/cost" {
+        let out: str = "tokens: input "
+        std.text.push_u64(mut out, rt.state.usage.input_tokens)
+        out.push(", output ")
+        std.text.push_u64(mut out, rt.state.usage.output_tokens)
+        s.lines.push(out)
+        return
+    }
+    if cmd == "/mcp" {
+        let text = mcp_manager_status_text(rt.mcp)
+        for l in text.split("\n") {
+            if l.len() > 0 {
+                s.lines.push(l.clone())
+            }
+        }
+        return
+    }
+    if cmd == "/memory" {
+        let sec = memory_section(rt.settings.project_dir.clone(), rt.settings.global_dir.clone())
+        if sec.len() == 0 {
+            s.lines.push("no remembered rules".clone())
+        } else {
+            for l in sec.split("\n") {
+                s.lines.push(l.clone())
+            }
+        }
+        return
+    }
+    if cmd == "/skills" {
+        let home = skills_home(std.sys.Env.snapshot())
+        let text = skills_listing(skills_discover(rt.workspace.clone(), home))
+        for l in text.split("\n") {
+            if l.len() > 0 {
+                s.lines.push(l.clone())
+            }
+        }
+        return
+    }
+    let msg: str = "unknown command '"
+    msg.push(cmd.clone())
+    msg.push("' (try /help)")
+    s.lines.push(msg)
+}
+
+/// Handle a key that no widget consumed: text editing, submit, and slash commands.
+pub fn tui_on_event(mut s: TuiState, ev: terminal.Event, rx: [u8], mut rt: Runtime) -> tui.Action
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process } {
+    let _ = rx
+    let .Key { code, kind, .. } = ev else {
+        return .None
+    }
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    if s.modal != 0 {
+        return .None
+    }
+    if code == terminal.KEY_ENTER {
+        let line = s.input.trim().clone()
+        if line.len() == 0 {
+            return .None
+        }
+        s.input = "".clone()
+        if line == "/quit" || line == "/exit" {
+            return .Quit
+        }
+        if line.starts_with("/") {
+            tui_command(mut s, mut rt, line)
+            return .Redraw
+        }
+        tui_turn(mut s, mut rt, line)
+        return .Redraw
+    }
+    if code == terminal.KEY_BACKSPACE || code == 127 {
+        if s.input.len() > 0 {
+            let n = s.input.len() - 1
+            s.input = s.input[0..n].clone()
+            return .Redraw
+        }
+        return .None
+    }
+    if code >= 32 && code < 127 {
+        let b: u8 = (code & 0x7F).to_u8()
+        let bytes: Vec<u8> = [b]
+        match try { std.text.from_utf8(bytes)? } {
+            .Ok(ch) => {
+                s.input.push(ch)
+                .Redraw
+            },
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+/// Interactive full-screen TUI: opens the terminal and runs the event loop.
+pub fn tui_run(mut rt: Runtime) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process, std.sys.Env,
+             terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let config = tui.RunConfig { title: "Plasma" }
+    let r = tui.Runtime.new<TuiMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<TuiMsg>(16)
+    defer std.sync.Channel.release(inbox)
+    let state = tui_state_new()
+    state.model = rt.model.clone()
+    state.mode = permission_mode_name(rt.settings.permission_mode)
+    let status = tui.run(
+        mut r, mut state, config, wake, inbox,
+        { mut s, mut v => tui_draw(s, mut v) },
+        { mut s, move msg => tui_on(mut s, msg) },
+        { mut s, ev, rx => tui_on_event(mut s, ev, rx, mut rt) },
+    )
+    if status == 0 { 0 } else { 1 }
+}

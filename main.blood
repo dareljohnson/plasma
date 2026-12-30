@@ -33,7 +33,7 @@ pub struct Cli {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, http.tls.Live, std.sys.FsSys } {
+    provide { http.Client.Host, http.tls.Live, std.sys.FsSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
         try {
             run_cli()?
         } catch {
@@ -50,7 +50,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, http.Tls, http.HostLookup, std.tasks.Tasks } fails { ConfigError, std.sys.IoError, cli.Usage } {
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, http.Tls, http.HostLookup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { ConfigError, std.sys.IoError, cli.Usage } {
     let args = cli.parse<Cli>(std.os.args())?
     let options = CliOptions {
         print: args.print,
@@ -152,8 +152,14 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
             print_run(mut rt, prompt, settings.output_format)
         },
         .None => {
-            std.sys.Stdio.eprintln("plasma: interactive mode is not implemented yet")
-            1
+            let rt = match try { runtime_new(settings.clone())? } {
+                .Ok(r) => r,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("plasma: ${e.message}")
+                    return 1
+                },
+            }
+            tui_run(mut rt)
         },
     }
 }
