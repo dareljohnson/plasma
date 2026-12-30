@@ -1,0 +1,174 @@
+namespace plasma
+
+priv fn up_env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs)?
+}
+
+test "version parsing and comparison" {
+    let .Some(v) = update_parse_version("v1.2.3") else { assert false; return }
+    assert v.major == 1 && v.minor == 2 && v.patch == 3
+    let .Some(w) = update_parse_version("0.1.0") else { assert false; return }
+    assert w.major == 0 && w.minor == 1 && w.patch == 0
+    let .Some(pre) = update_parse_version("v0.2.0-rc.1") else { assert false; return }
+    assert pre.major == 0 && pre.minor == 2 && pre.patch == 0
+    assert update_parse_version("not-a-version") is .None
+    assert update_parse_version("1.2") is .None
+    let .Some(v011) = update_parse_version("v0.1.1") else { assert false; return }
+    let .Some(v020) = update_parse_version("v0.2.0") else { assert false; return }
+    let .Some(v100) = update_parse_version("v1.0.0") else { assert false; return }
+    assert update_newer(v, w)
+    assert !update_newer(w, v)
+    assert !update_newer(w, w)
+    assert update_newer(v011, w)
+    assert update_newer(v020, w)
+    assert update_newer(v100, w)
+}
+
+test "asset names follow the host target" {
+    assert update_asset_name("0.2.0".clone(), "windows-x64".clone()) == "plasma-0.2.0-windows-x64.zip"
+    assert update_asset_name("0.2.0".clone(), "macos-arm64".clone()) == "plasma-0.2.0-macos-arm64.tar.gz"
+    assert update_asset_name("0.2.0".clone(), "linux-x64".clone()) == "plasma-0.2.0-linux-x64.tar.gz"
+    assert update_asset_name("0.2.0".clone(), "linux-arm64".clone()) == "plasma-0.2.0-linux-arm64.tar.gz"
+}
+
+test "release payload selects the host asset and checksums" {
+    provide { std.sys.Host } {
+        let target = update_target(up_env([])?)
+        assert target.len() > 0
+        let asset = update_asset_name("0.2.0".clone(), target.clone())
+        let json: str = "{\"tag_name\":\"v0.2.0\",\"assets\":[{\"name\":"
+        json.push(json_quote(asset.clone()))
+        json.push(",\"browser_download_url\":\"https://example.test/asset\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://example.test/sums\"}]}")
+        let .Some(info) = update_parse_release(json, target.clone()) else {
+            assert false
+            return
+        }
+        assert info.tag == "v0.2.0"
+        assert info.asset_name == asset
+        assert info.asset_url == "https://example.test/asset"
+        assert info.checksums_url == "https://example.test/sums"
+        // A release without the host asset is rejected.
+        let bad = "{\"tag_name\":\"v0.2.0\",\"assets\":[]}"
+        assert update_parse_release(bad, target) is .None
+    }
+}
+
+test "checksum lookup finds the asset and lowercases the hex" {
+    let sums = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  plasma-0.2.0-windows-x64.zip\n1111111111111111111111111111111111111111111111111111111111111111 *plasma-0.2.0-linux-x64.tar.gz\n"
+    assert update_checksum_for(sums, "plasma-0.2.0-windows-x64.zip") == .Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+    assert update_checksum_for(sums, "plasma-0.2.0-linux-x64.tar.gz") == .Some("1111111111111111111111111111111111111111111111111111111111111111")
+    assert update_checksum_for(sums, "plasma-0.2.0-macos-arm64.tar.gz") is .None
+}
+
+test "sha256 is computed by the OS tool" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_upd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let f = join_path(ws, "abc.txt")
+        let _ = try { std.sys.Fs.write(f.clone(), std.bytes.of_str("abc"))? }
+        assert update_sha256_hex(f) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+}
+
+test "update_replace_binary swaps the executable and keeps a .old copy on Windows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_upd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let current = join_path(ws, "plasma-test.bin")
+        let fresh = join_path(ws, "plasma-new.bin")
+        let _ = try { std.sys.Fs.write(current.clone(), std.bytes.of_str("old-binary"))? }
+        let _ = try { std.sys.Fs.write(fresh.clone(), std.bytes.of_str("new-binary"))? }
+        assert update_replace_binary(current.clone(), fresh)
+        assert (fs_read_text_opt(current.clone()) ?? "") == "new-binary"
+        let old_p: str = current.clone()
+        old_p.push(".old")
+        if std.os.windows() {
+            assert (fs_read_text_opt(old_p.clone()) ?? "") == "old-binary"
+        }
+        update_cleanup_old(current.clone())
+        assert !(std.sys.Fs.exists(old_p.clone()) ?? true)
+    }
+}
+
+test "installed-copy detection skips dev builds" {
+    assert update_is_installed("C:\\Users\\x\\AppData\\Local\\Programs\\Plasma\\bin\\plasma.exe")
+    assert update_is_installed("/home/x/.local/bin/plasma")
+    assert update_is_installed("/home/x/.local/plasma/0.1.0/plasma")
+    assert !update_is_installed("C:\\development_playground\\blood_projects\\plasma\\plasma.exe")
+    assert !update_is_installed("/tmp/some-build/plasma")
+}
+
+priv struct UpReply {
+    pub status: u16 = 200,
+    pub body: str = "",
+}
+
+priv fn up_serve(listener: std.os.Fd, replies: Vec<UpReply>) -> Vec<str> needs { std.sys.Net } {
+    let recorded: Vec<str> = []
+    for i in 0..replies.len() {
+        let acc = try { std.sys.Net.accept(listener)? }
+        let conn = match move acc {
+            .Ok(c) => c,
+            .Err(_) => continue,
+        }
+        let buf = std.bytes.Bytes.new()
+        let rounds: u64 = 0
+        while rounds < 100 {
+            rounds += 1
+            let n = std.sys.Net.recv(conn, mut buf) ?? 0
+            let v = buf.view_of()
+            if std.bytes.find(v, 0, v.len(), b"\r\n\r\n") < v.len() {
+                break
+            }
+            if n == 0 {
+                break
+            }
+        }
+        recorded.push(buf.to_str() ?? "")
+        let r = replies[i].clone()
+        let head: str = "HTTP/1.1 "
+        std.text.push_u64(mut head, r.status.to_u64())
+        head.push(" X\r\ncontent-type: application/json\r\ncontent-length: ")
+        std.text.push_u64(mut head, r.body.len())
+        head.push("\r\nconnection: close\r\n\r\n")
+        let _ = try { std.sys.Net.send(conn, head)? }
+        let _ = try { std.sys.Net.send(conn, r.body)? }
+        std.sys.Net.close_quiet(move conn)
+    }
+    recorded
+}
+
+priv fn up_release_json(tag: str, asset: str, base: str) -> str {
+    let json: str = "{\"tag_name\":"
+    json.push(json_quote(tag))
+    json.push(",\"assets\":[{\"name\":")
+    json.push(json_quote(asset))
+    json.push(",\"browser_download_url\":\"$base/$asset\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"$base/SHA256SUMS.txt\"}]}")
+    json
+}
+
+test "update --check reports up to date and update available" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let target = update_target(up_env([])?)
+        let asset = update_asset_name("0.2.0".clone(), target.clone())
+        let base: str = "http://127.0.0.1:$port"
+        let newer = up_release_json("v0.2.0".clone(), asset.clone(), base.clone())
+        let older = up_release_json("v0.1.0".clone(), update_asset_name("0.1.0".clone(), target.clone()), base.clone())
+        let env = up_env([("PLASMA_GITHUB_API", base.clone())])?
+        let replies: Vec<UpReply> = [UpReply { body: newer }, UpReply { body: older }]
+        let (code_new, code_same): (u8, u8) = scope {
+            let srv = fork { up_serve(listener, replies) }
+            let a = update_run_with(env.clone(), true, "unused".clone(), "0.1.0".clone())
+            let b = update_run_with(env.clone(), true, "unused".clone(), "0.1.0".clone())
+            let _ = std.tasks.Task.join_ok(move srv)
+            (a, b)
+        }
+        assert code_new == 10
+        assert code_same == 0
+    }
+}

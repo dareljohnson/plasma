@@ -28,6 +28,50 @@ Runs on Windows 11, macOS (15+, Apple Silicon) and Linux (x64, arm64).
 | `package.blood`, `package.lock` | Blood manifest, capabilities/grants, pinned dependencies |
 | `blood-lint.json` | Lint configuration |
 
+## Updating and releases
+
+- **Automatic delivery:** an installed copy (from `install.ps1` / `install.sh`) checks the latest
+  GitHub Release on startup and self-updates: download → SHA-256 check against `SHA256SUMS.txt`
+  (fail-closed) → `tar -xf` → atomic swap of the binary (`plasma.old.exe` on Windows, removed on
+  the next start). Set `PLASMA_AUTO_UPDATE=0` to disable. Dev builds are never replaced.
+- **Manual:** `plasma update --check` prints current and latest version (exit 0 up to date,
+  10 update available); `plasma update` downloads, verifies and replaces. `PLASMA_UPDATE_REPO`
+  (default `dareljohnson/plasma`) and `PLASMA_GITHUB_API` override the source.
+- **Release gate:** merging a PR never publishes a release. `ci.yml` runs check/lint/test on
+  `ubuntu-24.04`, `windows-latest`, `macos-15` for PRs and `main`. `release.yml` runs only on a
+  `v*` tag (or a manual dispatch with a tag that matches `version` in `package.blood`), builds
+  `plasma-<ver>-{windows-x64,macos-arm64,linux-x64,linux-arm64}` archives plus `SHA256SUMS.txt`,
+  and publishes them in the `release` job, which runs in the protected GitHub **Environment**
+  `release`. Enable the gate once in the repo: Settings → Environments → `release` → Required
+  reviewers → add yourself (then every publish waits for approval).
+
+## Error reports
+
+When the CLI fails it prepares a GitHub issue (title + description with the error, PC info, local
+timezone, username and git email; secrets/PII in the error text are masked with `[REDACTED:*]`).
+
+- Without a token nothing leaves the machine: the report is saved under
+  `.plasma/error-reports/` and a prefilled `github.com/dareljohnson/plasma/issues/new` link is
+  printed for you to file.
+- With `PLASMA_GITHUB_TOKEN` set (a token that may open issues on the repo) Plasma creates the
+  issue automatically. `PLASMA_GITHUB_REPO` overrides the target repo and `PLASMA_GITHUB_API` the
+  API base. `PLASMA_REPORT_ERRORS=0` turns reporting off.
+
+## Launching from other tools (Ollama, OpenAI-compatible, Claude-style)
+
+Plasma reads the environment conventions those launchers set:
+
+| Environment | Effect |
+|---|---|
+| `OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY` | OpenAI-compatible endpoint (e.g. `http://127.0.0.1:11434/v1`, key `ollama`); with a base URL the key is optional. This is the Ollama/Qwen launch pattern. |
+| `OLLAMA_HOST` | Infers the `ollama` endpoint and `http://<host>/v1` base URL (e.g. `OLLAMA_HOST=127.0.0.1:11434 plasma --model gemma2:2b`). |
+| `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` | Infers the `anthropic` endpoint against a Claude-style proxy (key optional when the base URL is set). |
+
+`ollama launch plasma` needs a `plasma` integration compiled into Ollama (its launch registry has no
+plugin hook); the integration source and steps are in [`integrations/ollama/`](integrations/ollama/README.md).
+If an Ollama model rejects tools (`HTTP 400: does not support tools`), Plasma retries once without
+tool definitions so plain chat still works.
+
 ## License
 
 GNU Affero General Public License v3.0 (AGPL-3.0) — see [LICENSE](LICENSE).

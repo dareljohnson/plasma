@@ -1,0 +1,137 @@
+name: release
+
+# Release GATE (DevOps): a merged PR never publishes a release. Only a version tag `vX.Y.Z`
+# (or a manual dispatch with a tag) starts this workflow, and the `release` job runs in the
+# protected GitHub Environment `release`, which requires a reviewer's approval before the
+# archives are published as a GitHub Release. Installed Plasma clients pick up that Release
+# automatically on their next start (plasma update / PLASMA_AUTO_UPDATE=0 to opt out).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (vX.Y.Z); must match version in package.blood"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            bin: plasma.exe
+          - os: macos-15
+            target: macos-arm64
+            bin: plasma
+          - os: ubuntu-24.04
+            target: linux-x64
+            bin: plasma
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            bin: plasma
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Blood 0.0.26 (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood 0.0.26 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          pwsh -NoProfile -File "$env:RUNNER_TEMP\install-blood.ps1"
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify the tag matches package.blood
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          ver="${TAG#v}"
+          if [ "$ver" = "$TAG" ]; then echo "tag must start with v (got $TAG)"; exit 1; fi
+          grep -q "version: \"$ver\"" package.blood || { echo "tag $TAG does not match the version in package.blood"; exit 1; }
+
+      - name: Check, lint, test
+        shell: bash
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build
+        shell: bash
+        run: blood build plasma.main -o "${{ matrix.bin }}"
+
+      - name: Package archive
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          ver="${TAG#v}"
+          name="plasma-${ver}-${TARGET}"
+          mkdir -p "dist/$name"
+          cp "$BIN" README.md LICENSE "dist/$name/"
+          if [ "$TARGET" = "windows-x64" ]; then
+            (cd dist && zip -r "$name.zip" "$name")
+          else
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plasma-${{ matrix.target }}
+          path: dist/plasma-*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release (requires approval)
+    needs: build
+    runs-on: ubuntu-24.04
+    # The release gate: the `release` environment has required reviewers configured in the repo
+    # settings. The job waits for approval and never runs for a merged PR.
+    environment: release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: plasma-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS.txt
+        run: |
+          cd dist
+          ls -1 plasma-* > /dev/null
+          sha256sum plasma-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Plasma ${TAG}" --generate-notes
+          fi
