@@ -789,6 +789,171 @@ test "tui /think sets and persists the thinking mode; the Thinking row cycles it
     }
 }
 
+test "tui /endpoint, /think and /mode without arguments open picker dialogs; Enter applies the choice" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        state.thinking = "off".clone()
+        state.mode = "manual".clone()
+        // /think with no argument opens the thinking picker with "off" highlighted
+        tui_command(mut state, mut rt, "/think".clone())
+        assert state.modal == 5
+        assert state.pick_kind == 2
+        assert state.pick_values.len() == 5
+        assert state.pick_index == 0
+        let lines = tui_pick_lines(state.clone())
+        assert lines[0] == "> off"
+        assert lines[1] == "  low"
+        assert lines[5] == ""
+        assert lines[6].contains("Up/Down select")
+        // Down selects "low"; Enter closes the dialog and carries the choice in the step
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+        assert state.pick_index == 1
+        let step = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+        assert state.modal == 0
+        let pk: u8 = 0
+        let pv: str = ""
+        match step {
+            .PickValue { kind, value } => {
+                pk = kind
+                pv = value.clone()
+            },
+            _ => (),
+        }
+        assert pk == 2
+        assert pv == "low"
+        // the picker overlays the screen with its title and highlighted row
+        state.modal = 5
+        state.pick_kind = 2
+        state.pick_index = 3
+        let app = tui.TestApp.new<TuiMsg>(90, 24)
+        app.draw { mut v => tui_draw(state.clone(), mut v) }
+        assert app.contains("Thinking")
+        assert app.contains("> high")
+        assert app.contains("Up/Down select | Enter apply | Esc close")
+        // Esc closes the picker without a step
+        let esc = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.modal == 0
+        assert esc is .Idle
+        // /mode opens the agent-mode picker with the current mode highlighted
+        tui_command(mut state, mut rt, "/mode".clone())
+        assert state.modal == 5
+        assert state.pick_kind == 3
+        assert state.pick_values.len() == 4
+        assert state.pick_index == 0
+        // Up from the first row wraps to the last option (plan)
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+        assert state.pick_index == 3
+        assert state.pick_values[3] == "plan"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.modal == 0
+        // /endpoint opens the endpoint picker with the current endpoint highlighted
+        rt.settings.endpoint_name = "ollama".clone()
+        tui_command(mut state, mut rt, "/endpoint".clone())
+        assert state.modal == 5
+        assert state.pick_kind == 1
+        assert state.pick_values.len() == 5
+        assert state.pick_values[state.pick_index] == "ollama"
+        let step1 = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+        let pk1: u8 = 0
+        let pv1: str = ""
+        match step1 {
+            .PickValue { kind, value } => {
+                pk1 = kind
+                pv1 = value.clone()
+            },
+            _ => (),
+        }
+        assert pk1 == 1
+        assert pv1 == "ollama"
+    }
+}
+
+test "tui /key without arguments opens the API key dialog; Enter returns the typed session key" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        rt.settings.key_env = "OPENAI_API_KEY".clone()
+        let state = tui_state_new()
+        tui_command(mut state, mut rt, "/key".clone())
+        assert state.modal == 6
+        assert state.key_env == "OPENAI_API_KEY"
+        let lines = tui_key_lines(state.clone())
+        assert lines[0] == "key env: OPENAI_API_KEY  (not set — type a key below for this session)"
+        assert lines[1] == "key> _"
+        // typing goes into the key buffer; backspace removes the last character
+        for ch in "sk-abc".chars() {
+            let _ = tui_key_step(mut state, tui_key(ch))
+        }
+        assert state.key_buf == "sk-abc"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_BACKSPACE))
+        assert state.key_buf == "sk-ab"
+        let step = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+        assert state.modal == 0
+        let got: str = ""
+        match step {
+            .SetKey { value } => got = value.clone(),
+            _ => (),
+        }
+        assert got == "sk-ab"
+        // Enter on an empty buffer keeps the dialog open
+        state.modal = 6
+        state.key_buf = "".clone()
+        let step2 = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+        assert state.modal == 6
+        assert step2 is .Idle
+        // Esc closes without setting a key
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.modal == 0
+        // the dialog overlays the screen with its title and the env status
+        state.modal = 6
+        state.key_set = true
+        let app = tui.TestApp.new<TuiMsg>(90, 24)
+        app.draw { mut v => tui_draw(state.clone(), mut v) }
+        assert app.contains("API key")
+        assert app.contains("key env: OPENAI_API_KEY  (set)")
+    }
+}
+
+test "tui_set_thinking and tui_set_mode apply, persist and echo" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        tui_set_thinking(mut state, mut rt, "max".clone())
+        assert rt.settings.thinking is .Max
+        assert state.thinking == "max"
+        assert state.lines[state.lines.len() - 1].contains("thinking: max")
+        let cfg_path = join_path(join_path(ws.clone(), ".plasma".clone()), "config.toml".clone())
+        let cfg = match fs_read_text_opt(cfg_path.clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert cfg.contains("thinking = \"max\"")
+        tui_set_mode(mut state, mut rt, "auto".clone())
+        assert rt.settings.permission_mode is .Yolo
+        assert state.mode == "auto"
+        assert state.lines[state.lines.len() - 1].contains("mode: auto")
+        let cfg2 = match fs_read_text_opt(cfg_path.clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert cfg2.contains("permission_mode = \"yolo\"")
+        // unknown values are rejected and the current setting stays
+        tui_set_thinking(mut state, mut rt, "nonsense".clone())
+        assert rt.settings.thinking is .Max
+        tui_set_mode(mut state, mut rt, "nonsense".clone())
+        assert rt.settings.permission_mode is .Yolo
+    }
+}
+
 test "tui /clear starts a new session and clears the screen" {
     provide { http.Client.Host, http.tls.Live } {
         let t = std.r#test.TempDir.with_prefix("plasma_tui")?
