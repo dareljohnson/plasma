@@ -130,5 +130,5 @@ priv fn print_run_with(
 priv fn print_run(mut rt: Runtime, move prompt: str, format: OutputFormat) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
     let settings = rt.settings.clone()
-    print_run_with(mut rt, prompt, { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } }, format)
+    print_run_with(mut rt, prompt, { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream_for(settings, req.clone(), on_text, cancel)? } } }, format)
 }
