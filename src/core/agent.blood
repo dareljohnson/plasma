@@ -26,6 +26,8 @@ priv fn agent_state_new() -> AgentState {
 /// Events the engine reports to its caller (TUI, print mode, tests).
 pub enum AgentEvent {
     TextDelta { text: str }
+    /// Model reasoning text (Anthropic thinking_delta, Responses reasoning deltas, reasoning_content).
+    ThinkingDelta { text: str }
     AssistantMessage { text: str, tool_calls: Vec<ToolCall> }
     ToolStarted { call: ToolCall }
     ToolFinished { call: ToolCall, content: str, is_error: bool }

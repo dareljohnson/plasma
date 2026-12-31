@@ -143,7 +143,7 @@ test "tui applies streamed engine events to the transcript" {
     assert state.lines[0] == "hello world"
     assert state.lines[1] == "second"
     assert state.lines[2] == "> read_file"
-    assert state.lines[3] == "ok read_file"
+    assert state.lines[3] == "ok read_file · 1 lines"
     assert state.lines[4] == "done"
 }
 
@@ -986,4 +986,81 @@ test "activity tokens count up while text streams, then use the exact usage" {
     assert state.activity_tokens == 25
     assert state.activity_stream_chars == 0
     assert tui_activity_line(state.clone()) == "✻ Writing… (0s · ↓ 25 tokens)"
+}
+
+test "tool lines show an argument summary and a result preview" {
+    let state = tui_state_new()
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "read_file".clone(), arguments: "{\"path\":\"src/core/x.blood\"}".clone() } })
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "read_file".clone(), arguments: "{\"path\":\"src/core/x.blood\"}".clone() }, content: "1: a\n2: b\n3: c".clone(), is_error: false })
+    assert state.lines[0] == "> read_file src/core/x.blood"
+    assert state.lines[1] == "ok read_file · 3 lines"
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() } })
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() }, content: "exit 1\nerror: boom".clone(), is_error: false })
+    assert state.lines[2] == "> run_shell ls -la"
+    assert state.lines[3] == "ok run_shell · exit 1 · 1 lines"
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "grep".clone(), arguments: "{\"pattern\":\"TODO\"}".clone() } })
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "grep".clone(), arguments: "{\"pattern\":\"TODO\"}".clone() }, content: "grep: cannot read 'x'".clone(), is_error: true })
+    assert state.lines[4] == "> grep TODO"
+    assert state.lines[5] == "x grep · grep: cannot read 'x'"
+}
+
+test "edit_file finish lines show a diff summary and preview lines" {
+    let state = tui_state_new()
+    let args = "{\"path\":\"src/a.blood\",\"old_string\":\"let a = 1\",\"new_string\":\"let a = 2\\nlet b = 3\"}"
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() } })
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() }, content: "edited 1 occurrence in 'src/a.blood'".clone(), is_error: false })
+    assert state.lines[0] == "> edit_file src/a.blood"
+    assert state.lines[1] == "ok edit_file · +2 -1 lines"
+    assert state.lines[2] == "  + let a = 2"
+    assert state.lines[3] == "  + let b = 3"
+    assert state.lines[4] == "  - let a = 1"
+}
+
+test "thinking deltas render as a dim italic block and close when the answer starts" {
+    let state = tui_state_new()
+    tui_apply_event(mut state, AgentEvent.ThinkingDelta { text: "first thought".clone() })
+    tui_apply_event(mut state, AgentEvent.ThinkingDelta { text: " more\nsecond line".clone() })
+    assert state.lines[0] == "✻ thinking: first thought more"
+    assert state.lines[1] == "  │ second line"
+    assert state.thinking_open
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "answer".clone() })
+    assert !state.thinking_open
+    assert state.lines[2] == "answer"
+    assert state.lines.len() == 3
+    let th = tui.Theme.dark(std.sys.ColorDepth.Truecolor)
+    let l0 = tui_line_options(state.lines[0].clone(), th)
+    assert l0.italic
+    assert l0.foreground == th.quiet.foreground
+    let l1 = tui_line_options(state.lines[1].clone(), th)
+    assert l1.italic
+    let l2 = tui_line_options("  + let a = 2".clone(), th)
+    assert l2.foreground == th.ok.foreground
+    let l3 = tui_line_options("  - let a = 1".clone(), th)
+    assert l3.foreground == th.danger.foreground
+}
+
+test "transcript follows the tail and PageUp/PageDown scroll back" {
+    let state = tui_state_new()
+    for i in 0..60 {
+        let l: str = "row-"
+        std.text.push_u64(mut l, i)
+        state.lines.push(l)
+    }
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let t0 = app.text()
+    assert t0.contains("row-59")
+    assert !t0.contains("row-0")
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_UP))
+    assert state.scroll_back == 10
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let t1 = app.text()
+    assert !t1.contains("row-59")
+    assert t1.contains("row-49")
+    for _ in 0..5 {
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_DOWN))
+    }
+    assert state.scroll_back == 0
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.text().contains("row-59")
 }

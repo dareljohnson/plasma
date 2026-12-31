@@ -272,7 +272,7 @@ priv fn responses_request_body(move req: ChatRequest) -> str {
     if !(thinking is .Off) {
         out.push(",\"reasoning\":{\"effort\":")
         out.push(json_quote(thinking.effort()))
-        out.push("}")
+        out.push(",\"summary\":\"auto\"}")
     }
     if system.len() > 0 {
         out.push(",\"instructions\":")
@@ -389,6 +389,15 @@ priv fn j_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
     }
 }
 
+/// String field of a JSON object cursor, or `""` when the field is absent or not a string.
+priv fn j_soft_str(c: std.json.Cursor, key: str) -> str {
+    let r: Result<Option<str>, std.json.Bad> = try { c.opt_str(key)? }
+    match r {
+        .Ok(.Some(v)) => v.clone(),
+        _ => "".clone(),
+    }
+}
+
 priv fn j_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
     match c.opt_u64(key)? {
         .Some(v) => v,
@@ -397,7 +406,7 @@ priv fn j_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.js
 }
 
 /// Apply the Anthropic SSE payload to `acc`. Returns a protocol error to fail with.
-priv fn anthropic_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
+priv fn anthropic_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), on_thinking: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
     let c = std.json.Cursor.new(data)
     let ty = j_str(c, "type")?
     if ty == "message_start" {
@@ -442,6 +451,7 @@ priv fn anthropic_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (),
             } else if dty == "thinking_delta" {
                 let t = j_str(dc, "thinking")?
                 if t.len() > 0 {
+                    on_thinking(t.clone())
                     acc.thinking.push(t)
                 }
             } else if dty == "signature_delta" {
@@ -480,7 +490,7 @@ priv fn anthropic_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (),
 }
 
 /// Apply one OpenAI Chat Completions SSE `data` payload to `acc`.
-priv fn openai_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
+priv fn openai_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), on_thinking: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
     if data == "[DONE]" {
         acc.done = true
         return .None
@@ -513,6 +523,14 @@ priv fn openai_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), mu
                         emitted = true
                         on_text(t)
                     }
+                }
+                let rc = j_soft_str(dc, "reasoning_content")
+                if rc.len() > 0 {
+                    on_thinking(rc)
+                }
+                let rsn = j_soft_str(dc, "reasoning")
+                if rsn.len() > 0 {
+                    on_thinking(rsn)
                 }
                 let tcs = dc.opt_field("tool_calls")?
                 if tcs is .Some(tcarr) {
@@ -556,11 +574,11 @@ priv fn openai_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), mu
     .None
 }
 
-priv fn anthropic_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), mut emitted: bool) fails { ProviderError } {
+priv fn anthropic_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), on_thinking: str -> (), mut emitted: bool) fails { ProviderError } {
     if ev.data.len() == 0 {
         return
     }
-    let res = try { anthropic_apply_event(mut acc, ev.data, on_text, mut emitted)? }
+    let res = try { anthropic_apply_event(mut acc, ev.data, on_text, on_thinking, mut emitted)? }
     match res {
         .Ok(.Some(err)) => fail err,
         .Ok(.None) => (),
@@ -568,11 +586,11 @@ priv fn anthropic_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: s
     }
 }
 
-priv fn openai_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), mut emitted: bool) fails { ProviderError } {
+priv fn openai_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), on_thinking: str -> (), mut emitted: bool) fails { ProviderError } {
     if ev.data.len() == 0 {
         return
     }
-    let res = try { openai_apply_event(mut acc, ev.data, on_text, mut emitted)? }
+    let res = try { openai_apply_event(mut acc, ev.data, on_text, on_thinking, mut emitted)? }
     match res {
         .Ok(.Some(err)) => fail err,
         .Ok(.None) => (),
@@ -582,7 +600,7 @@ priv fn openai_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str 
 
 /// Apply one OpenAI Responses API SSE payload: text deltas, completed function_call items and
 /// the final `response.completed` usage.
-priv fn responses_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
+priv fn responses_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), on_thinking: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
     if data == "[DONE]" {
         acc.done = true
         return .None
@@ -595,6 +613,11 @@ priv fn responses_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (),
             acc.text.push(delta.clone())
             emitted = true
             on_text(delta)
+        }
+    } else if ty == "response.reasoning_summary_text.delta" || ty == "response.reasoning_text.delta" {
+        let delta = j_str(c, "delta")?
+        if delta.len() > 0 {
+            on_thinking(delta)
         }
     } else if ty == "response.output_item.done" {
         let item = c.opt_field("item")?
@@ -639,11 +662,11 @@ priv fn responses_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (),
     .None
 }
 
-priv fn responses_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), mut emitted: bool) fails { ProviderError } {
+priv fn responses_handle_event(mut acc: StreamAcc, ev: http.SseEvent, on_text: str -> (), on_thinking: str -> (), mut emitted: bool) fails { ProviderError } {
     if ev.data.len() == 0 {
         return
     }
-    let res = try { responses_apply_event(mut acc, ev.data, on_text, mut emitted)? }
+    let res = try { responses_apply_event(mut acc, ev.data, on_text, on_thinking, mut emitted)? }
     match res {
         .Ok(.Some(err)) => fail err,
         .Ok(.None) => (),
@@ -820,11 +843,11 @@ priv fn provider_stream_attempt(settings: Settings, body: str, on_text: str -> (
         }
         let .Some(ev) = next else { break }
         if settings.kind is .Anthropic {
-            anthropic_handle_event(mut acc, ev, on_text, mut emitted)?
+            anthropic_handle_event(mut acc, ev, on_text, { _t => () }, mut emitted)?
         } else if settings.kind is .Responses {
-            responses_handle_event(mut acc, ev, on_text, mut emitted)?
+            responses_handle_event(mut acc, ev, on_text, { _t => () }, mut emitted)?
         } else {
-            openai_handle_event(mut acc, ev, on_text, mut emitted)?
+            openai_handle_event(mut acc, ev, on_text, { _t => () }, mut emitted)?
         }
     }
     stream_finish(acc)?
@@ -946,7 +969,7 @@ priv fn provider_read_error_body(mut stream: http.HttpStream, on_tick: () -> ())
 /// on the non-cancel HTTP reads (no `std.tasks.Tasks`), so `on_tick` stays on the calling thread and
 /// may reach the terminal host. A 100 ms idle slice hands control back for a tick; the loop keeps
 /// its own 120 s no-data limit.
-priv fn provider_stream_attempt_activity(settings: Settings, body: str, on_text: str -> (), on_tick: () -> (), mut emitted: bool) -> TurnResult
+priv fn provider_stream_attempt_activity(settings: Settings, body: str, on_text: str -> (), on_tick: () -> (), on_thinking: str -> (), mut emitted: bool) -> TurnResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
     let url = provider_messages_url(settings)
     let cleartext = url.starts_with("http://")
@@ -979,11 +1002,11 @@ priv fn provider_stream_attempt_activity(settings: Settings, body: str, on_text:
                 last_ns = std.sys.Clock.now()
                 let .Some(ev) = next else { break }
                 if settings.kind is .Anthropic {
-                    anthropic_handle_event(mut acc, ev, on_text, mut emitted)?
+                    anthropic_handle_event(mut acc, ev, on_text, on_thinking, mut emitted)?
                 } else if settings.kind is .Responses {
-                    responses_handle_event(mut acc, ev, on_text, mut emitted)?
+                    responses_handle_event(mut acc, ev, on_text, on_thinking, mut emitted)?
                 } else {
-                    openai_handle_event(mut acc, ev, on_text, mut emitted)?
+                    openai_handle_event(mut acc, ev, on_text, on_thinking, mut emitted)?
                 }
             },
             .Err(err) => {
@@ -1004,7 +1027,7 @@ priv fn provider_stream_attempt_activity(settings: Settings, body: str, on_text:
 
 /// Attempts + retries for one activity-ticked request body (no `std.tasks.Tasks`; the backoff uses
 /// `std.time.sleep`).
-priv fn provider_attempt_loop_activity(settings: Settings, req: ChatRequest, on_text: str -> (), on_tick: () -> (), with_tools: bool) -> TurnResult
+priv fn provider_attempt_loop_activity(settings: Settings, req: ChatRequest, on_text: str -> (), on_tick: () -> (), on_thinking: str -> (), with_tools: bool) -> TurnResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
     let outgoing = req.clone()
     if !with_tools {
@@ -1013,7 +1036,7 @@ priv fn provider_attempt_loop_activity(settings: Settings, req: ChatRequest, on_
     let body = provider_request_body(settings, move outgoing)
     let emitted: bool = false
     loop (attempt: u64 = 1) {
-        let res = try { provider_stream_attempt_activity(settings, body, on_text, on_tick, mut emitted)? }
+        let res = try { provider_stream_attempt_activity(settings, body, on_text, on_tick, on_thinking, mut emitted)? }
         match move res {
             .Ok(turn) => break turn,
             .Err(err) => {
@@ -1031,14 +1054,14 @@ priv fn provider_attempt_loop_activity(settings: Settings, req: ChatRequest, on_
 /// Stream one model turn for the TUI's activity-ticked path: the same retries and fallbacks as
 /// `provider_stream` (retry without tools, Responses API on the reasoning_effort conflict), without
 /// the cancel-token plumbing so it needs no `std.tasks.Tasks` and `on_tick` runs on the calling thread.
-priv fn provider_stream_activity(settings: Settings, move req: ChatRequest, on_text: str -> (), on_tick: () -> ()) -> TurnResult
+priv fn provider_stream_activity(settings: Settings, move req: ChatRequest, on_text: str -> (), on_tick: () -> (), on_thinking: str -> ()) -> TurnResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
-    let first = try { provider_attempt_loop_activity(settings.clone(), req.clone(), on_text, on_tick, true)? }
+    let first = try { provider_attempt_loop_activity(settings.clone(), req.clone(), on_text, on_tick, on_thinking, true)? }
     match move first {
         .Ok(turn) => turn,
         .Err(err) => {
             if err.status == 400 && err.message.contains("does not support tools") {
-                let retry = try { provider_attempt_loop_activity(settings, req, on_text, on_tick, false)? }
+                let retry = try { provider_attempt_loop_activity(settings, req, on_text, on_tick, on_thinking, false)? }
                 match move retry {
                     .Ok(turn) => turn,
                     .Err(e2) => fail e2,
@@ -1046,7 +1069,7 @@ priv fn provider_stream_activity(settings: Settings, move req: ChatRequest, on_t
             } else if err.status == 400 && settings.kind is .OpenAi && provider_needs_responses(err.message.clone()) {
                 let next = settings.clone()
                 next.kind = .Responses
-                let retry = try { provider_attempt_loop_activity(next, req, on_text, on_tick, true)? }
+                let retry = try { provider_attempt_loop_activity(next, req, on_text, on_tick, on_thinking, true)? }
                 match move retry {
                     .Ok(turn) => turn,
                     .Err(e2) => fail e2,
@@ -1060,13 +1083,13 @@ priv fn provider_stream_activity(settings: Settings, move req: ChatRequest, on_t
 
 /// The TUI's model stream: the scripted offline turns for `--provider fake`, else the activity-ticked
 /// HTTP stream (no `std.tasks.Tasks`, so `on_tick` may reach the terminal host).
-pub fn provider_stream_for_activity(settings: Settings, move req: ChatRequest, on_text: str -> (), on_tick: () -> ()) -> TurnResult
+pub fn provider_stream_for_activity(settings: Settings, move req: ChatRequest, on_text: str -> (), on_tick: () -> (), on_thinking: str -> ()) -> TurnResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
     if settings.kind is .Fake {
         let fake_turn = fake_demo_stream(settings.clone(), req, on_text)
         return fake_turn
     }
-    let real_turn = provider_stream_activity(settings, move req, on_text, on_tick)?
+    let real_turn = provider_stream_activity(settings, move req, on_text, on_tick, on_thinking)?
     real_turn
 }
 /// Parse a `/models` response: the ids in `data[].id`.
