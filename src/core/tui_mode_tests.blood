@@ -446,3 +446,101 @@ test "tui banner shows the Plasma wordmark and version" {
     assert app.contains("Plasma v")
     assert app.contains("██")
 }
+
+test "tui configuration view: rows, navigation and value changes" {
+    let state = tui_state_new()
+    state.modal = 3
+    state.endpoint = "openai".clone()
+    state.mode = "manual".clone()
+    let lines = tui_settings_lines(state.clone())
+    assert lines[0] == "> Endpoint: openai"
+    assert lines[1] == "  Model: (not set)"
+    assert lines[2] == "  API key: not set"
+    assert lines[3] == "  Agent mode: manual"
+    assert lines[4] == "  Close"
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    assert state.settings_index == 1
+    let _ = tui_settings_key(mut state, terminal.KEY_UP)
+    let _ = tui_settings_key(mut state, terminal.KEY_UP)
+    assert state.settings_index == 4
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    assert state.settings_index == 0
+    let ep = tui_settings_key(mut state, terminal.KEY_ENTER)
+    assert ep is .CycleEndpoint
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    assert state.settings_index == 3
+    let mc = tui_settings_key(mut state, terminal.KEY_ENTER)
+    assert mc is .CycleMode
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    assert state.settings_index == 4
+    let _ = tui_settings_key(mut state, terminal.KEY_ENTER)
+    assert state.modal == 0
+}
+
+test "tui configuration view edits model and API key, Esc closes" {
+    let state = tui_state_new()
+    state.modal = 3
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    let _ = tui_settings_key(mut state, terminal.KEY_ENTER)
+    assert state.settings_edit == 1
+    for ch in "gpt-x".chars() {
+        let _ = tui_settings_key(mut state, ch)
+    }
+    assert state.settings_buf == "gpt-x"
+    let applied = tui_settings_key(mut state, terminal.KEY_ENTER)
+    let .SetModel { value } = applied else {
+        assert false
+        return
+    }
+    assert value == "gpt-x"
+    assert state.settings_edit == 0
+    assert state.modal == 3
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    assert state.settings_index == 2
+    let _ = tui_settings_key(mut state, terminal.KEY_ENTER)
+    assert state.settings_edit == 2
+    for ch in "sk-test".chars() {
+        let _ = tui_settings_key(mut state, ch)
+    }
+    let keyed = tui_settings_key(mut state, terminal.KEY_ENTER)
+    let .SetKey { value: k } = keyed else {
+        assert false
+        return
+    }
+    assert k == "sk-test"
+    // Esc in edit cancels; Esc in the list closes the view
+    let _ = tui_settings_key(mut state, terminal.KEY_ENTER)
+    assert state.settings_edit == 2
+    let _ = tui_settings_key(mut state, 'x')
+    let _ = tui_settings_key(mut state, terminal.KEY_ESCAPE)
+    assert state.settings_edit == 0
+    assert state.modal == 3
+    let _ = tui_settings_key(mut state, terminal.KEY_ESCAPE)
+    assert state.modal == 0
+    assert tui_next_endpoint("openai".clone()) == "openrouter"
+    assert tui_next_endpoint("anthropic".clone()) == "openai"
+    assert tui_next_endpoint("custom".clone()) == "openai"
+}
+
+test "tui slash picker offers /config and the key handler routes modal 3 to the settings keys" {
+    let state = tui_state_new()
+    let _ = tui_key_step(mut state, tui_key('/'))
+    let _ = tui_key_step(mut state, tui_key('c'))
+    let _ = tui_key_step(mut state, tui_key('o'))
+    let _ = tui_key_step(mut state, tui_key('n'))
+    assert state.suggest.len() == 1
+    assert state.suggest[0].name == "/config"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_TAB))
+    assert state.input == "/config "
+    state.modal = 3
+    let step = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert step is .Idle
+    assert state.settings_index == 1
+    // Shift+Tab is not a mode cycle while the settings view is open
+    let shift_tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: 0 }
+    let st = tui_key_step(mut state, shift_tab)
+    assert st is .Idle
+    assert tui_settings_rows() == 5
+}

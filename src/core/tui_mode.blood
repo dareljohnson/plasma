@@ -13,6 +13,12 @@ pub enum TuiStep {
     Submit { text: str }
     /// Shift+Tab: cycle the agent mode (manual → auto-edits → auto → plan → manual).
     CycleMode
+    /// Configuration view: cycle to the next endpoint.
+    CycleEndpoint
+    /// Configuration view: apply a new model name.
+    SetModel { value: str }
+    /// Configuration view: set a session API key.
+    SetKey { value: str }
 }
 
 priv fn permission_mode_name(m: PermissionMode) -> str {
@@ -55,6 +61,7 @@ pub struct TuiCommand {
 pub fn tui_commands() -> Vec<TuiCommand> {
     [
         TuiCommand { name: "/help".clone(), args: "".clone(), desc: "this list".clone() },
+        TuiCommand { name: "/config".clone(), args: "".clone(), desc: "open the configuration view (endpoint, model, API key, agent mode)".clone() },
         TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "list endpoints or switch to one".clone() },
         TuiCommand { name: "/mode".clone(), args: "[manual|auto-edits|auto|plan]".clone(), desc: "show or change the agent mode".clone() },
         TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "show or change the model".clone() },
@@ -158,6 +165,10 @@ pub struct TuiState {
     pub history: Vec<str>
     pub hist_pos: i64
     pub draft: str
+    pub key_set: bool
+    pub settings_index: u64
+    pub settings_edit: u8
+    pub settings_buf: str
     pub endpoint: str
     pub model: str
     pub mode: str
@@ -203,6 +214,10 @@ pub fn tui_state_new() -> TuiState {
         history: [],
         hist_pos: -1,
         draft: "",
+        key_set: false,
+        settings_index: 0,
+        settings_edit: 0,
+        settings_buf: "",
         endpoint: "",
         model: "",
         mode: "",
@@ -289,7 +304,15 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
         v.text("${s.endpoint} | ${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
         v.text("Enter send | Tab complete | Shift+Tab mode | /help | /quit | Ctrl-C quits", .{ dim: true })
     }
-    if s.modal != 0 {
+    if s.modal == 3 {
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
+            v.text("Configuration".clone(), .{ bold: true })
+            for line in tui_settings_lines(s) {
+                v.text_untrusted(line)
+            }
+            v.text("Changes apply immediately; Model, Endpoint and API key are saved (.plasma/config.toml), a session API key is never written.".clone(), .{ dim: true })
+        }
+    } else if s.modal != 0 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
             v.text(s.modal_title.clone(), .{ bold: true })
             for line in s.modal_body {
@@ -312,6 +335,9 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             return .Quit
         }
         return .Idle
+    }
+    if s.modal == 3 {
+        return tui_settings_key(mut s, code)
     }
     if s.modal != 0 {
         return .Idle
@@ -523,6 +549,9 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .Quit => return .Some(.Quit),
             .Submit { text } => return .Some(.Submit { text }),
             .CycleMode => return .Some(.CycleMode),
+            .CycleEndpoint => return .Some(.CycleEndpoint),
+            .SetModel { value } => return .Some(.SetModel { value }),
+            .SetKey { value } => return .Some(.SetKey { value }),
         }
     }
     .Some(.Idle)
@@ -671,6 +700,195 @@ priv fn tui_turn_with(
     } })
 }
 
+/// Next endpoint in the built-in cycle used by the configuration view.
+pub fn tui_next_endpoint(current: str) -> str {
+    let names: Vec<str> = ["openai".clone(), "openrouter".clone(), "kindi".clone(), "ollama".clone(), "anthropic".clone()]
+    for i in 0..names.len() {
+        if names[i] == current {
+            let nxt = (i + 1) % names.len()
+            return names[nxt].clone()
+        }
+    }
+    "openai".clone()
+}
+
+/// Number of rows in the configuration view: Endpoint, Model, API key, Agent mode, Close.
+pub fn tui_settings_rows() -> u64 {
+    5
+}
+
+priv fn tui_settings_row(selected: u64, row: u64, label: str, value: str) -> str {
+    let out: str = if selected == row { "> " } else { "  " }
+    out.push(label.clone())
+    if value.len() > 0 {
+        out.push(": ")
+        out.push(value.clone())
+    }
+    out
+}
+
+/// Lines shown in the configuration overlay: the selectable rows and the edit/help line.
+pub fn tui_settings_lines(s: TuiState) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(tui_settings_row(s.settings_index, 0, "Endpoint", s.endpoint.clone()))
+    let model_text: str = if s.model.len() > 0 { s.model.clone() } else { "(not set)".clone() }
+    out.push(tui_settings_row(s.settings_index, 1, "Model", model_text))
+    let key_text: str = if s.key_set { "set".clone() } else { "not set".clone() }
+    out.push(tui_settings_row(s.settings_index, 2, "API key", key_text))
+    out.push(tui_settings_row(s.settings_index, 3, "Agent mode", s.mode.clone()))
+    out.push(tui_settings_row(s.settings_index, 4, "Close", "".clone()))
+    out.push("".clone())
+    if s.settings_edit == 1 {
+        let e: str = "model> "
+        e.push(s.settings_buf.clone())
+        e.push("_")
+        out.push(e)
+        out.push("Enter apply | Esc cancel".clone())
+    } else if s.settings_edit == 2 {
+        let e: str = "api key> "
+        e.push(s.settings_buf.clone())
+        e.push("_")
+        out.push(e)
+        out.push("Enter apply (session only) | Esc cancel".clone())
+    } else {
+        out.push("Up/Down select | Enter change | Esc close".clone())
+    }
+    out
+}
+
+/// Keys while the configuration view (modal 3) is open.
+pub fn tui_settings_key(mut s: TuiState, code: u32) -> TuiStep {
+    if s.settings_edit != 0 {
+        if code == terminal.KEY_ENTER {
+            let value = s.settings_buf.trim().clone()
+            let which = s.settings_edit
+            s.settings_edit = 0
+            s.settings_buf = "".clone()
+            if value.len() == 0 {
+                return .Idle
+            }
+            if which == 1 {
+                return .SetModel { value }
+            }
+            return .SetKey { value }
+        }
+        if code == terminal.KEY_ESCAPE {
+            s.settings_edit = 0
+            s.settings_buf = "".clone()
+            return .Idle
+        }
+        if code == terminal.KEY_BACKSPACE || code == 127 {
+            if s.settings_buf.len() > 0 {
+                let n = s.settings_buf.len() - 1
+                s.settings_buf = s.settings_buf[0..n].clone()
+            }
+            return .Idle
+        }
+        if code >= 32 && code < 127 {
+            let b: u8 = (code & 0x7F).to_u8()
+            let bytes: Vec<u8> = [b]
+            match try { std.text.from_utf8(bytes)? } {
+                .Ok(ch) => s.settings_buf.push(ch),
+                .Err(_) => (),
+            }
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_ESCAPE {
+        s.modal = 0
+        return .Idle
+    }
+    if code == terminal.KEY_UP {
+        if s.settings_index == 0 {
+            s.settings_index = tui_settings_rows() - 1
+        } else {
+            s.settings_index -= 1
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_DOWN {
+        s.settings_index += 1
+        if s.settings_index >= tui_settings_rows() {
+            s.settings_index = 0
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_ENTER {
+        if s.settings_index == 0 {
+            return .CycleEndpoint
+        }
+        if s.settings_index == 1 {
+            s.settings_edit = 1
+            s.settings_buf = "".clone()
+            return .Idle
+        }
+        if s.settings_index == 2 {
+            s.settings_edit = 2
+            s.settings_buf = "".clone()
+            return .Idle
+        }
+        if s.settings_index == 3 {
+            return .CycleMode
+        }
+        s.modal = 0
+        return .Idle
+    }
+    .Idle
+}
+
+/// Switch the runtime to endpoint `name`, persist it and report the result in the transcript.
+priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
+    needs { std.sys.Fs, std.sys.Env, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let env = std.sys.Env.snapshot()
+    let project_text = config_read_project(rt.settings.cwd.clone())
+    let global_text = config_read_global(env)
+    let switched: Result<Settings, ConfigError> = try { config_switch_endpoint(rt.settings.clone(), name.clone(), project_text, global_text, env)? }
+    match switched {
+        .Ok(ns) => {
+            rt.settings = ns.clone()
+            if ns.model.len() > 0 {
+                rt.model = ns.model.clone()
+            }
+            if ns.auto_model && rt.model.len() == 0 {
+                let resolved: Result<str, ProviderError> = try { provider_resolve_model(rt.settings.clone())? }
+                match resolved {
+                    .Ok(m) => {
+                        if m.len() > 0 {
+                            rt.model = m.clone()
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+            s.endpoint = ns.endpoint_name.clone()
+            s.model = rt.model.clone()
+            s.key_set = ns.api_key.is_some()
+            if !config_project_set(rt.settings.project_dir.clone(), "endpoint".clone(), json_quote(name.clone())) {
+                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            }
+            let msg: str = "endpoint: "
+            msg.push(ns.endpoint_name.clone())
+            msg.push(" (")
+            msg.push(ns.kind.name())
+            msg.push(", ")
+            msg.push(ns.base_url.clone())
+            msg.push(")")
+            s.lines.push(msg)
+            if ns.key_env.len() > 0 && ns.api_key.is_none() {
+                let km: str = "no API key in the environment: set "
+                km.push(ns.key_env.clone())
+                km.push(" or use /key <value> for this session")
+                s.lines.push(km)
+            }
+        },
+        .Err(e) => {
+            let msg: str = "endpoint: "
+            msg.push(e.message)
+            msg.push(" (try /endpoint to list)")
+            s.lines.push(msg)
+        },
+    }
+}
 /// Block a prompt while no model is configured: append the hint line and return true.
 pub fn tui_guard_model(mut s: TuiState, model: str) -> bool {
     if model.len() > 0 {
@@ -705,57 +923,17 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         }
         return
     }
+    if cmd == "/config" || cmd == "/settings" {
+        s.modal = 3
+        s.settings_index = 0
+        s.settings_edit = 0
+        s.settings_buf = "".clone()
+        return
+    }
     if cmd == "/endpoint" {
         if parts.len() >= 2 {
             let name = parts[1].trim().clone()
-            let env = std.sys.Env.snapshot()
-            let project_text = config_read_project(rt.settings.cwd.clone())
-            let global_text = config_read_global(env)
-            let switched: Result<Settings, ConfigError> = try { config_switch_endpoint(rt.settings.clone(), name.clone(), project_text, global_text, env)? }
-            match switched {
-                .Ok(ns) => {
-                    rt.settings = ns.clone()
-                    if ns.model.len() > 0 {
-                        rt.model = ns.model.clone()
-                    }
-                    if ns.auto_model && rt.model.len() == 0 {
-                        let resolved: Result<str, ProviderError> = try { provider_resolve_model(rt.settings.clone())? }
-                        match resolved {
-                            .Ok(m) => {
-                                if m.len() > 0 {
-                                    rt.model = m.clone()
-                                }
-                            },
-                            .Err(_) => (),
-                        }
-                    }
-                    s.endpoint = ns.endpoint_name.clone()
-                    s.model = rt.model.clone()
-                    if !config_project_set(rt.settings.project_dir.clone(), "endpoint".clone(), json_quote(name.clone())) {
-                        s.lines.push("warning: could not write .plasma/config.toml".clone())
-                    }
-                    let msg: str = "endpoint: "
-                    msg.push(ns.endpoint_name.clone())
-                    msg.push(" (")
-                    msg.push(ns.kind.name())
-                    msg.push(", ")
-                    msg.push(ns.base_url.clone())
-                    msg.push(")")
-                    s.lines.push(msg)
-                    if ns.key_env.len() > 0 && ns.api_key.is_none() {
-                        let km: str = "no API key in the environment: set "
-                        km.push(ns.key_env.clone())
-                        km.push(" or use /key <value> for this session")
-                        s.lines.push(km)
-                    }
-                },
-                .Err(e) => {
-                    let msg: str = "endpoint: "
-                    msg.push(e.message)
-                    msg.push(" (try /endpoint to list)")
-                    s.lines.push(msg)
-                },
-            }
+            tui_apply_endpoint(mut s, mut rt, name)
         } else {
             let env = std.sys.Env.snapshot()
             let listing: Result<str, ConfigError> = try { config_endpoints_listing(config_read_project(rt.settings.cwd.clone()), config_read_global(env))? }
@@ -778,6 +956,7 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     if cmd == "/key" {
         if parts.len() >= 2 {
             rt.settings.api_key = .Some(parts[1].clone())
+            s.key_set = true
             let msg: str = "API key set for this session only (kept in memory, never written to disk)."
             if rt.settings.key_env.len() > 0 {
                 msg.push(" To keep it, set the ")
@@ -946,6 +1125,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
     state.endpoint = rt.settings.endpoint_name.clone()
     state.model = rt.model.clone()
     state.mode = tui_mode_label(rt.settings.permission_mode)
+    state.key_set = rt.settings.api_key.is_some()
     for bl in tui_banner_lines() {
         state.lines.push(bl.clone())
     }
@@ -978,6 +1158,30 @@ pub fn tui_run(mut rt: Runtime) -> u8
                     l.push(label.clone())
                     l.push("  (Shift+Tab cycles manual, auto-edits, auto, plan; /mode saves)".clone())
                     u.state.lines.push(l)
+                } })
+            },
+            .Some(.CycleEndpoint) => {
+                let next_ep = tui_next_endpoint(rt.settings.endpoint_name.clone())
+                std.sync.Shared.with_mutex(ui, { mut u => tui_apply_endpoint(mut u.state, mut rt, next_ep.clone()) })
+            },
+            .Some(.SetModel { value }) => {
+                rt.model = value.clone()
+                let saved = config_project_set(rt.settings.project_dir.clone(), "model".clone(), json_quote(value.clone()))
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    u.state.model = value.clone()
+                    let l: str = "model: "
+                    l.push(value.clone())
+                    if !saved {
+                        l.push("  (warning: could not write .plasma/config.toml)")
+                    }
+                    u.state.lines.push(l)
+                } })
+            },
+            .Some(.SetKey { value }) => {
+                rt.settings.api_key = .Some(value.clone())
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    u.state.key_set = true
+                    u.state.lines.push("API key set for this session only (kept in memory, never written to disk).".clone())
                 } })
             },
             .Some(.Submit { text }) => {
