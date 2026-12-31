@@ -409,18 +409,25 @@ pub fn tui_tool_result_preview(call: ToolCall, content: str, is_error: bool) -> 
     if call.name == "edit_file" {
         let old = tui_tool_arg(call.arguments.clone(), "old_string")
         let new = tui_tool_arg(call.arguments.clone(), "new_string")
-        let out: str = "+"
-        std.text.push_u64(mut out, tui_line_count(new))
-        out.push(" -")
-        std.text.push_u64(mut out, tui_line_count(old))
-        out.push(" lines")
+        let added = tui_line_count(new)
+        let removed = tui_line_count(old)
+        let out: str = "added "
+        std.text.push_u64(mut out, added)
+        out.push(" ")
+        out.push(tui_plural_lines(added))
+        out.push(", removed ")
+        std.text.push_u64(mut out, removed)
+        out.push(" ")
+        out.push(tui_plural_lines(removed))
         return out
     }
     if call.name == "write_file" {
         let body = tui_tool_arg(call.arguments.clone(), "content")
-        let out: str = "+"
-        std.text.push_u64(mut out, tui_line_count(body))
-        out.push(" lines")
+        let n = tui_line_count(body)
+        let out: str = "added "
+        std.text.push_u64(mut out, n)
+        out.push(" ")
+        out.push(tui_plural_lines(n))
         return out
     }
     if call.name == "run_shell" {
@@ -457,28 +464,54 @@ pub fn tui_tool_result_preview(call: ToolCall, content: str, is_error: bool) -> 
     tui_truncate_one_line(content, 70)
 }
 
-/// Diff preview lines for an `edit_file` success: up to two `+` lines and up to two `-` lines.
+/// "line" for one, "lines" otherwise.
+priv fn tui_plural_lines(n: u64) -> str {
+    if n == 1 {
+        "line".clone()
+    } else {
+        "lines".clone()
+    }
+}
+
+/// Append a diff block to `out`: up to `cap` lines with `prefix` (`  - ` removed, `  + `
+/// added), each truncated to one line; a longer block ends with `… N more lines`.
+priv fn tui_push_diff_block(mut out: Vec<str>, lines: Vec<str>, prefix: str, cap: u64) {
+    let shown = if lines.len() < cap { lines.len() } else { cap }
+    for i in 0..shown {
+        let l: str = prefix.clone()
+        l.push(tui_truncate_one_line(lines[i].clone(), 80))
+        out.push(l)
+    }
+    if lines.len() > cap {
+        let l: str = prefix.clone()
+        l.push("… ")
+        std.text.push_u64(mut l, lines.len() - cap)
+        l.push(" more lines")
+        out.push(l)
+    }
+}
+
+/// Coloured diff lines for an `edit_file` / `write_file` success: the removed lines first
+/// (`  - `, drawn in the danger colour), then the added lines (`  + `, drawn in the ok
+/// colour), up to 40 lines per block.
 pub fn tui_tool_diff_lines(call: ToolCall, is_error: bool) -> Vec<str> {
     let out: Vec<str> = []
-    if is_error || call.name != "edit_file" {
+    if is_error {
         return out
     }
-    let new = tui_tool_arg(call.arguments.clone(), "new_string")
+    let cap: u64 = 40
+    if call.name == "write_file" {
+        let body = tui_tool_arg(call.arguments.clone(), "content")
+        tui_push_diff_block(mut out, body.lines(), "  + ".clone(), cap)
+        return out
+    }
+    if call.name != "edit_file" {
+        return out
+    }
     let old = tui_tool_arg(call.arguments.clone(), "old_string")
-    let new_lines = new.lines()
-    let old_lines = old.lines()
-    let shown_new: u64 = if new_lines.len() < 2 { new_lines.len() } else { 2 }
-    for i in 0..shown_new {
-        let l: str = "  + "
-        l.push(tui_truncate_one_line(new_lines[i].clone(), 80))
-        out.push(l)
-    }
-    let shown_old: u64 = if old_lines.len() < 2 { old_lines.len() } else { 2 }
-    for i in 0..shown_old {
-        let l: str = "  - "
-        l.push(tui_truncate_one_line(old_lines[i].clone(), 80))
-        out.push(l)
-    }
+    let new = tui_tool_arg(call.arguments.clone(), "new_string")
+    tui_push_diff_block(mut out, old.lines(), "  - ".clone(), cap)
+    tui_push_diff_block(mut out, new.lines(), "  + ".clone(), cap)
     out
 }
 

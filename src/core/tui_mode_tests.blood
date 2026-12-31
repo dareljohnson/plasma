@@ -1230,10 +1230,52 @@ test "edit_file finish lines show a diff summary and preview lines" {
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() } })
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() }, content: "edited 1 occurrence in 'src/a.blood'".clone(), is_error: false })
     assert state.lines[0] == "> edit_file src/a.blood"
-    assert state.lines[1] == "ok edit_file · +2 -1 lines"
-    assert state.lines[2] == "  + let a = 2"
-    assert state.lines[3] == "  + let b = 3"
-    assert state.lines[4] == "  - let a = 1"
+    assert state.lines[1] == "ok edit_file · added 2 lines, removed 1 line"
+    assert state.lines[2] == "  - let a = 1"
+    assert state.lines[3] == "  + let a = 2"
+    assert state.lines[4] == "  + let b = 3"
+}
+
+test "edit and write diffs show every line (removed first) and cap long blocks at 40" {
+    let state = tui_state_new()
+    let args = "{\"path\":\"src/a.blood\",\"old_string\":\"a\\nb\\nc\",\"new_string\":\"x\\ny\\nz\\nw\"}"
+    let c = ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() }
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: c.clone(), content: "ok".clone(), is_error: false })
+    assert state.lines[0] == "ok edit_file · added 4 lines, removed 3 lines"
+    assert state.lines[1] == "  - a"
+    assert state.lines[2] == "  - b"
+    assert state.lines[3] == "  - c"
+    assert state.lines[4] == "  + x"
+    assert state.lines[5] == "  + y"
+    assert state.lines[6] == "  + z"
+    assert state.lines[7] == "  + w"
+    // write_file shows its content as added lines
+    let wargs = "{\"path\":\"x.txt\",\"content\":\"one\\ntwo\"}"
+    let wc = ToolCall { id: "w".clone(), name: "write_file".clone(), arguments: wargs.clone() }
+    let s2 = tui_state_new()
+    tui_apply_event(mut s2, AgentEvent.ToolFinished { call: wc, content: "ok".clone(), is_error: false })
+    assert s2.lines[0] == "ok write_file · added 2 lines"
+    assert s2.lines[1] == "  + one"
+    assert s2.lines[2] == "  + two"
+    // more than 40 lines are capped with a "… N more lines" line
+    let esc: str = ""
+    for i in 0..45 {
+        if i > 0 {
+            esc.push("\\n")
+        }
+        std.text.push_u64(mut esc, i)
+    }
+    let args2: str = "{\"path\":\"b.txt\",\"content\":\""
+    args2.push(esc.clone())
+    args2.push("\"}")
+    let wc2 = ToolCall { id: "w2".clone(), name: "write_file".clone(), arguments: args2.clone() }
+    let s3 = tui_state_new()
+    tui_apply_event(mut s3, AgentEvent.ToolFinished { call: wc2, content: "ok".clone(), is_error: false })
+    assert s3.lines[0] == "ok write_file · added 45 lines"
+    assert s3.lines.len() == 42
+    assert s3.lines[1] == "  + 0"
+    assert s3.lines[40] == "  + 39"
+    assert s3.lines[41] == "  + … 5 more lines"
 }
 
 test "thinking deltas render as a dim italic block and close when the answer starts" {
