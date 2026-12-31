@@ -40,6 +40,9 @@ Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 
 Per-user installers verify the archive's SHA-256 fail-closed and set the OS environment
 (`PLASMA_HOME`, `PATH`; Windows User env + `WM_SETTINGCHANGE`; Unix rc block `# >>> plasma >>>`).
+On Windows the installer also creates a per-user **Start Menu shortcut “Plasma”** (target:
+`<Root>\bin\plasma.exe`, icon: `plasma.ico` shipped in the archive) so Plasma can be started
+from the Start menu / Windows search; re-running the installer replaces the shortcut.
 
 ```powershell
 # Windows 11 x64 (PowerShell)
