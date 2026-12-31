@@ -812,6 +812,7 @@ test "tui /clear starts a new session and clears the screen" {
         assert !all.contains("old output")
         assert !all.contains("you> hello")
         assert all.contains("Plasma v")
+        assert all.contains("warning: Plasma is alpha software")
         assert all.contains("Type a message below")
         let dir = join_path(join_path(ws.clone(), ".plasma".clone()), "sessions".clone())
         let new_rel: str = rt.session_id.clone()

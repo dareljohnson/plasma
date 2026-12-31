@@ -2013,6 +2013,8 @@ priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) {
     for bl in tui_banner_lines() {
         s.lines.push(bl.clone())
     }
+    // Alpha notice under the banner: `warning: ` lines are drawn in the warn colour.
+    s.lines.push("warning: Plasma is alpha software — use with caution; features and behaviour may change or break between releases.".clone())
     s.lines.push("Type a message below, / for slash commands, /help for all commands, /quit to exit (Shift+Tab cycles the agent mode)".clone())
     if rt.model.len() == 0 {
         s.lines.push("No model configured yet: use /endpoint <name> and /model <name>, and /key <api key> when the key is not in the environment.".clone())
