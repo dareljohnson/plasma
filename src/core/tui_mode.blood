@@ -562,7 +562,7 @@ priv fn tui_push_diff_block(mut out: Vec<str>, lines: Vec<str>, prefix: str, cap
     let shown = if lines.len() < cap { lines.len() } else { cap }
     for i in 0..shown {
         let l: str = prefix.clone()
-        l.push(tui_truncate_one_line(lines[i].clone(), 80))
+        l.push(tui_code_clip(lines[i].clone(), 80))
         out.push(l)
     }
     if lines.len() > cap {
@@ -634,25 +634,164 @@ priv fn tui_count_newlines(s: str) -> u64 {
     n
 }
 
-/// One dim numbered context line of the numbered diff: `    1483  text`.
-priv fn tui_context_line(no: u64, text: str) -> str {
+/// Display-column budget for one numbered diff code line (#139): longer source lines wrap
+/// onto continuation rows instead of being cut with `…` (like Prettier's print width).
+pub fn tui_code_width() -> u64 {
+    90
+}
+
+/// Flatten one line of source code for the transcript: tabs become two spaces (Prettier's
+/// default tab width) and CR/LF are dropped. Leading indentation is kept — code printed on
+/// screen must look the way it was written (#139).
+pub fn tui_code_flatten(s: str) -> str {
+    let flat: str = ""
+    for c in s.chars() {
+        if c == '\t' {
+            flat.push("  ")
+        } else if c != '\r' && c != '\n' {
+            std.text.push_char(mut flat, c)
+        }
+    }
+    flat
+}
+
+priv fn tui_chars_range(cs: Vec<std.text.Char>, from: u64, to: u64) -> str {
+    let s: str = ""
+    for i in from..to {
+        std.text.push_char(mut s, cs[i])
+    }
+    s
+}
+
+/// Wrap one code line to `width` display columns: leading indentation is kept, trailing
+/// whitespace dropped, the line breaks at the last space that fits so comments and words stay
+/// whole, and an over-long token is split hard. Always returns at least one chunk.
+pub fn tui_wrap_code(text: str, width: u64) -> Vec<str> {
+    let flat = tui_code_flatten(text.clone())
+    let end_trim = flat.len()
+    while end_trim > 0 && flat.byte(end_trim - 1) == 32 {
+        end_trim -= 1
+    }
+    let line: str = flat[0..end_trim].clone()
+    let cs: Vec<std.text.Char> = []
+    for c in line.chars() {
+        cs.push(c)
+    }
+    let out: Vec<str> = []
+    if cs.len() == 0 {
+        out.push("".clone())
+        return out
+    }
+    let w_max: u64 = if width < 8 { 8 } else { width }
+    let start: u64 = 0
+    while start < cs.len() {
+        let w: u64 = 0
+        let end = start
+        while end < cs.len() {
+            let cw = ui.tokens.scalar_width(cs[end])
+            if w + cw > w_max && end > start {
+                break
+            }
+            w += cw
+            end += 1
+        }
+        if end >= cs.len() {
+            out.push(tui_chars_range(cs, start, cs.len()))
+            break
+        }
+        // Prefer the last space that fits; an over-long token is split at the width.
+        let brk = end
+        let k = end
+        while k > start + 1 {
+            if cs[k - 1] == ' ' {
+                brk = k - 1
+                break
+            }
+            k -= 1
+        }
+        let chunk_end = brk
+        while chunk_end > start && cs[chunk_end - 1] == ' ' {
+            chunk_end -= 1
+        }
+        out.push(tui_chars_range(cs, start, chunk_end))
+        // Skip the spaces at the break so the continuation starts with content.
+        let next = brk
+        while next < cs.len() && cs[next] == ' ' {
+            next += 1
+        }
+        if next >= cs.len() {
+            break
+        }
+        start = next
+    }
+    out
+}
+
+/// One code line flattened (indentation kept, tabs as two spaces, trailing spaces dropped) and
+/// clipped to `max` display columns with `…` when it is longer.
+pub fn tui_code_clip(s: str, max: u64) -> str {
+    let flat = tui_code_flatten(s.clone())
+    let end_trim = flat.len()
+    while end_trim > 0 && flat.byte(end_trim - 1) == 32 {
+        end_trim -= 1
+    }
+    let line: str = flat[0..end_trim].clone()
+    if tui_md_width(line.clone()) <= max {
+        return line
+    }
+    let out: str = ""
+    let w: u64 = 0
+    let budget: u64 = if max > 1 { max - 1 } else { max }
+    for c in line.chars() {
+        let cw = ui.tokens.scalar_width(c)
+        if w + cw > budget {
+            break
+        }
+        w += cw
+        std.text.push_char(mut out, c)
+    }
+    out.push("…")
+    out
+}
+
+/// One dim numbered context line of the numbered diff: `    1483  text`. Indentation is kept;
+/// a line longer than `max` columns is clipped with `…`.
+priv fn tui_context_line(no: u64, text: str, max: u64) -> str {
     let l: str = "    "
     std.text.push_u64(mut l, no)
     l.push("  ")
-    l.push(tui_truncate_one_line(text.clone(), 90))
+    l.push(tui_code_clip(text.clone(), max))
     l
 }
 
 /// Append a numbered diff block: `prefix` (`  - ` removed / `  + ` added) + line number + two
-/// spaces + text, numbered from `first_no`, capped at `cap` lines with a `… N more lines` tail.
+/// spaces + the code line, numbered from `first_no`, capped at `cap` lines with a `… N more
+/// lines` tail. Code keeps its indentation and wraps at `tui_code_width()` display columns
+/// (#139); a continuation row keeps `prefix` and a blank gutter of the same width so the
+/// wrapped code lines up under the first row.
 priv fn tui_push_numbered_lines(mut out: Vec<str>, lines: Vec<str>, prefix: str, first_no: u64, cap: u64) {
     let shown = if lines.len() < cap { lines.len() } else { cap }
     for i in 0..shown {
-        let l: str = prefix.clone()
-        std.text.push_u64(mut l, first_no + i)
-        l.push("  ")
-        l.push(tui_truncate_one_line(lines[i].clone(), 90))
-        out.push(l)
+        let chunks = tui_wrap_code(lines[i].clone(), tui_code_width())
+        let no_text: str = ""
+        std.text.push_u64(mut no_text, first_no + i)
+        let gutter: str = prefix.clone()
+        for _ in 0..no_text.len() + 2 {
+            gutter.push(" ")
+        }
+        for k in 0..chunks.len() {
+            if k == 0 {
+                let l: str = prefix.clone()
+                std.text.push_u64(mut l, first_no + i)
+                l.push("  ")
+                l.push(chunks[k].clone())
+                out.push(l)
+            } else {
+                let l: str = gutter.clone()
+                l.push(chunks[k].clone())
+                out.push(l)
+            }
+        }
     }
     if lines.len() > cap {
         let l: str = prefix.clone()
@@ -705,7 +844,7 @@ pub fn tui_numbered_diff(workspace: str, call: ToolCall) -> Option<Vec<str>> nee
     let start_ctx = if k0 > ctx { k0 - ctx } else { 0 }
     let i: u64 = start_ctx
     while i < k0 && i < file_lines.len() {
-        out.push(tui_context_line(i + 1, file_lines[i].clone()))
+        out.push(tui_context_line(i + 1, file_lines[i].clone(), tui_code_width()))
         i += 1
     }
     tui_push_numbered_lines(mut out, old_lines.clone(), "  - ".clone(), line_no, cap)
@@ -713,7 +852,7 @@ pub fn tui_numbered_diff(workspace: str, call: ToolCall) -> Option<Vec<str>> nee
     let after_start = k0 + added_len
     let j: u64 = 0
     while j < ctx && after_start + j < file_lines.len() {
-        out.push(tui_context_line(after_start + j + 1, file_lines[after_start + j].clone()))
+        out.push(tui_context_line(after_start + j + 1, file_lines[after_start + j].clone(), tui_code_width()))
         j += 1
     }
     .Some(out)

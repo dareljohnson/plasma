@@ -1633,3 +1633,97 @@ test "a pending numbered diff from the emit bridge replaces the plain diff in To
     assert s.lines[4] == "  + 2  gamma"
     assert s.pending_diff.len() == 0
 }
+
+test "tui wrap code keeps indentation, turns tabs into two spaces and wraps long lines" {
+    // short line: one chunk, indentation untouched, trailing spaces dropped
+    let one = tui_wrap_code("    let x = 1   ".clone(), 90)
+    assert one.len() == 1
+    assert one[0] == "    let x = 1"
+    // tabs become two spaces (Prettier's default tab width)
+    let tab = tui_wrap_code("\tif x {".clone(), 90)
+    assert tab.len() == 1
+    assert tab[0] == "  if x {"
+    // a long comment wraps at the last space that fits, the continuation has no leading space
+    let long = "    /// <summary>Returns the matching label, or an empty string if the rule does not apply.</summary>"
+    let chunks = tui_wrap_code(long.clone(), 90)
+    assert chunks.len() == 2
+    assert chunks[0] == "    /// <summary>Returns the matching label, or an empty string if the rule does not"
+    assert chunks[1] == "apply.</summary>"
+    // an over-long token is split hard at the width
+    let token: str = ""
+    for _ in 0..95 {
+        token.push("x")
+    }
+    let hard = tui_wrap_code(token.clone(), 90)
+    assert hard.len() == 2
+    assert hard[0].len() == 90
+    assert hard[1].len() == 5
+    // empty line: one empty chunk
+    let empty = tui_wrap_code("".clone(), 90)
+    assert empty.len() == 1
+    assert empty[0] == ""
+    // clip keeps indentation and only adds the ellipsis past the width
+    assert tui_code_clip("    short".clone(), 90) == "    short"
+    assert tui_code_clip("    abcdef".clone(), 8) == "    abc…"
+}
+
+test "numbered write_file preview keeps code indentation and wraps a long line under the gutter" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_pretty")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let body: str = "namespace FizzBuzz;\npublic interface IFizzBuzzRule\n{\n    /// <summary>Returns the matching label, or an empty string if the rule does not apply.</summary>\n    string Evaluate(int number);\n}"
+        let path: str = join_path(ws.clone(), "IFizzBuzzRule.cs".clone())
+        let file: str = body.clone()
+        file.push("\n")
+        let _ = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(file.clone()))? }
+        // the tool call arguments carry the content JSON-escaped (newlines as \n)
+        let escaped = body.clone().replace("\n", "\\n")
+        let args: str = "{\"path\":\"IFizzBuzzRule.cs\",\"content\":\""
+        args.push(escaped)
+        args.push("\"}")
+        let call = ToolCall { id: "w".clone(), name: "write_file".clone(), arguments: args.clone() }
+        match tui_numbered_diff(ws.clone(), call) {
+            .Some(lines) => {
+                // 6 source lines, line 4 wraps into two rows (gutter aligned under the text column)
+                assert lines.len() == 7
+                assert lines[0] == "  + 1  namespace FizzBuzz;"
+                assert lines[1] == "  + 2  public interface IFizzBuzzRule"
+                assert lines[2] == "  + 3  {"
+                assert lines[3] == "  + 4      /// <summary>Returns the matching label, or an empty string if the rule does not"
+                assert lines[4] == "  +    apply.</summary>"
+                assert lines[5] == "  + 5      string Evaluate(int number);"
+                assert lines[6] == "  + 6  }"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "edit diff context lines keep their indentation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_pretty2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        // the workspace file holds the post-edit content, as edit_file leaves it
+        let content: str = "class A\n{\n    int x = 10;\n    int y = 2;\n    int z = 3;\n}\n"
+        let path: str = join_path(ws.clone(), "a.cs".clone())
+        let _ = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(content.clone()))? }
+        let args = "{\"path\":\"a.cs\",\"old_string\":\"    int x = 1;\",\"new_string\":\"    int x = 10;\"}"
+        let call = ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() }
+        match tui_numbered_diff(ws.clone(), call) {
+            .Some(lines) => {
+                // 2 context lines before, removed then added at line 3, 3 context lines after
+                assert lines.len() == 7
+                assert lines[0] == "    1  class A"
+                assert lines[1] == "    2  {"
+                assert lines[2] == "  - 3      int x = 1;"
+                assert lines[3] == "  + 3      int x = 10;"
+                assert lines[4] == "    4      int y = 2;"
+                assert lines[5] == "    5      int z = 3;"
+                assert lines[6] == "    6  }"
+            },
+            .None => assert false,
+        }
+    }
+}
