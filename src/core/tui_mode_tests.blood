@@ -146,3 +146,53 @@ test "tui applies streamed engine events to the transcript" {
     assert state.lines[3] == "ok read_file"
     assert state.lines[4] == "done"
 }
+
+priv fn rt38_settings(ws: str) -> Settings {
+    let project_dir = join_path(ws.clone(), ".plasma".clone())
+    Settings {
+        endpoint_name: "openai".clone(),
+        kind: .OpenAi,
+        base_url: "https://api.openai.com/v1".clone(),
+        key_env: "OPENAI_API_KEY".clone(),
+        api_key: .Some("k".clone()),
+        model: "".clone(),
+        auto_model: false,
+        permission_mode: .Ask,
+        max_turns: 10,
+        context_window: 128_000,
+        output_format: .Text,
+        cwd: ws.clone(),
+        print: .None,
+        resume: .None,
+        command: [],
+        project_dir: project_dir.clone(),
+        global_dir: ".plasma-global".clone(),
+    }
+}
+
+test "lenient interactive runtime starts without a model; strict runtime fails" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_rt38")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let settings = rt38_settings(ws)
+        let strict: Result<Runtime, ProviderError> = try { runtime_new(settings.clone())? }
+        assert strict.is_err()
+        let lenient: Result<Runtime, ProviderError> = try { runtime_new_lenient(settings.clone())? }
+        let .Ok(rt) = lenient else {
+            assert false
+            return
+        }
+        assert rt.model == ""
+        assert rt.settings.endpoint_name == "openai"
+    }
+}
+
+test "tui blocks a prompt until a model is configured" {
+    let state = tui_state_new()
+    assert tui_guard_model(mut state, "".clone())
+    assert state.lines.len() == 1
+    assert state.lines[0].contains("No model configured")
+    assert !tui_guard_model(mut state, "gpt-x".clone())
+    assert state.lines.len() == 1
+}
