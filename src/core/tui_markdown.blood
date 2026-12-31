@@ -264,6 +264,50 @@ pub fn tui_md_inline_spans(mut v: tui.View<TuiMsg>, text: str, th: tui.Theme, he
     }
 }
 
+/// Plain text that `tui_md_inline_spans` draws for `text`: the same `**bold**`, `*italic*`,
+/// `` `code` `` and `\(math\)` / `\[math\]` markers are dropped. Table cells are measured
+/// with this so their padding matches what is rendered (#139).
+pub fn tui_md_inline_plain(text: str) -> str {
+    let out: str = ""
+    let cs: Vec<std.text.Char> = []
+    for c in text.chars() {
+        cs.push(c)
+    }
+    let code: bool = false
+    let math: bool = false
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        let next: std.text.Char = if i + 1 < cs.len() { cs[i + 1] } else { std.text.Char(0) }
+        if c == '*' && next == '*' {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            code = !code
+            i += 1
+            continue
+        }
+        if c == '\\' && (next == '(' || next == '[') {
+            math = true
+            i += 2
+            continue
+        }
+        if c == '\\' && math && (next == ')' || next == ']') {
+            math = false
+            i += 2
+            continue
+        }
+        if c == '*' && !code && !math {
+            i += 1
+            continue
+        }
+        std.text.push_char(mut out, c)
+        i += 1
+    }
+    out
+}
+
 /// Draw one fenced-code line with light syntax colouring: keywords (accent, bold),
 /// strings (ok), comments (quiet, italic), numbers (warn), everything else plain. Unknown
 /// languages draw the raw code line.
@@ -542,7 +586,8 @@ pub fn tui_draw_md_table(mut v: tui.View<TuiMsg>, lines: Vec<str>, start: u64, c
                 continue
             }
             if c < rows[r].len() {
-                let cw = tui_md_width(rows[r][c].clone())
+                // width of the rendered cell (inline markdown markers dropped, #139)
+                let cw = tui_md_width(tui_md_inline_plain(rows[r][c].clone()))
                 if cw > w {
                     w = cw
                 }
@@ -572,7 +617,7 @@ pub fn tui_draw_md_table(mut v: tui.View<TuiMsg>, lines: Vec<str>, start: u64, c
             tui_md_span(mut v, "│ ".clone(), tui.Style { foreground: th.faint.foreground })
             for c in 0..ncols {
                 let cell: str = if c < cells.len() { cells[c].clone() } else { "".clone() }
-                let cw = tui_md_width(cell.clone())
+                let cw = tui_md_width(tui_md_inline_plain(cell.clone()))
                 let pad = widths[c].saturating_sub(cw)
                 let al = aligns[c]
                 let left_pad: u64 = if al == 1 {

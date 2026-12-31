@@ -149,3 +149,47 @@ test "tui markdown colours the inline spans, headings and code keywords" {
     assert ansi.contains("\x1b[")
     assert ansi.len() > app.text().len()
 }
+
+test "inline markdown markers are dropped for table cell widths so the box sides stay aligned" {
+    // plain text the inline renderer draws
+    assert tui_md_inline_plain("**alpha** and `ok` and *it*".clone()) == "alpha and ok and it"
+    assert tui_md_inline_plain("\\(x = 8\\)".clone()) == "x = 8"
+    assert tui_md_inline_plain("plain".clone()) == "plain"
+    // cells with bold / code / italic markup keep every row as wide as the borders
+    let state = tui_state_new()
+    state.lines.push("| Name | Status |".clone())
+    state.lines.push("|---|---|".clone())
+    state.lines.push("| **alpha** | `ok` |".clone())
+    state.lines.push("| beta | *fail* |".clone())
+    let app = tui.TestApp.new<TuiMsg>(100, 30)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let text = app.text()
+    assert text.contains("┌───────┬────────┐")
+    assert text.contains("│ Name  │ Status │")
+    assert text.contains("│ alpha │ ok     │")
+    assert text.contains("│ beta  │ fail   │")
+    assert text.contains("└───────┴────────┘")
+    // the rendered rows carry no markdown markers
+    assert !text.contains("**alpha**")
+    assert !text.contains("`ok`")
+    // every table row (borders and cells) has the same display width
+    let lines = text.split("\n")
+    let width: i64 = -1
+    let checked: u64 = 0
+    for line in lines {
+        // only the table's own rows (the prompt box also draws │ borders, much wider)
+        let is_table = line.contains("┬") || line.contains("┼") || line.contains("┴") || line.contains("Name") || line.contains("alpha") || line.contains("beta")
+        if is_table {
+            let w = tui_md_width(line.trim().clone()).to_i64()
+            if width < 0 {
+                width = w
+            } else {
+                assert w == width
+            }
+            checked += 1
+        }
+    }
+    // top border, header, rule, two body rows, bottom border
+    assert checked == 6
+    assert width > 0
+}
