@@ -16,7 +16,7 @@ priv fn tool_web_fetch(workspace: str, args: str) -> ToolOutcome
         let cleartext = current.starts_with("http://")
         let req0 = http.ClientRequest.get(current)
             .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 })
-        let req = match try { req0.with_header("user-agent", "plasma/0.2.21")? } {
+        let req = match try { req0.with_header("user-agent", "plasma/0.2.22")? } {
             .Ok(r) => r,
             .Err(e) => {
                 let _ = e
