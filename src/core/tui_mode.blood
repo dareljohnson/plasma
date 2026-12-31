@@ -172,6 +172,9 @@ pub struct TuiState {
     pub input: str
     pub busy: bool
     pub streaming: bool
+    pub thinking_open: bool
+    /// Rows scrolled up from the transcript tail (0 = follow the tail as new output arrives).
+    pub scroll_back: u64
     pub modal: u8
     pub modal_title: str
     pub modal_body: Vec<str>
@@ -235,6 +238,8 @@ pub fn tui_state_new() -> TuiState {
         input: "",
         busy: false,
         streaming: false,
+        thinking_open: false,
+        scroll_back: 0,
         modal: 0,
         modal_title: "",
         modal_body: [],
@@ -286,31 +291,218 @@ priv fn tui_append_delta(mut s: TuiState, text: str) {
     }
 }
 
+/// String field `key` of the JSON object in `args`, or "" when it is missing or not a string.
+priv fn tui_tool_arg(args: str, key: str) -> str {
+    let c = std.json.Cursor.new(args)
+    let r: Result<Option<str>, std.json.Bad> = try { c.opt_str(key)? }
+    match r {
+        .Ok(.Some(v)) => v.clone(),
+        _ => "".clone(),
+    }
+}
+
+/// Single-line, length-capped text for transcript previews (newlines and tabs become spaces).
+pub fn tui_truncate_one_line(s: str, max: u64) -> str {
+    let flat: str = s.trim().replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if flat.len() <= max {
+        return flat
+    }
+    let end = flat.floor_char_boundary(max)
+    let out: str = flat[0..end].clone()
+    out.push("…")
+    out
+}
+
+/// Main argument of a tool call as a short one-line string: the path for file tools, the command
+/// for run_shell, the pattern for glob/grep, the url for web_fetch, the raw arguments otherwise.
+pub fn tui_tool_main_arg(name: str, args: str) -> str {
+    if name == "read_file" || name == "write_file" || name == "edit_file" {
+        return tui_tool_arg(args, "path")
+    }
+    if name == "run_shell" {
+        return tui_tool_arg(args, "command")
+    }
+    if name == "glob" || name == "grep" {
+        return tui_tool_arg(args, "pattern")
+    }
+    if name == "web_fetch" {
+        return tui_tool_arg(args, "url")
+    }
+    if name == "ask_user_question" {
+        return tui_tool_arg(args, "question")
+    }
+    if name == "skill" {
+        return tui_tool_arg(args, "name")
+    }
+    if name == "task" {
+        return tui_tool_arg(args, "description")
+    }
+    if name == "memory" {
+        return tui_tool_arg(args, "action")
+    }
+    let raw = args.trim()
+    if raw == "{}" || raw == "null" {
+        return "".clone()
+    }
+    raw.clone()
+}
+
+/// Transcript title for a tool call: `name` or `name <main argument>` (one line, capped at 80).
+pub fn tui_tool_title(call: ToolCall) -> str {
+    let main = tui_tool_main_arg(call.name.clone(), call.arguments.clone())
+    if main.len() == 0 {
+        return call.name.clone()
+    }
+    let out: str = call.name.clone()
+    out.push(" ")
+    out.push(tui_truncate_one_line(main, 80))
+    out
+}
+
+/// Line count of `s` (0 for an empty string).
+priv fn tui_line_count(s: str) -> u64 {
+    let t = s.trim()
+    if t.len() == 0 {
+        return 0
+    }
+    t.lines().len()
+}
+
+/// Short result summary shown after `ok name` / `x name` on a tool finish line.
+pub fn tui_tool_result_preview(call: ToolCall, content: str, is_error: bool) -> str {
+    if is_error {
+        return tui_truncate_one_line(content, 70)
+    }
+    if call.name == "edit_file" {
+        let old = tui_tool_arg(call.arguments.clone(), "old_string")
+        let new = tui_tool_arg(call.arguments.clone(), "new_string")
+        let out: str = "+"
+        std.text.push_u64(mut out, tui_line_count(new))
+        out.push(" -")
+        std.text.push_u64(mut out, tui_line_count(old))
+        out.push(" lines")
+        return out
+    }
+    if call.name == "write_file" {
+        let body = tui_tool_arg(call.arguments.clone(), "content")
+        let out: str = "+"
+        std.text.push_u64(mut out, tui_line_count(body))
+        out.push(" lines")
+        return out
+    }
+    if call.name == "run_shell" {
+        let lines = content.lines()
+        if lines.len() == 0 {
+            return "".clone()
+        }
+        let st = tui_truncate_one_line(lines[0].clone(), 40)
+        if lines.len() <= 1 {
+            return st
+        }
+        let out: str = st
+        out.push(" · ")
+        std.text.push_u64(mut out, lines.len() - 1)
+        out.push(" lines")
+        return out
+    }
+    if call.name == "read_file" {
+        let out: str = ""
+        std.text.push_u64(mut out, tui_line_count(content))
+        out.push(" lines")
+        return out
+    }
+    if call.name == "glob" || call.name == "grep" {
+        let n = tui_line_count(content)
+        if n == 0 {
+            return "no matches".clone()
+        }
+        let out: str = ""
+        std.text.push_u64(mut out, n)
+        out.push(" lines")
+        return out
+    }
+    tui_truncate_one_line(content, 70)
+}
+
+/// Diff preview lines for an `edit_file` success: up to two `+` lines and up to two `-` lines.
+pub fn tui_tool_diff_lines(call: ToolCall, is_error: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_error || call.name != "edit_file" {
+        return out
+    }
+    let new = tui_tool_arg(call.arguments.clone(), "new_string")
+    let old = tui_tool_arg(call.arguments.clone(), "old_string")
+    let new_lines = new.lines()
+    let old_lines = old.lines()
+    let shown_new: u64 = if new_lines.len() < 2 { new_lines.len() } else { 2 }
+    for i in 0..shown_new {
+        let l: str = "  + "
+        l.push(tui_truncate_one_line(new_lines[i].clone(), 80))
+        out.push(l)
+    }
+    let shown_old: u64 = if old_lines.len() < 2 { old_lines.len() } else { 2 }
+    for i in 0..shown_old {
+        let l: str = "  - "
+        l.push(tui_truncate_one_line(old_lines[i].clone(), 80))
+        out.push(l)
+    }
+    out
+}
+
 /// Apply one engine event to the transcript state.
 pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
     match ev.clone() {
         .TextDelta { text } => {
             let n = text.len()
+            s.thinking_open = false
             tui_append_delta(mut s, text)
             s.activity_stream_chars += n
             if s.activity_verb == "Thinking" {
                 s.activity_verb = "Writing".clone()
             }
         },
+        .ThinkingDelta { text } => {
+            if text.len() == 0 {
+                return
+            }
+            if !s.thinking_open {
+                s.streaming = false
+                s.lines.push("✻ thinking: ".clone())
+                s.thinking_open = true
+            }
+            let parts = text.split("\n")
+            for i in 0..parts.len() {
+                if i > 0 {
+                    s.lines.push("  │ ".clone())
+                }
+                let last = s.lines.len() - 1
+                s.lines[last].push(parts[i].clone())
+            }
+        },
         .ToolStarted { call } => {
             s.streaming = false
+            s.thinking_open = false
             let l: str = "> "
-            l.push(call.name.clone())
+            l.push(tui_tool_title(call.clone()))
             s.lines.push(l)
             let v: str = "Running "
             v.push(call.name.clone())
             s.activity_verb = v
         },
-        .ToolFinished { call, is_error, .. } => {
+        .ToolFinished { call, content, is_error } => {
             s.streaming = false
+            s.thinking_open = false
             let l: str = if is_error { "x ".clone() } else { "ok ".clone() }
-            l.push(call.name)
+            l.push(call.name.clone())
+            let prev = tui_tool_result_preview(call.clone(), content.clone(), is_error)
+            if prev.len() > 0 {
+                l.push(" · ")
+                l.push(prev)
+            }
             s.lines.push(l)
+            for extra in tui_tool_diff_lines(call.clone(), is_error) {
+                s.lines.push(extra.clone())
+            }
             if s.activity_verb.len() > 0 {
                 s.activity_verb = "Thinking".clone()
             }
@@ -328,6 +520,15 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
 pub fn tui_line_options(line: str, th: tui.Theme) -> tui.TextOptions {
     if line.starts_with("█") || line.starts_with("╚") {
         return tui.TextOptions { foreground: th.accent.foreground, bold: true }
+    }
+    if line.starts_with("✻ thinking: ") || line.starts_with("  │ ") {
+        return tui.TextOptions { foreground: th.quiet.foreground, italic: true }
+    }
+    if line.starts_with("  + ") {
+        return tui.TextOptions { foreground: th.ok.foreground }
+    }
+    if line.starts_with("  - ") {
+        return tui.TextOptions { foreground: th.danger.foreground }
     }
     if line.starts_with("  Plasma v") {
         return tui.TextOptions { foreground: th.quiet.foreground }
@@ -575,8 +776,33 @@ priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) needs { st
 pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
     let prompt_border: ui.tokens.PackedColor = if s.busy { th.warn.foreground } else { th.border_focus }
+    let rows_total = v.height().to_u64()
+    let sugg_rows: u64 = if s.suggest.len() > 0 {
+        let sn = s.suggest.len()
+        let sst: u64 = if s.suggest_index >= 8 { s.suggest_index - 7 } else { 0 }
+        let sen: u64 = if sst + 8 < sn { sst + 8 } else { sn }
+        sen - sst
+    } else {
+        0
+    }
+    let act_rows: u64 = if tui_activity_line(s).len() > 0 {
+        1
+    } else {
+        0
+    }
+    // Chrome rows: root padding (2) + prompt box (3) + status (1) + hint (1) = 7. The transcript
+    // shows its tail and advances as new thinking, tool lines and replies arrive; PageUp/PageDown
+    // scroll back (scroll_back rows above the tail).
+    let visible = rows_total.saturating_sub(7 + sugg_rows + act_rows)
+    let tail_lines = s.lines.len().saturating_sub(visible)
+    let offset_lines = tail_lines.saturating_sub(s.scroll_back)
+    let tail_offset: u32 = if offset_lines > 4_294_967_295 {
+        4_294_967_295
+    } else {
+        offset_lines.to_u32()
+    }
     v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1) }) { mut v =>
-        v.scroll("transcript", tui.Scroll { width: .Fill, height: .Fill }) { mut v =>
+        v.scroll("transcript", tui.Scroll { width: .Fill, height: .Fill, offset_y: tail_offset }) { mut v =>
             for line in s.lines {
                 v.text_untrusted(line, tui_line_options(line, th))
             }
@@ -738,6 +964,14 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             s.suggest_index = 0
             s.hist_pos = -1
         }
+        return .Idle
+    }
+    if code == terminal.KEY_PAGE_UP {
+        s.scroll_back += 10
+        return .Idle
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        s.scroll_back = s.scroll_back.saturating_sub(10)
         return .Idle
     }
     if code == terminal.KEY_ESCAPE {
@@ -2001,9 +2235,10 @@ pub fn tui_run(mut rt: Runtime) -> u8
                             l.push("you> ")
                             l.push(text.clone())
                             u.state.lines.push(l)
+                            u.state.scroll_back = 0
                         } })
                         let settings = rt.settings.clone()
-                        tui_turn_with(ui, mut rt, text.clone(), { req, on_text => try { provider_stream_for_activity(settings, req.clone(), on_text, { => tui_activity_tick(ui) })? } })
+                        tui_turn_with(ui, mut rt, text.clone(), { req, on_text => try { provider_stream_for_activity(settings, req.clone(), on_text, { => tui_activity_tick(ui) }, { t => tui_emit_event(ui, AgentEvent.ThinkingDelta { text: t.clone() }) })? } })
                     }
                 }
             },
