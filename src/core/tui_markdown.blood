@@ -57,6 +57,11 @@ pub fn tui_is_markdown_line(line: str) -> bool {
     if line.starts_with("✻ thinking: ") || line.starts_with("  │ ") || line.starts_with("  + ") || line.starts_with("  - ") {
         return false
     }
+    // #136 agentic preview lines: "● Update(path)" headings, "  L Added…" summaries and
+    // numbered diff context lines ("    12  text").
+    if line.starts_with("● ") || line.starts_with("  L ") || tui_is_diff_context_line(line) {
+        return false
+    }
     if line.starts_with("[image #") {
         return false
     }
@@ -553,22 +558,12 @@ pub fn tui_draw_md_table(mut v: tui.View<TuiMsg>, lines: Vec<str>, start: u64, c
             aligns.push(0)
         }
     }
+    // Boxed table (#136): a top border above the header and a bottom border after the last row.
+    v.text(tui_md_table_rule(widths.clone(), "┌".clone(), "┬".clone(), "┐".clone()), .{ foreground: th.faint.foreground })
     for r in 0..rows.len() {
         if r == 1 {
             // The delimiter row becomes a box rule under the header.
-            let rule: str = "├".clone()
-            for c in 0..ncols {
-                let dash_n = widths[c] + 2
-                for _ in 0..dash_n {
-                    rule.push("─".clone())
-                }
-                if c + 1 < ncols {
-                    rule.push("┼".clone())
-                } else {
-                    rule.push("┤".clone())
-                }
-            }
-            v.text(rule, .{ foreground: th.faint.foreground })
+            v.text(tui_md_table_rule(widths.clone(), "├".clone(), "┼".clone(), "┤".clone()), .{ foreground: th.faint.foreground })
             continue
         }
         let header: bool = r == 0
@@ -603,6 +598,26 @@ pub fn tui_draw_md_table(mut v: tui.View<TuiMsg>, lines: Vec<str>, start: u64, c
             }
         }
     }
+    v.text(tui_md_table_rule(widths.clone(), "└".clone(), "┴".clone(), "┘".clone()), .{ foreground: th.faint.foreground })
+}
+
+/// Horizontal rule for a boxed GFM table (#136): `left`, dashes spanning each column plus its
+/// padding, `mid` between columns and `right` at the end.
+pub fn tui_md_table_rule(widths: Vec<u64>, left: str, mid: str, right: str) -> str {
+    let rule: str = left.clone()
+    for c in 0..widths.len() {
+        let dash_n = widths[c] + 2
+        for _ in 0..dash_n {
+            rule.push("─".clone())
+        }
+        // push the separator by view: `str` parameters are borrowed, no clone inside the loop
+        if c + 1 < widths.len() {
+            rule.push(mid)
+        } else {
+            rule.push(right)
+        }
+    }
+    rule
 }
 
 /// Draw one non-code transcript line as markdown: headings, lists, blockquotes, tables,

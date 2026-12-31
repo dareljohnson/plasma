@@ -234,6 +234,8 @@ pub struct TuiState {
     pub cursor: u64
     /// Cursor blink phase (0 = cursor block shown, 1 = hidden), toggled every 500 ms while idle.
     pub blink_phase: u8
+    /// Numbered diff lines computed for the tool call that just finished (taken on ToolFinished).
+    pub pending_diff: Vec<str>
     /// Transcript mouse selection: anchor and head as (line index, byte column), -1 = none.
     pub sel_anchor_line: i64
     pub sel_anchor_col: i64
@@ -343,6 +345,7 @@ pub fn tui_state_new() -> TuiState {
         activity_recap: "",
         cursor: 0,
         blink_phase: 0,
+        pending_diff: [],
         sel_anchor_line: -1,
         sel_anchor_col: 0,
         sel_head_line: -1,
@@ -421,6 +424,43 @@ pub fn tui_tool_main_arg(name: str, args: str) -> str {
         return "".clone()
     }
     raw.clone()
+}
+
+/// Claude-Code-style tool heading: `● Update(path)`, `● Write(path)`, `● Bash(command)`,
+/// `● Read(path)`, `● Grep(pattern)`, `● Glob(pattern)`, `● Fetch(url)`, else `● name(arg)`.
+pub fn tui_tool_heading(call: ToolCall) -> str {
+    let name = call.name.clone()
+    let label: str = if name == "edit_file" {
+        "Update".clone()
+    } else if name == "write_file" {
+        "Write".clone()
+    } else if name == "run_shell" {
+        "Bash".clone()
+    } else if name == "read_file" {
+        "Read".clone()
+    } else if name == "grep" {
+        "Grep".clone()
+    } else if name == "glob" {
+        "Glob".clone()
+    } else if name == "web_fetch" {
+        "Fetch".clone()
+    } else {
+        name.clone()
+    }
+    let main = tui_tool_main_arg(call.name.clone(), call.arguments.clone())
+    let out: str = "● "
+    out.push(label)
+    if main.len() > 0 {
+        out.push("(")
+        out.push(tui_truncate_one_line(main, 80))
+        out.push(")")
+    }
+    out
+}
+
+/// True for a numbered diff context line: four spaces and a digit, e.g. `    1483  code`.
+pub fn tui_is_diff_context_line(line: str) -> bool {
+    line.len() > 4 && line.starts_with("    ") && line.byte(4) >= 48 && line.byte(4) <= 57
 }
 
 /// Transcript title for a tool call: `name` or `name <main argument>` (one line, capped at 80).
@@ -558,6 +598,127 @@ pub fn tui_tool_diff_lines(call: ToolCall, is_error: bool) -> Vec<str> {
     out
 }
 
+/// `Added N lines, removed M lines` for edit_file, `Added N lines` for write_file.
+pub fn tui_tool_change_summary(call: ToolCall) -> str {
+    if call.name == "write_file" {
+        let body = tui_tool_arg(call.arguments.clone(), "content")
+        let n = tui_line_count(body)
+        let out: str = "Added "
+        std.text.push_u64(mut out, n)
+        out.push(" ")
+        out.push(tui_plural_lines(n))
+        return out
+    }
+    let old = tui_tool_arg(call.arguments.clone(), "old_string")
+    let new = tui_tool_arg(call.arguments.clone(), "new_string")
+    let added = tui_line_count(new)
+    let removed = tui_line_count(old)
+    let out: str = "Added "
+    std.text.push_u64(mut out, added)
+    out.push(" ")
+    out.push(tui_plural_lines(added))
+    out.push(", removed ")
+    std.text.push_u64(mut out, removed)
+    out.push(" ")
+    out.push(tui_plural_lines(removed))
+    out
+}
+
+priv fn tui_count_newlines(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 10 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// One dim numbered context line of the numbered diff: `    1483  text`.
+priv fn tui_context_line(no: u64, text: str) -> str {
+    let l: str = "    "
+    std.text.push_u64(mut l, no)
+    l.push("  ")
+    l.push(tui_truncate_one_line(text.clone(), 90))
+    l
+}
+
+/// Append a numbered diff block: `prefix` (`  - ` removed / `  + ` added) + line number + two
+/// spaces + text, numbered from `first_no`, capped at `cap` lines with a `… N more lines` tail.
+priv fn tui_push_numbered_lines(mut out: Vec<str>, lines: Vec<str>, prefix: str, first_no: u64, cap: u64) {
+    let shown = if lines.len() < cap { lines.len() } else { cap }
+    for i in 0..shown {
+        let l: str = prefix.clone()
+        std.text.push_u64(mut l, first_no + i)
+        l.push("  ")
+        l.push(tui_truncate_one_line(lines[i].clone(), 90))
+        out.push(l)
+    }
+    if lines.len() > cap {
+        let l: str = prefix.clone()
+        l.push("… ")
+        std.text.push_u64(mut l, lines.len() - cap)
+        l.push(" more lines")
+        out.push(l)
+    }
+}
+
+/// Claude-Code-style numbered diff for a finished edit_file / write_file, read from the edited
+/// file: up to 3 dim numbered context lines before, the removed block (`  - N  text`, red), the
+/// added block (`  + N  text`, green), then up to 3 context lines after. `.None` when the file
+/// cannot be read or the inserted text cannot be found (the caller then falls back to the
+/// plain diff).
+pub fn tui_numbered_diff(workspace: str, call: ToolCall) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let rel = tui_tool_arg(call.arguments.clone(), "path")
+    if rel.len() == 0 {
+        return .None
+    }
+    let full = join_path(workspace.clone(), rel.clone())
+    let text: str = match fs_read_text_opt(full.clone()) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let file_lines = text.lines()
+    let cap: u64 = 40
+    let out: Vec<str> = []
+    if call.name == "write_file" {
+        let body = tui_tool_arg(call.arguments.clone(), "content")
+        tui_push_numbered_lines(mut out, body.lines(), "  + ".clone(), 1, cap)
+        return .Some(out)
+    }
+    if call.name != "edit_file" {
+        return .None
+    }
+    let new = tui_tool_arg(call.arguments.clone(), "new_string")
+    let old = tui_tool_arg(call.arguments.clone(), "old_string")
+    let new_lines = new.lines()
+    let old_lines = old.lines()
+    // Locate the inserted text in the edited file; its byte offset gives the line number.
+    let at: u64 = match try { text.find(new.clone())? } {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let line_no: u64 = 1 + tui_count_newlines(text[0..at].clone())
+    let k0 = line_no - 1
+    let added_len: u64 = if new_lines.len() == 0 { 1 } else { new_lines.len() }
+    let ctx: u64 = 3
+    let start_ctx = if k0 > ctx { k0 - ctx } else { 0 }
+    let i: u64 = start_ctx
+    while i < k0 && i < file_lines.len() {
+        out.push(tui_context_line(i + 1, file_lines[i].clone()))
+        i += 1
+    }
+    tui_push_numbered_lines(mut out, old_lines.clone(), "  - ".clone(), line_no, cap)
+    tui_push_numbered_lines(mut out, new_lines.clone(), "  + ".clone(), line_no, cap)
+    let after_start = k0 + added_len
+    let j: u64 = 0
+    while j < ctx && after_start + j < file_lines.len() {
+        out.push(tui_context_line(after_start + j + 1, file_lines[after_start + j].clone()))
+        j += 1
+    }
+    .Some(out)
+}
+
 /// Apply one engine event to the transcript state.
 pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
     match ev.clone() {
@@ -591,8 +752,7 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
         .ToolStarted { call } => {
             s.streaming = false
             s.thinking_open = false
-            let l: str = "> "
-            l.push(tui_tool_title(call.clone()))
+            let l: str = tui_tool_heading(call.clone())
             s.lines.push(l)
             s.turn_tools.push(call.name.clone())
             let v: str = "Running "
@@ -602,15 +762,30 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
         .ToolFinished { call, content, is_error } => {
             s.streaming = false
             s.thinking_open = false
-            let l: str = if is_error { "x ".clone() } else { "ok ".clone() }
-            l.push(call.name.clone())
-            let prev = tui_tool_result_preview(call.clone(), content.clone(), is_error)
-            if prev.len() > 0 {
-                l.push(" · ")
-                l.push(prev)
+            // The numbered diff is computed by the emit bridge (it needs the workspace file);
+            // fall back to the plain argument diff when it is absent (tests, unreadable file).
+            let diff_lines: Vec<str> = if s.pending_diff.len() > 0 {
+                std.mem.take(mut s.pending_diff)
+            } else {
+                tui_tool_diff_lines(call.clone(), is_error)
             }
-            s.lines.push(l)
-            for extra in tui_tool_diff_lines(call.clone(), is_error) {
+            let is_change = call.name == "edit_file" || call.name == "write_file"
+            if !is_error && is_change {
+                // Claude-Code-style change summary under the ● tool heading.
+                let l: str = "  L "
+                l.push(tui_tool_change_summary(call.clone()))
+                s.lines.push(l)
+            } else {
+                let l: str = if is_error { "x ".clone() } else { "ok ".clone() }
+                l.push(call.name.clone())
+                let prev = tui_tool_result_preview(call.clone(), content.clone(), is_error)
+                if prev.len() > 0 {
+                    l.push(" · ")
+                    l.push(prev)
+                }
+                s.lines.push(l)
+            }
+            for extra in diff_lines {
                 s.lines.push(extra.clone())
             }
             if s.activity_verb.len() > 0 {
@@ -677,11 +852,20 @@ pub fn tui_line_options(line: str, th: tui.Theme) -> tui.TextOptions {
     if line.starts_with("✻ thinking: ") || line.starts_with("  │ ") {
         return tui.TextOptions { foreground: th.quiet.foreground, italic: true }
     }
+    if line.starts_with("● ") {
+        return tui.TextOptions { foreground: th.link.foreground, bold: true }
+    }
+    if line.starts_with("  L ") {
+        return tui.TextOptions { foreground: th.quiet.foreground }
+    }
     if line.starts_with("  + ") {
         return tui.TextOptions { foreground: th.ok.foreground }
     }
     if line.starts_with("  - ") {
         return tui.TextOptions { foreground: th.danger.foreground }
+    }
+    if tui_is_diff_context_line(line) {
+        return tui.TextOptions { foreground: th.quiet.foreground }
     }
     if line.starts_with("  Plasma v") {
         return tui.TextOptions { foreground: th.quiet.foreground }
@@ -838,13 +1022,13 @@ pub fn tui_activity_finish(mut s: TuiState, label: str, now_ms: u64, at: str) {
     s.activity_verb = "".clone()
     s.activity_elapsed_s = secs
     s.activity_done = out
-    s.activity_recap = tui_turn_recap(s.turn_tools.clone())
+    s.activity_recap = tui_turn_recap(s.turn_tools.clone(), secs)
 }
 
-/// Append "verb N noun(s)" to a recap, separated by " · " from the previous part.
+/// Append ", verb N noun(s)" to a recap.
 priv fn tui_recap_count(mut out: str, mut first: bool, verb: str, n: u64, one: str, many: str) {
     if !first {
-        out.push(" · ")
+        out.push(", ")
     }
     first = false
     out.push(verb.clone())
@@ -856,9 +1040,10 @@ priv fn tui_recap_count(mut out: str, mut first: bool, verb: str, n: u64, one: s
     }
 }
 
-/// One-line recap of what a finished turn did, built from the tools it called:
-/// `recap: read 2 files · edited 1 file · ran 1 command`, or `recap: no tool calls`.
-pub fn tui_turn_recap(tools: Vec<str>) -> str {
+/// Claude-Code-style recap of a finished turn: `Thought for 12s, ran 1 shell command, edited 1
+/// file, read 2 files` — the elapsed duration, then the tools it called; `Thought for 5s` when
+/// no tools ran.
+pub fn tui_turn_recap(tools: Vec<str>, secs: u64) -> str {
     let reads: u64 = 0
     let edits: u64 = 0
     let shells: u64 = 0
@@ -880,16 +1065,18 @@ pub fn tui_turn_recap(tools: Vec<str>) -> str {
             others += 1
         }
     }
-    let out: str = "recap: "
-    let first: bool = true
-    if reads > 0 {
-        tui_recap_count(mut out, mut first, "read ", reads, " file", " files")
+    let out: str = "Thought for "
+    out.push(tui_format_duration(secs))
+    // the duration is already in `out`, so the first count is preceded by ", "
+    let first: bool = false
+    if shells > 0 {
+        tui_recap_count(mut out, mut first, "ran ", shells, " shell command", " shell commands")
     }
     if edits > 0 {
         tui_recap_count(mut out, mut first, "edited ", edits, " file", " files")
     }
-    if shells > 0 {
-        tui_recap_count(mut out, mut first, "ran ", shells, " command", " commands")
+    if reads > 0 {
+        tui_recap_count(mut out, mut first, "read ", reads, " file", " files")
     }
     if searches > 0 {
         tui_recap_count(mut out, mut first, "searched ", searches, " time", " times")
@@ -899,9 +1086,6 @@ pub fn tui_turn_recap(tools: Vec<str>) -> str {
     }
     if others > 0 {
         tui_recap_count(mut out, mut first, "called ", others, " other tool", " other tools")
-    }
-    if first {
-        out.push("no tool calls")
     }
     out
 }
@@ -2020,6 +2204,25 @@ priv fn tui_emit_event(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, ev: AgentEven
     } })
 }
 
+/// Emit bridge for a running turn: a finished edit_file / write_file gets its numbered diff
+/// computed from the workspace file first (the event handler itself cannot read files), then
+/// the event goes to the UI thread as usual.
+priv fn tui_emit_turn_event(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, ev: AgentEvent, workspace: str)
+    needs { std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    match ev.clone() {
+        .ToolFinished { call, content: _, is_error } => {
+            if !is_error && (call.name == "edit_file" || call.name == "write_file") {
+                match tui_numbered_diff(workspace.clone(), call.clone()) {
+                    .Some(lines) => std.sync.Shared.with_mutex(ui, { mut u => u.state.pending_diff = lines.clone() }),
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    tui_emit_event(ui, ev)
+}
+
 /// Wait for the user's approval decision in the modal (paints while waiting).
 priv fn tui_wait_approval(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) -> ApprovalDecision
     needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
@@ -2115,12 +2318,13 @@ priv fn tui_turn_with(
         tui_activity_start(mut u.state, "Thinking".clone(), std.sys.Clock.now() / 1_000_000)
         tui_paint(mut u)
     } })
+    let ws: str = rt.workspace.clone()
     let res: Result<TurnOutcome, AgentError> = try {
         runtime_run_with(
             mut rt,
             prompt.clone(),
             stream,
-            { ev => tui_emit_event(ui, ev) },
+            { ev => tui_emit_turn_event(ui, ev.clone(), ws.clone()) },
             { req => {
                 std.sync.Shared.with_mutex(ui, { mut u => tui_open_approval(mut u.state, req.tool.clone(), req.summary.clone()) })
                 tui_wait_approval(ui)
