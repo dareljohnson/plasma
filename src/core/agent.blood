@@ -8,6 +8,8 @@ pub struct AgentConfig {
     pub max_tokens: u64
     pub max_turns: u64
     pub thinking: ThinkingMode = .Off
+    /// Images attached to the first user message of this run (a follow-up prompt).
+    pub user_images: Vec<ImagePart> = []
 }
 
 /// Conversation state carried across prompts.
@@ -98,7 +100,7 @@ priv fn agent_run_turn(
     run_tool: (ToolCall, (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>) -> ToolOutcome,
     on_event: AgentEvent -> (),
 ) -> TurnOutcome fails { AgentError } {
-    state.messages.push(Message.User { text: prompt })
+    state.messages.push(Message.User { text: prompt, images: cfg.user_images.clone() })
     let total = usage_zero()
     let text: str = ""
     let turns: u64 = 0

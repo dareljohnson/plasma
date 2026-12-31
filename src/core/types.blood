@@ -159,9 +159,15 @@ pub struct ToolSpec {
     pub parameters_json: str
 }
 
+/// One attached image for a user message: base64-encoded bytes and their media type (e.g. image/png).
+pub struct ImagePart {
+    pub media_type: str
+    pub data_b64: str
+}
+
 /// One transcript entry (the system prompt is separate).
 pub enum Message {
-    User { text: str }
+    User { text: str, images: Vec<ImagePart> = [] }
     Assistant { text: str, tool_calls: Vec<ToolCall>, thinking: str = "", thinking_signature: str = "" }
     Tool { call_id: str, name: str, content: str, is_error: bool }
 }

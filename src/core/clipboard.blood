@@ -1,0 +1,170 @@
+namespace plasma
+
+// OS clipboard access for pasting and copying images and text. The platform tool runs as a child
+// process: PowerShell (System.Windows.Forms) on Windows, pbpaste/pngpaste/osascript on macOS and
+// wl-paste/wl-copy or xclip on Linux. The macOS/Linux paths are best effort.
+
+/// Quote `s` as a PowerShell single-quoted literal.
+priv fn clipboard_ps_quote(s: str) -> str {
+    let out: str = "'"
+    out.push(s.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+/// Quote `s` as a POSIX shell single-quoted word.
+priv fn clipboard_sh_quote(s: str) -> str {
+    let out: str = "'"
+    out.push(s.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+/// Quote `s` for an AppleScript double-quoted string.
+priv fn clipboard_dq(s: str) -> str {
+    let out: str = "\""
+    out.push(s.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push("\"")
+    out
+}
+
+/// Run a command capturing stdout and stderr; `.None` when it cannot start or times out.
+priv fn clipboard_run(argv: Vec<str>, timeout_ms: u64) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => if o.timed_out {
+            .None
+        } else {
+            .Some(o)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Whether the child exited with code 0.
+priv fn clipboard_ok(o: std.sys.Output) -> bool {
+    match o.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+/// 0 = Windows, 1 = macOS, 2 = other (Linux/Unix).
+priv fn clipboard_os() -> u8 needs { std.sys.Process } {
+    if std.os.windows() {
+        return 0
+    }
+    match clipboard_run(["uname".clone(), "-s".clone()], 2_000) {
+        .Some(o) => if o.stdout.trim() == "Darwin" {
+            1
+        } else {
+            2
+        },
+        .None => 2,
+    }
+}
+
+/// Read the clipboard as text; `.None` when it holds no text or the platform tool is unavailable.
+pub fn clipboard_read_text() -> Option<str> needs { std.sys.Process } {
+    let os = clipboard_os()
+    if os == 0 {
+        let script: str = "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Console]::Out.Write([System.Windows.Forms.Clipboard]::GetText())"
+        match clipboard_run(["powershell.exe".clone(), "-NoProfile".clone(), "-STA".clone(), "-Command".clone(), script], 8_000) {
+            .Some(o) => if clipboard_ok(o) && o.stdout.len() > 0 {
+                .Some(o.stdout.clone())
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+    } else if os == 1 {
+        match clipboard_run(["pbpaste".clone()], 3_000) {
+            .Some(o) => if clipboard_ok(o) {
+                .Some(o.stdout.clone())
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+    } else {
+        match clipboard_run(["wl-paste".clone(), "--no-newline".clone()], 3_000) {
+            .Some(o) => if clipboard_ok(o) {
+                .Some(o.stdout.clone())
+            } else {
+                .None
+            },
+            .None => match clipboard_run(["xclip".clone(), "-selection".clone(), "clipboard".clone(), "-o".clone()], 3_000) {
+                .Some(o2) => if clipboard_ok(o2) {
+                    .Some(o2.stdout.clone())
+                } else {
+                    .None
+                },
+                .None => .None,
+            },
+        }
+    }
+}
+
+/// Save the clipboard image as a PNG at `dest`; false when the clipboard holds no image or the
+/// platform tool fails.
+pub fn clipboard_save_image_png(dest: str) -> bool needs { std.sys.Process } {
+    let os = clipboard_os()
+    if os == 0 {
+        let script: str = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; [System.Windows.Forms.Clipboard]::GetImage().Save("
+        script.push(clipboard_ps_quote(dest.clone()))
+        script.push(", [System.Drawing.Imaging.ImageFormat]::Png)")
+        match clipboard_run(["powershell.exe".clone(), "-NoProfile".clone(), "-STA".clone(), "-Command".clone(), script], 15_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    } else if os == 1 {
+        // pngpaste (brew install pngpaste) reads the clipboard image on macOS.
+        match clipboard_run(["pngpaste".clone(), dest.clone()], 5_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    } else {
+        let script: str = "wl-paste --type image/png > "
+        script.push(clipboard_sh_quote(dest.clone()))
+        script.push(" 2>/dev/null || xclip -selection clipboard -t image/png -o > ")
+        script.push(clipboard_sh_quote(dest.clone()))
+        match clipboard_run(["sh".clone(), "-c".clone(), script], 5_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    }
+}
+
+/// Put the PNG file at `src` on the OS clipboard as an image; false on failure.
+pub fn clipboard_copy_image_png(src: str) -> bool needs { std.sys.Process } {
+    let os = clipboard_os()
+    if os == 0 {
+        let script: str = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; [System.Windows.Forms.Clipboard]::SetImage([System.Drawing.Image]::FromFile("
+        script.push(clipboard_ps_quote(src.clone()))
+        script.push("))")
+        match clipboard_run(["powershell.exe".clone(), "-NoProfile".clone(), "-STA".clone(), "-Command".clone(), script], 15_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    } else if os == 1 {
+        let script: str = "set the clipboard to (read (POSIX file "
+        script.push(clipboard_dq(src.clone()))
+        script.push(") as «class PNGf»)")
+        match clipboard_run(["osascript".clone(), "-e".clone(), script], 5_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    } else {
+        let script: str = "wl-copy --type image/png < "
+        script.push(clipboard_sh_quote(src.clone()))
+        script.push(" 2>/dev/null || xclip -selection clipboard -t image/png -i ")
+        script.push(clipboard_sh_quote(src.clone()))
+        match clipboard_run(["sh".clone(), "-c".clone(), script], 5_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    }
+}
