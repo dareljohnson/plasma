@@ -36,6 +36,12 @@ test "tui markdown lines are the plain transcript lines, not roles" {
     assert !tui_is_markdown_line("> run_shell ls".clone())
     assert !tui_is_markdown_line("> /help".clone())
     assert tui_is_markdown_line("> quoted".clone())
+    // #136 agentic preview lines: tool headings, change summaries and diff context lines
+    assert !tui_is_markdown_line("● Read(src/core/x.blood)".clone())
+    assert !tui_is_markdown_line("● Update(src/a.blood)".clone())
+    assert !tui_is_markdown_line("  L Added 2 lines, removed 1 line".clone())
+    assert !tui_is_markdown_line("    1483  let x = 1".clone())
+    assert tui_is_markdown_line("    indented prose".clone())
 }
 
 test "tui markdown renders headings, inline styles, lists, quotes, tables and code fences" {
@@ -71,9 +77,12 @@ test "tui markdown renders headings, inline styles, lists, quotes, tables and co
     assert text.contains("• item one")
     assert text.contains("1. first step")
     assert text.contains("│ quoted")
-    // table
+    // table (boxed: top and bottom borders plus the delimiter rule)
+    assert text.contains("┌───┬───┐")
     assert text.contains("│ A │ B │")
+    assert text.contains("├───┼───┤")
     assert text.contains("│ 1 │ 2 │")
+    assert text.contains("└───┴───┘")
     // fenced code: label line, code text, closing fence hidden
     assert text.contains("── python ──")
     assert text.contains("def f(x):")
@@ -105,8 +114,10 @@ test "tui markdown tables align columns per the GFM delimiter row and count wide
     let app = tui.TestApp.new<TuiMsg>(100, 30)
     app.draw { mut v => tui_draw(state.clone(), mut v) }
     let text = app.text()
+    assert text.contains("┌────┬────┐")
     assert text.contains("│ A  │  B │")
     assert text.contains("├────┼────┤")
+    assert text.contains("└────┴────┘")
     assert text.contains("│ x  │ 12 │")
     assert text.contains("│ yy │  3 │")
     // wide (emoji) cells count two columns so the separator stays aligned
@@ -118,8 +129,10 @@ test "tui markdown tables align columns per the GFM delimiter row and count wide
     let app2 = tui.TestApp.new<TuiMsg>(100, 30)
     app2.draw { mut v => tui_draw(s2.clone(), mut v) }
     let t2 = app2.text()
+    assert t2.contains("┌──────┬─────────┐")
     assert t2.contains("│ 14   │ 🔵 Blue │")
     assert t2.contains("│ 1024 │ 🟢 x    │")
+    assert t2.contains("└──────┴─────────┘")
 }
 
 test "tui markdown colours the inline spans, headings and code keywords" {

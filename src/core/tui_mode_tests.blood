@@ -147,7 +147,7 @@ test "tui applies streamed engine events to the transcript" {
     tui_apply_event(mut state, AgentEvent.TextDelta { text: "done".clone() })
     assert state.lines[0] == "hello world"
     assert state.lines[1] == "second"
-    assert state.lines[2] == "> read_file"
+    assert state.lines[2] == "● Read"
     assert state.lines[3] == "ok read_file · 1 lines"
     assert state.lines[4] == "done"
 }
@@ -711,8 +711,13 @@ test "tui styles transcript lines, panels and status segments from the theme" {
     let cmd = tui_line_options("> /model", th)
     assert cmd.bold
     assert cmd.foreground == th.accent.foreground
-    let tool = tui_line_options("> read_file", th)
+    let tool = tui_line_options("● Read(src/core/x.blood)", th)
     assert tool.foreground == th.link.foreground
+    assert tool.bold
+    let summary = tui_line_options("  L Added 2 lines, removed 1 line", th)
+    assert summary.foreground == th.quiet.foreground
+    let ctx = tui_line_options("    1483  let x = 1", th)
+    assert ctx.foreground == th.quiet.foreground
     let ok = tui_line_options("ok read_file", th)
     assert ok.foreground == th.ok.foreground
     let bad = tui_line_options("x run_shell", th)
@@ -1101,7 +1106,7 @@ test "activity line: spinner frames, elapsed time, tokens and done text" {
     assert state.activity_verb == ""
     assert state.activity_done == "Conjuring for 12s  done 3:33 PM"
     assert tui_activity_line(state.clone()) == "Conjuring for 12s  done 3:33 PM"
-    assert state.activity_recap == "recap: no tool calls"
+    assert state.activity_recap == "Thought for 12s"
     let state2 = tui_state_new()
     tui_activity_start(mut state2, "Thinking".clone(), 0)
     tui_activity_finish(mut state2, "error".clone(), 2000, "9:05 AM".clone())
@@ -1119,11 +1124,11 @@ test "activity line: spinner frames, elapsed time, tokens and done text" {
 
 test "tui turn recap counts tool actions and the 12-hour clock time formats" {
     let none: Vec<str> = []
-    assert tui_turn_recap(none.clone()) == "recap: no tool calls"
+    assert tui_turn_recap(none.clone(), 5) == "Thought for 5s"
     let tools: Vec<str> = ["read_file".clone(), "read_file".clone(), "edit_file".clone(), "run_shell".clone(), "grep".clone(), "web_fetch".clone(), "task".clone()]
-    assert tui_turn_recap(tools.clone()) == "recap: read 2 files · edited 1 file · ran 1 command · searched 1 time · fetched 1 page · called 1 other tool"
+    assert tui_turn_recap(tools.clone(), 12) == "Thought for 12s, ran 1 shell command, edited 1 file, read 2 files, searched 1 time, fetched 1 page, called 1 other tool"
     let one: Vec<str> = ["write_file".clone()]
-    assert tui_turn_recap(one.clone()) == "recap: edited 1 file"
+    assert tui_turn_recap(one.clone(), 5) == "Thought for 5s, edited 1 file"
     assert tui_hhmm_12("15:33".clone()) == "3:33 PM"
     assert tui_hhmm_12("00:05".clone()) == "12:05 AM"
     assert tui_hhmm_12("12:00".clone()) == "12:00 PM"
@@ -1148,7 +1153,7 @@ test "activity follows turn events: verbs, tokens and the drawn line" {
     tui_activity_finish(mut state, "done".clone(), 6000, "3:33 PM".clone())
     app.draw { mut v => tui_draw(state.clone(), mut v) }
     assert app.contains("Brewing for 6s  done 3:33 PM")
-    assert app.contains("recap: read 1 file")
+    assert app.contains("Thought for 6s, read 1 file")
 }
 
 test "activity line has a blank row above and below it" {
@@ -1180,7 +1185,7 @@ test "activity line has a blank row above and below it" {
     }
     assert done_row > 0
     assert app.row((done_row - 1).to_u64()).trim().len() == 0
-    assert app.row((done_row + 1).to_u64()).contains("recap:")
+    assert app.row((done_row + 1).to_u64()).contains("Thought for")
     assert app.row((done_row + 2).to_u64()).trim().len() == 0
 }
 
@@ -1373,15 +1378,15 @@ test "tool lines show an argument summary and a result preview" {
     let state = tui_state_new()
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "read_file".clone(), arguments: "{\"path\":\"src/core/x.blood\"}".clone() } })
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "read_file".clone(), arguments: "{\"path\":\"src/core/x.blood\"}".clone() }, content: "1: a\n2: b\n3: c".clone(), is_error: false })
-    assert state.lines[0] == "> read_file src/core/x.blood"
+    assert state.lines[0] == "● Read(src/core/x.blood)"
     assert state.lines[1] == "ok read_file · 3 lines"
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() } })
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() }, content: "exit 1\nerror: boom".clone(), is_error: false })
-    assert state.lines[2] == "> run_shell ls -la"
+    assert state.lines[2] == "● Bash(ls -la)"
     assert state.lines[3] == "ok run_shell · exit 1 · 1 lines"
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "grep".clone(), arguments: "{\"pattern\":\"TODO\"}".clone() } })
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "grep".clone(), arguments: "{\"pattern\":\"TODO\"}".clone() }, content: "grep: cannot read 'x'".clone(), is_error: true })
-    assert state.lines[4] == "> grep TODO"
+    assert state.lines[4] == "● Grep(TODO)"
     assert state.lines[5] == "x grep · grep: cannot read 'x'"
 }
 
@@ -1390,8 +1395,8 @@ test "edit_file finish lines show a diff summary and preview lines" {
     let args = "{\"path\":\"src/a.blood\",\"old_string\":\"let a = 1\",\"new_string\":\"let a = 2\\nlet b = 3\"}"
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() } })
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() }, content: "edited 1 occurrence in 'src/a.blood'".clone(), is_error: false })
-    assert state.lines[0] == "> edit_file src/a.blood"
-    assert state.lines[1] == "ok edit_file · added 2 lines, removed 1 line"
+    assert state.lines[0] == "● Update(src/a.blood)"
+    assert state.lines[1] == "  L Added 2 lines, removed 1 line"
     assert state.lines[2] == "  - let a = 1"
     assert state.lines[3] == "  + let a = 2"
     assert state.lines[4] == "  + let b = 3"
@@ -1402,7 +1407,7 @@ test "edit and write diffs show every line (removed first) and cap long blocks a
     let args = "{\"path\":\"src/a.blood\",\"old_string\":\"a\\nb\\nc\",\"new_string\":\"x\\ny\\nz\\nw\"}"
     let c = ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() }
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: c.clone(), content: "ok".clone(), is_error: false })
-    assert state.lines[0] == "ok edit_file · added 4 lines, removed 3 lines"
+    assert state.lines[0] == "  L Added 4 lines, removed 3 lines"
     assert state.lines[1] == "  - a"
     assert state.lines[2] == "  - b"
     assert state.lines[3] == "  - c"
@@ -1415,7 +1420,7 @@ test "edit and write diffs show every line (removed first) and cap long blocks a
     let wc = ToolCall { id: "w".clone(), name: "write_file".clone(), arguments: wargs.clone() }
     let s2 = tui_state_new()
     tui_apply_event(mut s2, AgentEvent.ToolFinished { call: wc, content: "ok".clone(), is_error: false })
-    assert s2.lines[0] == "ok write_file · added 2 lines"
+    assert s2.lines[0] == "  L Added 2 lines"
     assert s2.lines[1] == "  + one"
     assert s2.lines[2] == "  + two"
     // more than 40 lines are capped with a "… N more lines" line
@@ -1432,7 +1437,7 @@ test "edit and write diffs show every line (removed first) and cap long blocks a
     let wc2 = ToolCall { id: "w2".clone(), name: "write_file".clone(), arguments: args2.clone() }
     let s3 = tui_state_new()
     tui_apply_event(mut s3, AgentEvent.ToolFinished { call: wc2, content: "ok".clone(), is_error: false })
-    assert s3.lines[0] == "ok write_file · added 45 lines"
+    assert s3.lines[0] == "  L Added 45 lines"
     assert s3.lines.len() == 42
     assert s3.lines[1] == "  + 0"
     assert s3.lines[40] == "  + 39"
@@ -1548,4 +1553,83 @@ test "mouse wheel and scrollbar drag scroll the transcript" {
     state.scroll_back = 50
     tui_scroll_clamp(mut state, 24)
     assert state.scroll_back == 43
+}
+
+test "numbered diff reads the edited file: context lines, removed then added, write_file added" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_diff")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        // The workspace file holds the post-edit content, as edit_file leaves it.
+        let content: str = ""
+        for i in 1..=12 {
+            if content.len() > 0 {
+                content.push("\n")
+            }
+            if i == 7 {
+                content.push("line seven\nline 7b")
+            } else {
+                content.push("line ")
+                std.text.push_u64(mut content, i)
+            }
+        }
+        content.push("\n")
+        let path: str = join_path(ws.clone(), "a.txt".clone())
+        let _ = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(content.clone()))? }
+        let args = "{\"path\":\"a.txt\",\"old_string\":\"line 7\",\"new_string\":\"line seven\\nline 7b\"}"
+        let call = ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() }
+        match tui_numbered_diff(ws.clone(), call) {
+            .Some(lines) => {
+                // 3 numbered context lines before (4,5,6), removed at 7, added 7 and 8, 3 context after (9,10,11)
+                assert lines.len() == 9
+                assert lines[0] == "    4  line 4"
+                assert lines[1] == "    5  line 5"
+                assert lines[2] == "    6  line 6"
+                assert lines[3] == "  - 7  line 7"
+                assert lines[4] == "  + 7  line seven"
+                assert lines[5] == "  + 8  line 7b"
+                assert lines[6] == "    9  line 8"
+                assert lines[7] == "    10  line 9"
+                assert lines[8] == "    11  line 10"
+            },
+            .None => assert false,
+        }
+        // write_file: the content is listed as numbered added lines from 1
+        let wpath: str = join_path(ws.clone(), "b.txt".clone())
+        let _ = try { std.sys.Fs.write(wpath.clone(), std.bytes.of_str("one\ntwo\nthree\n".clone()))? }
+        let wargs = "{\"path\":\"b.txt\",\"content\":\"one\\ntwo\\nthree\"}"
+        let wcall = ToolCall { id: "w".clone(), name: "write_file".clone(), arguments: wargs.clone() }
+        match tui_numbered_diff(ws.clone(), wcall) {
+            .Some(lines) => {
+                assert lines.len() == 3
+                assert lines[0] == "  + 1  one"
+                assert lines[1] == "  + 2  two"
+                assert lines[2] == "  + 3  three"
+            },
+            .None => assert false,
+        }
+        // missing file: no numbered diff (the handler falls back to the plain argument diff)
+        let missing = ToolCall { id: "m".clone(), name: "edit_file".clone(), arguments: "{\"path\":\"nope.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}".clone() }
+        match tui_numbered_diff(ws.clone(), missing) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+    }
+}
+
+test "a pending numbered diff from the emit bridge replaces the plain diff in ToolFinished" {
+    let s = tui_state_new()
+    s.pending_diff.push("    1  one".clone())
+    s.pending_diff.push("  - 2  beta".clone())
+    s.pending_diff.push("  + 2  gamma".clone())
+    let args = "{\"path\":\"a.txt\",\"old_string\":\"beta\",\"new_string\":\"gamma\"}"
+    let call = ToolCall { id: "e".clone(), name: "edit_file".clone(), arguments: args.clone() }
+    tui_apply_event(mut s, AgentEvent.ToolStarted { call: call.clone() })
+    tui_apply_event(mut s, AgentEvent.ToolFinished { call: call, content: "edited 1 occurrence in 'a.txt'".clone(), is_error: false })
+    assert s.lines[0] == "● Update(a.txt)"
+    assert s.lines[1] == "  L Added 1 line, removed 1 line"
+    assert s.lines[2] == "    1  one"
+    assert s.lines[3] == "  - 2  beta"
+    assert s.lines[4] == "  + 2  gamma"
+    assert s.pending_diff.len() == 0
 }
