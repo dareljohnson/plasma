@@ -82,6 +82,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "pick an endpoint or switch to one by name".clone() },
         TuiCommand { name: "/mode".clone(), args: "[manual|auto-edits|auto|plan]".clone(), desc: "pick or change the agent mode".clone() },
         TuiCommand { name: "/think".clone(), args: "[off|low|medium|high|max]".clone(), desc: "reasoning effort for models that support thinking".clone() },
+        TuiCommand { name: "/max-turns".clone(), args: "[N]".clone(), desc: "model turns allowed per prompt (default 200)".clone() },
         TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "pick a model from the list or set one by name".clone() },
         TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
         TuiCommand { name: "/paste-image".clone(), args: "".clone(), desc: "attach an image from the clipboard to the next prompt".clone() },
@@ -3103,6 +3104,32 @@ pub fn tui_set_thinking(mut s: TuiState, mut rt: Runtime, name: str) needs { std
     s.lines.push(msg)
 }
 
+/// Parse and apply the model-turn budget for this workspace (model turns allowed per prompt),
+/// save it to the project config and echo.
+pub fn tui_set_max_turns(mut s: TuiState, mut rt: Runtime, value: str) needs { std.sys.Fs } {
+    match tui_parse_u64(value.clone()) {
+        .Some(n) => {
+            if n == 0 {
+                s.lines.push("max turns must be at least 1; usage: /max-turns <N>".clone())
+                return
+            }
+            rt.settings.max_turns = n
+            let saved = config_project_set(rt.settings.project_dir.clone(), "max_turns".clone(), std.text.show(n).clone())
+            if !saved {
+                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            }
+        },
+        .None => {
+            s.lines.push("usage: /max-turns <N>  (model turns allowed per prompt, at least 1)".clone())
+            return
+        },
+    }
+    let msg: str = "max turns: "
+    std.text.push_u64(mut msg, rt.settings.max_turns)
+    msg.push("  (a prompt stops with an error after this many model turns)")
+    s.lines.push(msg)
+}
+
 /// Parse and apply an agent mode (permission mode), save it to the project config and echo.
 pub fn tui_set_mode(mut s: TuiState, mut rt: Runtime, name: str) needs { std.sys.Fs } {
     match PermissionMode.parse(name.trim()) {
@@ -3364,6 +3391,17 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         } else {
             // No argument: open the thinking-level picker dialog with the current level highlighted.
             tui_pick_open(mut s, 2, s.thinking.clone())
+        }
+        return
+    }
+    if cmd == "/max-turns" {
+        if parts.len() >= 2 {
+            tui_set_max_turns(mut s, mut rt, parts[1].trim().clone())
+        } else {
+            let msg: str = "max turns: "
+            std.text.push_u64(mut msg, rt.settings.max_turns)
+            msg.push("  (model turns allowed per prompt; /max-turns <N> to change)")
+            s.lines.push(msg)
         }
         return
     }
