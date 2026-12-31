@@ -21,6 +21,8 @@ pub enum TuiStep {
     SetKey { value: str }
     /// Configuration view: cycle the thinking mode (off -> low -> medium -> high -> off).
     CycleThinking
+    /// Picker dialog: apply the chosen value for `kind` (1 Endpoint, 2 Thinking, 3 Agent mode).
+    PickValue { kind: u8, value: str }
     /// Ctrl+V: attach a clipboard image, else insert clipboard text into the prompt.
     PasteClipboard
 }
@@ -75,8 +77,8 @@ pub fn tui_commands() -> Vec<TuiCommand> {
     [
         TuiCommand { name: "/help".clone(), args: "".clone(), desc: "this list".clone() },
         TuiCommand { name: "/config".clone(), args: "".clone(), desc: "open the configuration view (endpoint, model, API key, agent mode)".clone() },
-        TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "list endpoints or switch to one".clone() },
-        TuiCommand { name: "/mode".clone(), args: "[manual|auto-edits|auto|plan]".clone(), desc: "show or change the agent mode".clone() },
+        TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "pick an endpoint or switch to one by name".clone() },
+        TuiCommand { name: "/mode".clone(), args: "[manual|auto-edits|auto|plan]".clone(), desc: "pick or change the agent mode".clone() },
         TuiCommand { name: "/think".clone(), args: "[off|low|medium|high|max]".clone(), desc: "reasoning effort for models that support thinking".clone() },
         TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "pick a model from the list or set one by name".clone() },
         TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
@@ -197,6 +199,13 @@ pub struct TuiState {
     pub models_note: str
     pub models_edit: u8
     pub models_buf: str
+    /// Picker dialog (modal 5): 1 Endpoint, 2 Thinking, 3 Agent mode; its option values and highlight.
+    pub pick_kind: u8
+    pub pick_values: Vec<str>
+    pub pick_index: u64
+    /// API key dialog (modal 6): the key being typed and the endpoint's key environment variable.
+    pub key_buf: str
+    pub key_env: str
     pub endpoint: str
     pub model: str
     pub mode: str
@@ -273,6 +282,11 @@ pub fn tui_state_new() -> TuiState {
         models_note: "",
         models_edit: 0,
         models_buf: "",
+        pick_kind: 0,
+        pick_values: [],
+        pick_index: 0,
+        key_buf: "",
+        key_env: "",
         endpoint: "",
         model: "",
         mode: "",
@@ -941,7 +955,22 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
         }
         v.text("Enter send · Tab complete · Shift+Tab mode · /help · /quit · Ctrl-C quits", .{ foreground: th.quiet.foreground })
     }
-    if s.modal == 4 {
+    if s.modal == 6 {
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+            v.text("API key".clone(), .{ foreground: th.accent.foreground, bold: true })
+            for line in tui_key_lines(s) {
+                v.text_untrusted(line, tui_panel_line_options(line, th))
+            }
+            v.text("The key is kept in memory for this session only and never written to disk.".clone(), .{ foreground: th.quiet.foreground })
+        }
+    } else if s.modal == 5 {
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+            v.text(tui_pick_title(s.pick_kind), .{ foreground: th.accent.foreground, bold: true })
+            for line in tui_pick_lines(s) {
+                v.text_untrusted(line, tui_panel_line_options(line, th))
+            }
+        }
+    } else if s.modal == 4 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text("Models — ${s.endpoint}".clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_models_lines(s) {
@@ -1086,6 +1115,12 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     }
     if s.modal == 4 {
         return tui_models_key(mut s, code)
+    }
+    if s.modal == 5 {
+        return tui_pick_key(mut s, code)
+    }
+    if s.modal == 6 {
+        return tui_key_dialog_key(mut s, code)
     }
     if s.modal != 0 {
         return .Idle
@@ -1443,6 +1478,7 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .SetModel { value } => return .Some(.SetModel { value }),
             .SetKey { value } => return .Some(.SetKey { value }),
             .CycleThinking => return .Some(.CycleThinking),
+            .PickValue { kind, value } => return .Some(.PickValue { kind, value }),
             .PasteClipboard => return .Some(.PasteClipboard),
         }
     }
@@ -1606,9 +1642,16 @@ priv fn tui_turn_with(
     } })
 }
 
+/// Names of the built-in endpoints in the order the configuration view and the endpoint picker
+/// list them.
+pub fn tui_endpoint_names() -> Vec<str> {
+    let names: Vec<str> = ["openai".clone(), "openrouter".clone(), "kindi".clone(), "ollama".clone(), "anthropic".clone()]
+    names
+}
+
 /// Next endpoint in the built-in cycle used by the configuration view.
 pub fn tui_next_endpoint(current: str) -> str {
-    let names: Vec<str> = ["openai".clone(), "openrouter".clone(), "kindi".clone(), "ollama".clone(), "anthropic".clone()]
+    let names = tui_endpoint_names()
     for i in 0..names.len() {
         if names[i] == current {
             let nxt = (i + 1) % names.len()
@@ -1931,6 +1974,187 @@ pub fn tui_models_key(mut s: TuiState, code: u32) -> TuiStep {
     .Idle
 }
 
+/// Title of the picker dialog (modal 5) for `kind`: 1 Endpoint, 2 Thinking, 3 Agent mode.
+pub fn tui_pick_title(kind: u8) -> str {
+    if kind == 1 {
+        "Endpoint".clone()
+    } else if kind == 2 {
+        "Thinking".clone()
+    } else {
+        "Agent mode".clone()
+    }
+}
+
+priv fn tui_index_of(values: Vec<str>, value: str) -> u64 {
+    for i in 0..values.len() {
+        if values[i] == value {
+            return i
+        }
+    }
+    0
+}
+
+/// Open the picker dialog (modal 5) for one setting with `current` highlighted: the endpoint
+/// names, the thinking levels (off, low, medium, high, max) or the agent modes
+/// (manual, auto-edits, auto, plan).
+pub fn tui_pick_open(mut s: TuiState, kind: u8, current: str) {
+    s.modal = 5
+    s.pick_kind = kind
+    if kind == 1 {
+        s.pick_values = tui_endpoint_names()
+    } else if kind == 2 {
+        let levels: Vec<str> = ["off".clone(), "low".clone(), "medium".clone(), "high".clone(), "max".clone()]
+        s.pick_values = levels
+    } else {
+        let modes: Vec<str> = ["manual".clone(), "auto-edits".clone(), "auto".clone(), "plan".clone()]
+        s.pick_values = modes
+    }
+    s.pick_index = tui_index_of(s.pick_values.clone(), current)
+}
+
+/// Lines shown in the picker overlay: the option rows (the highlighted one marked `> `) and the hint.
+pub fn tui_pick_lines(s: TuiState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.pick_values.len() {
+        let row: str = if s.pick_index == i { "> " } else { "  " }
+        row.push(s.pick_values[i].clone())
+        out.push(row)
+    }
+    out.push("".clone())
+    out.push("Up/Down select | Enter apply | Esc close".clone())
+    out
+}
+
+/// Keys while the picker dialog (modal 5) is open: Up/Down choose, Enter applies the value
+/// (TuiStep.PickValue carries the setting kind), Esc closes.
+pub fn tui_pick_key(mut s: TuiState, code: u32) -> TuiStep {
+    if code == terminal.KEY_ESCAPE {
+        s.modal = 0
+        return .Idle
+    }
+    let n = s.pick_values.len()
+    if n == 0 {
+        s.modal = 0
+        return .Idle
+    }
+    if code == terminal.KEY_UP {
+        if s.pick_index == 0 {
+            s.pick_index = n - 1
+        } else {
+            s.pick_index -= 1
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_DOWN {
+        s.pick_index += 1
+        if s.pick_index >= n {
+            s.pick_index = 0
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_ENTER {
+        let kind = s.pick_kind
+        let value = s.pick_values[s.pick_index].clone()
+        s.modal = 0
+        return .PickValue { kind, value }
+    }
+    .Idle
+}
+
+/// Lines shown in the API key dialog (modal 6): the endpoint's key environment variable with
+/// its status, the key input being typed, and the hint.
+pub fn tui_key_lines(s: TuiState) -> Vec<str> {
+    let out: Vec<str> = []
+    let env: str = "key env: "
+    env.push(s.key_env.clone())
+    if s.key_set {
+        env.push("  (set)".clone())
+    } else {
+        env.push("  (not set — type a key below for this session)".clone())
+    }
+    out.push(env)
+    let e: str = "key> "
+    e.push(s.key_buf.clone())
+    e.push("_")
+    out.push(e)
+    out.push("Enter apply (session only) | Esc close".clone())
+    out
+}
+
+/// Keys while the API key dialog (modal 6) is open: type the key, Enter sets it for this
+/// session (TuiStep.SetKey), Esc closes.
+pub fn tui_key_dialog_key(mut s: TuiState, code: u32) -> TuiStep {
+    if code == terminal.KEY_ESCAPE {
+        s.modal = 0
+        s.key_buf = "".clone()
+        return .Idle
+    }
+    if code == terminal.KEY_ENTER {
+        let value = s.key_buf.trim().clone()
+        if value.len() == 0 {
+            return .Idle
+        }
+        s.key_buf = "".clone()
+        s.modal = 0
+        return .SetKey { value }
+    }
+    if code == terminal.KEY_BACKSPACE || code == 127 {
+        if s.key_buf.len() > 0 {
+            let n = s.key_buf.len() - 1
+            s.key_buf = s.key_buf[0..n].clone()
+        }
+        return .Idle
+    }
+    if code >= 32 && code < 127 {
+        let b: u8 = (code & 0x7F).to_u8()
+        let bytes: Vec<u8> = [b]
+        match try { std.text.from_utf8(bytes)? } {
+            .Ok(ch) => s.key_buf.push(ch),
+            .Err(_) => (),
+        }
+    }
+    .Idle
+}
+
+/// Parse and apply a thinking level, save it to the project config and echo the result.
+pub fn tui_set_thinking(mut s: TuiState, mut rt: Runtime, name: str) needs { std.sys.Fs } {
+    match ThinkingMode.parse(name.trim()) {
+        .Some(m) => {
+            rt.settings.thinking = m
+            s.thinking = m.name().clone()
+            let saved = config_project_set(rt.settings.project_dir.clone(), "thinking".clone(), json_quote(m.name()))
+            if !saved {
+                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            }
+        },
+        .None => s.lines.push("unknown thinking mode; use off, low, medium, high or max".clone()),
+    }
+    let msg: str = "thinking: "
+    msg.push(s.thinking.clone())
+    msg.push("  (off, low, medium, high, max; sent as reasoning effort to models that support thinking)")
+    s.lines.push(msg)
+}
+
+/// Parse and apply an agent mode (permission mode), save it to the project config and echo.
+pub fn tui_set_mode(mut s: TuiState, mut rt: Runtime, name: str) needs { std.sys.Fs } {
+    match PermissionMode.parse(name.trim()) {
+        .Some(m) => {
+            rt.settings.permission_mode = m
+            rt.gate = permission_gate(m)
+            s.mode = tui_mode_label(m)
+            let saved = config_project_set(rt.settings.project_dir.clone(), "permission_mode".clone(), json_quote(permission_mode_name(m)))
+            if !saved {
+                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            }
+        },
+        .None => s.lines.push("unknown mode; use manual, auto-edits, auto or plan (ask, accept-edits, yolo also accepted)".clone()),
+    }
+    let msg: str = "mode: "
+    msg.push(tui_mode_label(rt.settings.permission_mode))
+    msg.push("  (Shift+Tab cycles manual, auto-edits, auto, plan)")
+    s.lines.push(msg)
+}
+
 /// Switch the runtime to endpoint `name`, persist it and report the result in the transcript.
 priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
     needs { std.sys.Fs, std.sys.Env, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
@@ -1958,6 +2182,7 @@ priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
             s.endpoint = ns.endpoint_name.clone()
             s.model = rt.model.clone()
             s.key_set = ns.api_key.is_some()
+            s.key_env = ns.key_env.clone()
             if !config_project_set(rt.settings.project_dir.clone(), "endpoint".clone(), json_quote(name.clone())) {
                 s.lines.push("warning: could not write .plasma/config.toml".clone())
             }
@@ -2047,21 +2272,8 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
             let name = parts[1].trim().clone()
             tui_apply_endpoint(mut s, mut rt, name)
         } else {
-            let env = std.sys.Env.snapshot()
-            let listing: Result<str, ConfigError> = try { config_endpoints_listing(config_read_project(rt.settings.cwd.clone()), config_read_global(env))? }
-            match listing {
-                .Ok(text) => {
-                    for l in text.split("\n") {
-                        if l.len() > 0 {
-                            s.lines.push(l.clone())
-                        }
-                    }
-                },
-                .Err(e) => s.lines.push(e.message),
-            }
-            let cur: str = "current endpoint: "
-            cur.push(rt.settings.endpoint_name.clone())
-            s.lines.push(cur)
+            // No argument: open the endpoint picker dialog (same pattern as /model).
+            tui_pick_open(mut s, 1, rt.settings.endpoint_name.clone())
         }
         return
     }
@@ -2077,14 +2289,10 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
             }
             s.lines.push(msg)
         } else {
-            let msg: str = "key env: "
-            msg.push(rt.settings.key_env.clone())
-            if rt.settings.api_key.is_some() {
-                msg.push(" (set)")
-            } else {
-                msg.push(" (missing; use /key <value> for this session)")
-            }
-            s.lines.push(msg)
+            // No argument: open the API key dialog.
+            s.modal = 6
+            s.key_buf = "".clone()
+            s.key_env = rt.settings.key_env.clone()
         }
         return
     }
@@ -2171,43 +2379,20 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     }
     if cmd == "/think" {
         if parts.len() >= 2 {
-            match ThinkingMode.parse(parts[1].trim()) {
-                .Some(m) => {
-                    rt.settings.thinking = m
-                    s.thinking = m.name().clone()
-                    let saved = config_project_set(rt.settings.project_dir.clone(), "thinking".clone(), json_quote(m.name()))
-                    if !saved {
-                        s.lines.push("warning: could not write .plasma/config.toml".clone())
-                    }
-                },
-                .None => s.lines.push("unknown thinking mode; use off, low, medium, high or max".clone()),
-            }
+            tui_set_thinking(mut s, mut rt, parts[1].trim().clone())
+        } else {
+            // No argument: open the thinking-level picker dialog with the current level highlighted.
+            tui_pick_open(mut s, 2, s.thinking.clone())
         }
-        let msg: str = "thinking: "
-        msg.push(s.thinking.clone())
-        msg.push("  (off, low, medium, high, max; sent as reasoning effort to models that support thinking)")
-        s.lines.push(msg)
         return
     }
     if cmd == "/mode" {
         if parts.len() >= 2 {
-            match PermissionMode.parse(parts[1].trim()) {
-                .Some(m) => {
-                    rt.settings.permission_mode = m
-                    rt.gate = permission_gate(m)
-                    s.mode = tui_mode_label(m)
-                    let saved = config_project_set(rt.settings.project_dir.clone(), "permission_mode".clone(), json_quote(permission_mode_name(m)))
-                    if !saved {
-                        s.lines.push("warning: could not write .plasma/config.toml".clone())
-                    }
-                },
-                .None => s.lines.push("unknown mode; use manual, auto-edits, auto or plan (ask, accept-edits, yolo also accepted)".clone()),
-            }
+            tui_set_mode(mut s, mut rt, parts[1].trim().clone())
+        } else {
+            // No argument: open the agent-mode picker dialog with the current mode highlighted.
+            tui_pick_open(mut s, 3, s.mode.clone())
         }
-        let msg: str = "mode: "
-        msg.push(tui_mode_label(rt.settings.permission_mode))
-        msg.push("  (Shift+Tab cycles manual, auto-edits, auto, plan)")
-        s.lines.push(msg)
         return
     }
     if cmd == "/cost" {
@@ -2321,6 +2506,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
     state.model = rt.model.clone()
     state.mode = tui_mode_label(rt.settings.permission_mode)
     state.key_set = rt.settings.api_key.is_some()
+    state.key_env = rt.settings.key_env.clone()
     state.thinking = rt.settings.thinking.name().clone()
     tui_push_start_lines(mut state, rt)
     let ui = std.sync.Shared.new_mutex<TuiUi>(TuiUi { state, r, h, wake })
@@ -2376,6 +2562,15 @@ pub fn tui_run(mut rt: Runtime) -> u8
                         tui_models_fetch(mut u.state, rt.settings.clone())
                     }
                 } })
+            },
+            .Some(.PickValue { kind, value }) => {
+                if kind == 1 {
+                    std.sync.Shared.with_mutex(ui, { mut u => tui_apply_endpoint(mut u.state, mut rt, value.clone()) })
+                } else if kind == 2 {
+                    std.sync.Shared.with_mutex(ui, { mut u => tui_set_thinking(mut u.state, mut rt, value.clone()) })
+                } else {
+                    std.sync.Shared.with_mutex(ui, { mut u => tui_set_mode(mut u.state, mut rt, value.clone()) })
+                }
             },
             .Some(.PasteClipboard) => {
                 std.sync.Shared.with_mutex(ui, { mut u => tui_clipboard_paste(mut u.state, mut rt) })
