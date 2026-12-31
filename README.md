@@ -57,7 +57,9 @@ curl -fsSL https://raw.githubusercontent.com/dareljohnson/plasma/main/install.sh
 # options: --version X.Y.Z --root DIR --archive FILE --checksums FILE --no-modify-path --force
 ```
 
-Options (Windows): `-Version`, `-Root`, `-Archive`, `-Checksums`, `-NoPath`, `-Force`, `-Repo`.
+Options (Windows): `-Version`, `-Root`, `-Archive`, `-Checksums`, `-NoPath`, `-Force`, `-Repo`,
+`-AcceptPolicies`, `-NoShortcut` (skip the Start Menu shortcut), `-StartMenuDir <dir>` (override
+the shortcut folder).
 ## Updating and releases
 
 - **Automatic delivery:** an installed copy (from `install.ps1` / `install.sh`) checks the latest
