@@ -12,6 +12,7 @@ pub struct CliOptions {
     pub resume: Option<str>
     pub output_format: Option<str>
     pub max_turns: Option<u64>
+    pub thinking: Option<str> = .None
 }
 
 /// A parsed config document (`.plasma/config.toml` or the global config).
@@ -23,6 +24,7 @@ pub struct ConfigDoc {
     permission_mode: Option<str>
     max_turns: Option<u64>
     context_window: Option<u64>
+    thinking: Option<str>
 }
 
 /// Fully resolved settings for one Plasma run. `api_key` is never rendered.
@@ -35,6 +37,7 @@ pub struct Settings {
     pub model: str
     pub auto_model: bool
     pub permission_mode: PermissionMode
+    pub thinking: ThinkingMode = .Off
     pub max_turns: u64
     pub context_window: u64
     pub output_format: OutputFormat
@@ -60,6 +63,7 @@ priv fn config_doc_empty() -> ConfigDoc {
         permission_mode: .None,
         max_turns: .None,
         context_window: .None,
+        thinking: .None,
     }
 }
 
@@ -87,6 +91,7 @@ pub fn config_load_doc(text: str) -> ConfigDoc fails { ConfigError } {
         permission_mode: doc.get_str("permission_mode"),
         max_turns: config_doc_int_u64(doc, "max_turns"),
         context_window: config_doc_int_u64(doc, "context_window"),
+        thinking: doc.get_str("thinking"),
     }
 }
 
@@ -263,6 +268,12 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
         .None => fail ConfigError { message: "unknown permission mode '$mode_s'; use ask, accept-edits, yolo or plan" },
     }
 
+    let thinking_s: str = or_opt(cli.thinking, or_opt(config_env_str(env, "PLASMA_THINKING"), or_opt(project.thinking, global.thinking))) ?? "off"
+    let thinking: ThinkingMode = match ThinkingMode.parse(thinking_s.trim()) {
+        .Some(m) => m,
+        .None => fail ConfigError { message: "unknown thinking mode '$thinking_s'; use off, low, medium or high" },
+    }
+
     let max_turns: u64 = or_opt(cli.max_turns, or_opt(config_env_u64(env, "PLASMA_MAX_TURNS")?, or_opt(project.max_turns, global.max_turns))) ?? 40
     let context_window: u64 = or_opt(config_env_u64(env, "PLASMA_CONTEXT_WINDOW")?, or_opt(project.context_window, global.context_window)) ?? 128_000
 
@@ -281,6 +292,7 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
         model,
         auto_model: ep.auto_model,
         permission_mode,
+        thinking,
         max_turns,
         context_window,
         output_format,

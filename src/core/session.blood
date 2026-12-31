@@ -101,7 +101,7 @@ priv fn session_append(project_dir: str, id: str, move msg: Message) -> () needs
             line.push("\"role\":\"user\",\"text\":")
             line.push(json_quote(redact_text(text)))
         },
-        .Assistant { text, tool_calls } => {
+        .Assistant { text, tool_calls, .. } => {
             line.push("\"role\":\"assistant\",\"text\":")
             line.push(json_quote(redact_text(text)))
             line.push(",\"tool_calls\":[")
