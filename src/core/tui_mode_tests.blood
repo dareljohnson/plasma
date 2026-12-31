@@ -27,7 +27,7 @@ test "tui renders transcript, input line and status bar" {
     assert app.contains("hello world")
     assert app.contains("second line")
     assert app.contains("> hi there")
-    assert app.contains("m1 | ask | ready")
+    assert app.contains("m1 · ask · ready")
     assert app.contains("Allow tool?")
     assert app.contains("tool: write_file")
 }
@@ -682,4 +682,57 @@ test "tui /model without arguments opens the models view" {
         let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
         assert state.modal == 0
     }
+}
+
+test "tui styles transcript lines, panels and status segments from the theme" {
+    let th = tui.Theme.dark(std.sys.ColorDepth.Truecolor)
+    let banner = tui_line_options("██████╗ ██╗", th)
+    assert banner.bold
+    assert banner.foreground == th.accent.foreground
+    let user = tui_line_options("you> hello", th)
+    assert user.bold
+    assert user.foreground == th.title.foreground
+    let cmd = tui_line_options("> /model", th)
+    assert cmd.bold
+    assert cmd.foreground == th.accent.foreground
+    let tool = tui_line_options("> read_file", th)
+    assert tool.foreground == th.link.foreground
+    let ok = tui_line_options("ok read_file", th)
+    assert ok.foreground == th.ok.foreground
+    let bad = tui_line_options("x run_shell", th)
+    assert bad.foreground == th.danger.foreground
+    let err = tui_line_options("error: boom", th)
+    assert err.bold
+    assert err.foreground == th.danger.foreground
+    let warn = tui_line_options("warning: could not write .plasma/config.toml", th)
+    assert warn.foreground == th.warn.foreground
+    let plain = tui_line_options("assistant text", th)
+    assert !plain.bold
+    let panel_sel = tui_panel_line_options("> Close", th)
+    assert panel_sel.bold
+    assert panel_sel.foreground == th.accent.foreground
+    let panel_row = tui_panel_line_options("  Model: gpt-x", th)
+    assert panel_row.foreground == th.text.foreground
+    assert tui_status_color("ready".clone(), th) == th.ok.foreground
+    assert tui_status_color("error".clone(), th) == th.danger.foreground
+    assert tui_status_color("thinking...".clone(), th) == th.warn.foreground
+    assert tui_mode_color("manual".clone(), th) == th.warn.foreground
+    assert tui_mode_color("auto-edits".clone(), th) == th.link.foreground
+    assert tui_mode_color("auto".clone(), th) == th.ok.foreground
+    assert tui_mode_color("plan".clone(), th) == th.accent.foreground
+    assert tui_sanitize("plain".clone()) == "plain"
+    let cleaned = tui_sanitize("a\u{1b}[31mb".clone())
+    assert cleaned == "ab"
+    let state = tui_state_new()
+    state.endpoint = "openai".clone()
+    state.model = "gpt-x".clone()
+    state.mode = "auto-edits".clone()
+    state.status = "ready".clone()
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    app.draw { mut v => tui_draw(state, mut v) }
+    assert app.contains("openai · gpt-x · auto-edits · ready")
+    assert app.contains("Enter send · Tab complete")
+    let empty = tui_state_new()
+    app.draw { mut v => tui_draw(empty, mut v) }
+    assert app.contains("(no model)")
 }
