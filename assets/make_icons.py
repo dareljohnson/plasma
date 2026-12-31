@@ -1,181 +1,171 @@
-"""Generate raster Plasma logo assets (PNG + Windows ICO) from the plasma-logo.svg geometry.
+"""Generate the Plasma brand assets from the pixel PLASMA wordmark (issue #100).
+
+The brand is a pixel-art "PLASMA" wordmark in plasma red (#E8605B) on dark ink
+(#0F1216): block letters with two thin echo outlines trailing to the lower right.
+The icon is the P of the wordmark (with its echoes) on a rounded dark tile. The
+wordmark is traced as rectangles, so every output comes from the same geometry.
 
 Usage: python assets/make_icons.py
-Writes assets/plasma-logo.png (512), assets/plasma-logo-256.png and assets/plasma.ico.
+Writes (into assets/):
+  plasma-wordmark.svg   PLASMA wordmark + the words "written in Blood" (README header)
+  plasma-logo.svg       square icon (rounded tile + pixel P)
+  plasma-logo.png       512 px icon
+  plasma-logo-256.png   256 px icon (shipped as plasma.png for Linux launchers)
+  plasma.ico            Windows icon (16 .. 256)
+  plasma.icns           macOS icon (icp4 .. ic14)
 """
-import math
+import io
 import os
+import struct
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 
 OUT = os.path.dirname(os.path.abspath(__file__))
-S = 1024  # working canvas: 4x the 256-unit SVG viewBox
-K = S / 256.0
 
-MAGENTA = (255, 61, 166)
-VIOLET = (177, 92, 255)
-BLUE = (91, 140, 255)
-CYAN = (34, 211, 238)
-CORE = (255, 241, 250)
+BG = (15, 18, 22)     # #0F1216
+FG = (232, 96, 91)    # #E8605B
+BG_HEX = "#0F1216"
+FG_HEX = "#E8605B"
 
+WORDMARK_W = 468      # traced content: x 10..467, y 14..121
+WORDMARK_H = 130
+TAGLINE = "written in Blood"
 
-def sc(p):
-    return (p[0] * K, p[1] * K)
+# Pixel wordmark traced as rectangles (x, y, w, h) in the 468 x 130 wordmark space.
+RECTS = [
+    (10,14,54,7), (82,14,18,7), (163,14,45,7), (226,14,63,7), (298,14,27,7), (361,14,27,7),
+    (406,14,45,7), (10,21,62,2), (82,21,26,2), (163,21,53,2), (226,21,71,2), (298,21,35,2),
+    (361,21,35,2), (406,21,53,2), (10,23,54,2), (70,23,2,10), (82,23,18,2), (106,23,2,67),
+    (163,23,45,2), (214,23,2,10), (226,23,63,2), (295,23,2,21), (298,23,27,2), (331,23,2,10),
+    (361,23,27,2), (394,23,2,97), (406,23,45,2), (457,23,2,10), (10,25,58,2), (82,25,22,2),
+    (163,25,49,2), (226,25,67,2), (298,25,31,2), (361,25,31,2), (406,25,49,2), (10,27,54,6),
+    (66,27,2,6), (82,27,18,63), (102,27,2,63), (163,27,45,6), (210,27,2,6), (226,27,63,6),
+    (291,27,2,13), (298,27,27,6), (327,27,2,6), (361,27,27,6), (390,27,2,89), (406,27,45,6),
+    (453,27,2,6), (10,33,18,19), (55,33,18,7), (154,33,18,19), (199,33,18,7), (226,33,18,19),
+    (298,33,36,7), (352,33,36,19), (397,33,18,19), (442,33,18,7), (30,40,51,2), (174,40,51,2),
+    (246,40,47,2), (298,40,44,2), (417,40,51,2), (30,42,2,10), (55,42,18,2), (79,42,2,21),
+    (174,42,2,10), (199,42,18,2), (223,42,2,78), (246,42,2,10), (298,42,36,2), (340,42,2,10),
+    (417,42,2,10), (442,42,18,2), (466,42,2,78), (34,44,43,2), (178,44,43,2), (250,44,47,2),
+    (298,44,40,2), (421,44,43,2), (34,46,2,6), (55,46,18,6), (75,46,2,13), (178,46,2,6),
+    (199,46,18,6), (219,46,2,70), (250,46,2,6), (298,46,36,6), (336,46,2,6), (421,46,2,6),
+    (442,46,18,6), (462,46,2,70), (10,52,54,19), (154,52,63,19), (226,52,63,7), (298,52,18,57),
+    (325,52,36,7), (370,52,18,7), (397,52,63,19), (66,59,11,2), (226,59,71,2), (318,59,43,2),
+    (363,59,25,2), (66,61,2,17), (226,61,63,2), (295,61,2,59), (318,61,2,55), (325,61,36,2),
+    (363,61,2,17), (370,61,18,2), (70,63,11,2), (226,63,67,2), (322,63,39,2), (367,63,21,2),
+    (70,65,2,17), (226,65,63,6), (291,65,2,51), (322,65,2,55), (325,65,36,6), (367,65,2,17),
+    (370,65,18,44), (10,71,18,38), (154,71,18,38), (199,71,18,7), (228,71,2,11), (232,71,2,7),
+    (271,71,18,7), (327,71,2,11), (331,71,2,7), (334,71,18,7), (397,71,18,38), (442,71,18,7),
+    (30,78,38,2), (174,78,43,2), (232,78,57,2), (331,78,21,2), (354,78,11,2), (417,78,43,2),
+    (30,80,2,36), (174,80,2,36), (199,80,18,2), (271,80,18,2), (334,80,18,2), (354,80,2,17),
+    (417,80,2,36), (442,80,18,2), (34,82,38,2), (178,82,39,2), (228,82,61,2), (327,82,25,2),
+    (358,82,11,2), (421,82,39,2), (34,84,2,36), (178,84,2,36), (199,84,18,25), (271,84,18,6),
+    (334,84,18,6), (358,84,2,17), (421,84,2,36), (442,84,18,25), (82,90,63,7), (226,90,63,19),
+    (336,90,2,11), (340,90,2,7), (82,97,71,2), (340,97,16,2), (82,99,63,2), (151,99,2,21),
+    (82,101,67,2), (336,101,24,2), (82,103,63,6), (147,103,2,13), (12,109,2,11), (16,109,2,7),
+    (84,109,2,11), (88,109,2,7), (156,109,2,11), (160,109,2,7), (201,109,2,11), (205,109,2,7),
+    (228,109,2,11), (232,109,2,7), (300,109,2,11), (304,109,2,7), (372,109,2,11), (376,109,2,7),
+    (399,109,2,11), (403,109,2,7), (444,109,2,11), (448,109,2,7), (16,116,16,2), (88,116,61,2),
+    (160,116,16,2), (205,116,16,2), (232,116,61,2), (304,116,16,2), (376,116,16,2), (403,116,16,2),
+    (448,116,16,2), (12,120,24,2), (84,120,69,2), (156,120,24,2), (201,120,24,2), (228,120,69,2),
+    (300,120,24,2), (372,120,24,2), (399,120,24,2), (444,120,24,2),
+]
 
-
-def lerp(a, b, t):
-    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
-
-
-def plasma_color(y):
-    """Color along the filament by SVG y (top magenta -> violet -> blue -> cyan)."""
-    if y <= 52:
-        return MAGENTA
-    if y <= 128:
-        return lerp(MAGENTA, VIOLET, (y - 52) / 76.0)
-    if y <= 168:
-        return lerp(VIOLET, BLUE, (y - 128) / 40.0)
-    if y <= 208:
-        return lerp(BLUE, CYAN, (y - 168) / 40.0)
-    return CYAN
-
-
-def p_points():
-    pts = [(92, 208), (92, 124), (110, 112), (84, 98), (92, 84), (92, 52), (134, 52)]
-    # cubic bezier: (134,52) c1 (178,52) c2 (178,128) -> (134,128)
-    p0, c1, c2, p3 = (134, 52), (178, 52), (178, 128), (134, 128)
-    for i in range(1, 49):
-        t = i / 48.0
-        mt = 1 - t
-        x = mt**3 * p0[0] + 3 * mt**2 * t * c1[0] + 3 * mt * t**2 * c2[0] + t**3 * p3[0]
-        y = mt**3 * p0[1] + 3 * mt**2 * t * c1[1] + 3 * mt * t**2 * c2[1] + t**3 * p3[1]
-        pts.append((x, y))
-    pts.append((92, 128))
-    return pts
-
-
-def stroke_gradient(layer, pts, width, alpha=255, blur=0.0):
-    d = ImageDraw.Draw(layer)
-    scaled = [sc(p) for p in pts]
-    w = max(1, int(round(width * K)))
-    for i in range(len(scaled) - 1):
-        a, b = scaled[i], scaled[i + 1]
-        c = plasma_color((pts[i][1] + pts[i + 1][1]) / 2.0)
-        d.line([a, b], fill=(c[0], c[1], c[2], alpha), width=w)
-        r = w / 2.0
-        d.ellipse([b[0] - r, b[1] - r, b[0] + r, b[1] + r], fill=(c[0], c[1], c[2], alpha))
-    a0 = scaled[0]
-    r = w / 2.0
-    c0 = plasma_color(pts[0][1])
-    d.ellipse([a0[0] - r, a0[1] - r, a0[0] + r, a0[1] + r], fill=(c0[0], c0[1], c0[2], alpha))
-    if blur > 0:
-        layer = layer.filter(ImageFilter.GaussianBlur(blur * K))
-    return layer
+# The P glyph with its echoes spans x 10..80 (the L starts at x 82).
+ICON_X1 = 81
+ICON_TILE = 128
+ICON_DX, ICON_DY = 18, -4
 
 
-def star(cx, cy, r):
-    k = 0.3
-    return [sc(p) for p in [
-        (cx, cy - r), (cx + r * k, cy - r * k), (cx + r, cy), (cx + r * k, cy + r * k),
-        (cx, cy + r), (cx - r * k, cy + r * k), (cx - r, cy), (cx - r * k, cy - r * k),
-    ]]
+def icon_rects():
+    """The P of the wordmark, with its echo outlines, as icon-space rectangles."""
+    return [r for r in RECTS if r[0] + r[2] <= ICON_X1]
+
+
+def _rects_svg(rects):
+    return "\n".join(
+        '    <rect x="%d" y="%d" width="%d" height="%d"/>' % r for r in rects)
+
+
+def wordmark_svg():
+    """SVG for the README header: pixel wordmark + "written in Blood" beside it."""
+    text_x = WORDMARK_W + 24
+    width = text_x + 16 * 19 + 28
+    return "\n".join([
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" role="img" '
+        'aria-label="Plasma - written in Blood">' % (width, WORDMARK_H),
+        '  <rect width="%d" height="%d" fill="%s"/>' % (width, WORDMARK_H, BG_HEX),
+        '  <g fill="%s">' % FG_HEX,
+        _rects_svg(RECTS),
+        '  </g>',
+        '  <text x="%d" y="79" fill="%s" font-family="ui-monospace, \'Cascadia Mono\', '
+        'Consolas, Menlo, \'DejaVu Sans Mono\', monospace" font-size="30" '
+        'letter-spacing="0.5">%s</text>' % (text_x, FG_HEX, TAGLINE),
+        '</svg>',
+    ]) + "\n"
+
+
+def icon_svg():
+    """SVG for the square icon: rounded dark tile with the pixel P and its echoes."""
+    return "\n".join([
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" role="img" '
+        'aria-label="Plasma logo">' % (ICON_TILE, ICON_TILE),
+        '  <rect width="%d" height="%d" rx="28" fill="%s"/>' % (ICON_TILE, ICON_TILE, BG_HEX),
+        '  <g fill="%s" transform="translate(%d %d)">' % (FG_HEX, ICON_DX, ICON_DY),
+        _rects_svg(icon_rects()),
+        '  </g>',
+        '</svg>',
+    ]) + "\n"
+
+
+def icon_rgba(size):
+    """Render the icon (rounded tile + pixel P) at size x size, RGBA."""
+    k = size / float(ICON_TILE)
+    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([0, 0, size - 1, size - 1], radius=28 * k, fill=BG + (255,))
+    for (x, y, w, h) in icon_rects():
+        x0 = (x + ICON_DX) * k
+        y0 = (y + ICON_DY) * k
+        d.rectangle([x0, y0, x0 + w * k - 1, y0 + h * k - 1], fill=FG + (255,))
+    return im
+
+
+def _png_bytes(im):
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+# ICNS chunks: (type, pixel size). PNG payloads, the same set the old icon carried.
+ICNS_CHUNKS = (("icp4", 16), ("icp5", 32), ("icp6", 64), ("ic07", 128),
+               ("ic08", 256), ("ic09", 512), ("ic13", 256), ("ic14", 512))
+
+
+def icns_bytes(sizes):
+    chunks = []
+    for kind, px in ICNS_CHUNKS:
+        data = _png_bytes(sizes[px])
+        chunks.append(kind.encode("ascii") + struct.pack(">I", len(data) + 8) + data)
+    body = b"".join(chunks)
+    return b"icns" + struct.pack(">I", len(body) + 8) + body
 
 
 def main():
-    # Background vertical gradient
-    base = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    d = ImageDraw.Draw(base)
-    top, bot = (21, 12, 51), (6, 6, 15)
-    for y in range(S):
-        c = lerp(top, bot, y / (S - 1))
-        d.line([(0, y), (S, y)], fill=(c[0], c[1], c[2], 255))
-
-    # Radial plasma halo
-    halo = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    hd = ImageDraw.Draw(halo)
-    cx, cy, rmax = 128 * K, 132 * K, 104 * K
-    steps = 64
-    for i in range(steps, 0, -1):
-        t = i / steps
-        r = rmax * t
-        if t > 0.55:
-            c = lerp((139, 92, 246), (34, 211, 238), (t - 0.55) / 0.45)
-            a = int(70 * (1 - (t - 0.55) / 0.45))
-        else:
-            c = lerp((255, 46, 154), (139, 92, 246), t / 0.55)
-            a = int(140 * (1 - t * 0.5))
-        hd.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(c[0], c[1], c[2], a))
-    halo = halo.filter(ImageFilter.GaussianBlur(36))
-    base.alpha_composite(halo)
-
-    # Orbiting field rings
-    for angle, color, alpha, dashed in ((-32, CYAN, 150, False), (32, VIOLET, 115, True)):
-        ring = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        rd = ImageDraw.Draw(ring)
-        rx, ry = 108 * K, 38 * K
-        box = [128 * K - rx, 128 * K - ry, 128 * K + rx, 128 * K + ry]
-        if dashed:
-            segs = [(0, 200), (240, 300), (340, 360)]
-            for a0, a1 in segs:
-                rd.arc(box, a0, a1, fill=(color[0], color[1], color[2], alpha), width=int(3 * K))
-        else:
-            rd.ellipse(box, outline=(color[0], color[1], color[2], alpha), width=int(3 * K))
-        ring = ring.rotate(angle, resample=Image.BICUBIC, center=(128 * K, 128 * K))
-        ring = ring.filter(ImageFilter.GaussianBlur(1.5 * K))
-        base.alpha_composite(ring)
-
-    pts = p_points()
-
-    # Filament glow
-    glow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    glow = stroke_gradient(glow, pts, 30, alpha=190, blur=9)
-    base.alpha_composite(glow)
-
-    # Filament body
-    body = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    body = stroke_gradient(body, pts, 22, alpha=255, blur=0.6)
-    base.alpha_composite(body)
-
-    # White-hot core
-    core = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    cd = ImageDraw.Draw(core)
-    scaled = [sc(p) for p in pts]
-    w = int(6 * K)
-    for i in range(len(scaled) - 1):
-        cd.line([scaled[i], scaled[i + 1]], fill=(CORE[0], CORE[1], CORE[2], 235), width=w)
-        r = w / 2.0
-        b = scaled[i + 1]
-        cd.ellipse([b[0] - r, b[1] - r, b[0] + r, b[1] + r], fill=(CORE[0], CORE[1], CORE[2], 235))
-    core = core.filter(ImageFilter.GaussianBlur(2.5 * K))
-    base.alpha_composite(core)
-
-    # Sparks
-    for (sx, sy, sr, col) in ((204, 74, 12, (155, 243, 255)), (50, 185, 9, (255, 122, 198))):
-        sp = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        sd = ImageDraw.Draw(sp)
-        sd.polygon(star(sx, sy, sr), fill=(col[0], col[1], col[2], 255))
-        sd.ellipse([sc((sx - sr * 0.22, sy - sr * 0.22)), sc((sx + sr * 0.22, sy + sr * 0.22))], fill=(255, 255, 255, 255))
-        gl = sp.filter(ImageFilter.GaussianBlur(3 * K))
-        base.alpha_composite(gl)
-        base.alpha_composite(sp)
-
-    # Rounded tile mask + subtle border
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([4 * K, 4 * K, S - 4 * K, S - 4 * K], radius=56 * K, fill=255)
-    tile = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    tile.paste(base, (0, 0), mask)
-    border = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    ImageDraw.Draw(border).rounded_rectangle(
-        [4 * K, 4 * K, S - 4 * K, S - 4 * K], radius=56 * K,
-        outline=(177, 92, 255, 90), width=int(2 * K))
-    tile.alpha_composite(border)
-
-    big = tile.resize((512, 512), Image.LANCZOS)
-    big.save(os.path.join(OUT, "plasma-logo.png"))
-    mid = tile.resize((256, 256), Image.LANCZOS)
-    mid.save(os.path.join(OUT, "plasma-logo-256.png"))
-    mid.save(os.path.join(OUT, "plasma.ico"), sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-    print("wrote plasma-logo.png, plasma-logo-256.png, plasma.ico")
+    with open(os.path.join(OUT, "plasma-wordmark.svg"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(wordmark_svg())
+    with open(os.path.join(OUT, "plasma-logo.svg"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(icon_svg())
+    master = icon_rgba(1024)
+    sizes = {px: master.resize((px, px), Image.LANCZOS)
+             for px in (16, 24, 32, 48, 64, 128, 256, 512)}
+    sizes[512].save(os.path.join(OUT, "plasma-logo.png"))
+    sizes[256].save(os.path.join(OUT, "plasma-logo-256.png"))
+    master.save(os.path.join(OUT, "plasma.ico"), format="ICO",
+                sizes=[(px, px) for px in (16, 24, 32, 48, 64, 128, 256)])
+    with open(os.path.join(OUT, "plasma.icns"), "wb") as f:
+        f.write(icns_bytes(sizes))
+    print("wrote plasma-wordmark.svg, plasma-logo.svg, plasma-logo.png, "
+          "plasma-logo-256.png, plasma.ico, plasma.icns")
 
 
 if __name__ == "__main__":
