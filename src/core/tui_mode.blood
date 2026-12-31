@@ -23,6 +23,15 @@ pub enum TuiStep {
     CycleThinking
 }
 
+/// Apply the next agent mode (Shift+Tab, the configuration view's Agent mode row): the status bar
+/// label updates, the transcript stays untouched.
+pub fn tui_cycle_mode(mut s: TuiState, mut rt: Runtime) {
+    let next_mode = tui_mode_cycle(rt.settings.permission_mode)
+    rt.settings.permission_mode = next_mode
+    rt.gate = permission_gate(next_mode)
+    s.mode = tui_mode_label(next_mode)
+}
+
 priv fn permission_mode_name(m: PermissionMode) -> str {
     match m {
         .Ask => "ask",
@@ -1227,6 +1236,23 @@ priv fn tui_rebuild_tools(mut rt: Runtime) {
 }
 
 /// Handle one slash command in the TUI (configuration commands persist to `.plasma/config.toml`).
+/// Banner, usage hint and configuration hints: shown at startup and after `/clear`.
+priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) {
+    for bl in tui_banner_lines() {
+        s.lines.push(bl.clone())
+    }
+    s.lines.push("Type a message below, / for slash commands, /help for all commands, /quit to exit (Shift+Tab cycles the agent mode)".clone())
+    if rt.model.len() == 0 {
+        s.lines.push("No model configured yet: use /endpoint <name> and /model <name>, and /key <api key> when the key is not in the environment.".clone())
+    }
+    if rt.settings.key_env.len() > 0 && rt.settings.api_key.is_none() {
+        let hint: str = "No API key in the environment: set "
+        hint.push(rt.settings.key_env.clone())
+        hint.push(" or use /key <value> for this session only.")
+        s.lines.push(hint)
+    }
+}
+
 priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     let parts = line.split(" ")
@@ -1291,8 +1317,24 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         return
     }
     if cmd == "/clear" {
+        // Start a new session: empty conversation, a new session file, and a fresh screen
+        // (banner + hints only, none of the previous session's output).
         rt.state.messages = []
-        s.lines.push("conversation cleared (the session file keeps the history)".clone())
+        rt.state.usage = usage_zero()
+        rt.state.turns = 0
+        rt.turn_seq = 0
+        let now = std.perf.now_ns()
+        let id = session_new_id(now)
+        session_create(rt.settings.project_dir.clone(), SessionHeader {
+            id: id.clone(),
+            cwd: rt.workspace.clone(),
+            provider: rt.settings.kind.name(),
+            model: rt.model.clone(),
+            now_ns: now,
+        })
+        rt.session_id = id
+        s.lines = []
+        tui_push_start_lines(mut s, rt)
         return
     }
     if cmd == "/model" {
@@ -1466,19 +1508,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
     state.mode = tui_mode_label(rt.settings.permission_mode)
     state.key_set = rt.settings.api_key.is_some()
     state.thinking = rt.settings.thinking.name().clone()
-    for bl in tui_banner_lines() {
-        state.lines.push(bl.clone())
-    }
-    state.lines.push("Type a message below, / for slash commands, /help for all commands, /quit to exit (Shift+Tab cycles the agent mode)".clone())
-    if rt.model.len() == 0 {
-        state.lines.push("No model configured yet: use /endpoint <name> and /model <name>, and /key <api key> when the key is not in the environment.".clone())
-    }
-    if rt.settings.key_env.len() > 0 && rt.settings.api_key.is_none() {
-        let hint: str = "No API key in the environment: set "
-        hint.push(rt.settings.key_env.clone())
-        hint.push(" or use /key <value> for this session only.")
-        state.lines.push(hint)
-    }
+    tui_push_start_lines(mut state, rt)
     let ui = std.sync.Shared.new_mutex<TuiUi>(TuiUi { state, r, h, wake })
     let quit: bool = false
     while !quit {
@@ -1488,17 +1518,8 @@ pub fn tui_run(mut rt: Runtime) -> u8
             .Some(.Idle) => (),
             .Some(.Quit) => quit = true,
             .Some(.CycleMode) => {
-                let next_mode = tui_mode_cycle(rt.settings.permission_mode)
-                rt.settings.permission_mode = next_mode
-                rt.gate = permission_gate(next_mode)
-                let label = tui_mode_label(next_mode)
-                std.sync.Shared.with_mutex(ui, { mut u => {
-                    u.state.mode = label.clone()
-                    let l: str = "mode: "
-                    l.push(label.clone())
-                    l.push("  (Shift+Tab cycles manual, auto-edits, auto, plan; /mode saves)".clone())
-                    u.state.lines.push(l)
-                } })
+                // Only the status bar shows the change; nothing is echoed into the transcript.
+                std.sync.Shared.with_mutex(ui, { mut u => tui_cycle_mode(mut u.state, mut rt) })
             },
             .Some(.CycleEndpoint) => {
                 let next_ep = tui_next_endpoint(rt.settings.endpoint_name.clone())

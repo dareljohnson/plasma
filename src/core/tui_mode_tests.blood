@@ -782,3 +782,57 @@ test "tui /think sets and persists the thinking mode; the Thinking row cycles it
         assert app.contains("thinking high")
     }
 }
+
+test "tui /clear starts a new session and clears the screen" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let old_id = rt.session_id.clone()
+        rt.state.usage = Usage { input_tokens: 5, output_tokens: 7 }
+        let state = tui_state_new()
+        state.lines.push("you> hello".clone())
+        state.lines.push("old output".clone())
+        tui_command(mut state, mut rt, "/clear".clone())
+        assert rt.state.messages.len() == 0
+        assert rt.state.usage.input_tokens == 0 && rt.state.usage.output_tokens == 0
+        assert rt.session_id != old_id
+        let all: str = ""
+        for l in state.lines {
+            all.push(l.clone())
+            all.push("\n")
+        }
+        assert !all.contains("old output")
+        assert !all.contains("you> hello")
+        assert all.contains("Plasma v")
+        assert all.contains("Type a message below")
+        let dir = join_path(join_path(ws.clone(), ".plasma".clone()), "sessions".clone())
+        let new_rel: str = rt.session_id.clone()
+        new_rel.push(".jsonl")
+        assert (std.sys.Fs.exists(join_path(dir.clone(), new_rel)) ?? false)
+        let old_rel: str = old_id.clone()
+        old_rel.push(".jsonl")
+        assert (std.sys.Fs.exists(join_path(dir.clone(), old_rel)) ?? false)
+    }
+}
+
+test "tui mode cycle updates the status bar label without echoing to the transcript" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        state.lines.push("existing".clone())
+        tui_cycle_mode(mut state, mut rt)
+        assert rt.settings.permission_mode is .AcceptEdits
+        assert state.mode == "auto-edits"
+        assert state.lines.len() == 1
+        assert state.lines[0] == "existing"
+        let app = tui.TestApp.new<TuiMsg>(90, 24)
+        app.draw { mut v => tui_draw(state.clone(), mut v) }
+        assert app.contains("auto-edits")
+        assert !app.contains("mode: auto-edits")
+    }
+}
