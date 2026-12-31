@@ -44,7 +44,9 @@ The installers also create a per-user **launcher with the Plasma icon** so Plasm
 from the desktop's app launcher — replaced, never duplicated, when the installer runs again:
 Windows: Start Menu shortcut “Plasma” (target `<Root>\bin\plasma.exe`, icon `plasma.ico`);
 Linux: `~/.local/share/applications/plasma.desktop` (opens Plasma in a terminal, icon installed
-to `~/.local/share/icons/hicolor/256x256/apps/plasma.png`).
+to `~/.local/share/icons/hicolor/256x256/apps/plasma.png`); macOS: `~/Applications/Plasma.app`
+(opens Plasma in Terminal, icon `Plasma.icns`). Both Unix installers accept `--no-launcher` and
+`--launcher-dir DIR`.
 
 ```powershell
 # Windows 11 x64 (PowerShell)

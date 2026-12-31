@@ -111,8 +111,9 @@ jobs:
             # The Start Menu shortcut created by install.ps1 uses this icon.
             cp assets/plasma.ico "dist/$name/plasma.ico"
           else
-            # The Linux launcher (plasma.desktop) created by install.sh uses this icon.
+            # Launchers created by install.sh: Linux .desktop uses plasma.png, macOS .app uses plasma.icns.
             cp assets/plasma-logo-256.png "dist/$name/plasma.png"
+            cp assets/plasma.icns "dist/$name/plasma.icns"
           fi
           if [ "$TARGET" = "windows-x64" ]; then
             # Windows runners have no `zip`; Compress-Archive is built into PowerShell.
