@@ -117,7 +117,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: plasma-${{ matrix.target }}
-          path: dist/plasma-*
+          # Only the archive files: `dist/plasma-*` would also match the staging directory
+          # dist/plasma-<ver>-<target>/, which then broke the publish job's `sha256sum plasma-*`.
+          path: |
+            dist/plasma-*.zip
+            dist/plasma-*.tar.gz
           if-no-files-found: error
 
   release:
@@ -142,7 +146,11 @@ jobs:
       - name: Write SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum plasma-* > SHA256SUMS.txt
+          : > SHA256SUMS.txt
+          for f in plasma-*; do
+            if [ -f "$f" ]; then sha256sum "$f" >> SHA256SUMS.txt; fi
+          done
+          test -s SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Group the PRs and builds of this release
