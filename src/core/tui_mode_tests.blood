@@ -457,12 +457,13 @@ test "tui configuration view: rows, navigation and value changes" {
     assert lines[1] == "  Model: (not set)"
     assert lines[2] == "  API key: not set"
     assert lines[3] == "  Agent mode: manual"
-    assert lines[4] == "  Close"
+    assert lines[4] == "  Thinking: off"
+    assert lines[5] == "  Close"
     let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
     assert state.settings_index == 1
     let _ = tui_settings_key(mut state, terminal.KEY_UP)
     let _ = tui_settings_key(mut state, terminal.KEY_UP)
-    assert state.settings_index == 4
+    assert state.settings_index == 5
     let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
     assert state.settings_index == 0
     let ep = tui_settings_key(mut state, terminal.KEY_ENTER)
@@ -475,6 +476,10 @@ test "tui configuration view: rows, navigation and value changes" {
     assert mc is .CycleMode
     let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
     assert state.settings_index == 4
+    let tc = tui_settings_key(mut state, terminal.KEY_ENTER)
+    assert tc is .CycleThinking
+    let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+    assert state.settings_index == 5
     let _ = tui_settings_key(mut state, terminal.KEY_ENTER)
     assert state.modal == 0
 }
@@ -542,7 +547,7 @@ test "tui slash picker offers /config and the key handler routes modal 3 to the 
     let shift_tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: 0 }
     let st = tui_key_step(mut state, shift_tab)
     assert st is .Idle
-    assert tui_settings_rows() == 5
+    assert tui_settings_rows() == 6
 }
 
 test "tui models view lists models, marks the current one and picks with Enter" {
@@ -735,4 +740,45 @@ test "tui styles transcript lines, panels and status segments from the theme" {
     let empty = tui_state_new()
     app.draw { mut v => tui_draw(empty, mut v) }
     assert app.contains("(no model)")
+}
+
+test "tui /think sets and persists the thinking mode; the Thinking row cycles it" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        tui_command(mut state, mut rt, "/think high".clone())
+        assert rt.settings.thinking is .High
+        assert state.thinking == "high"
+        let cfg_path = join_path(join_path(ws.clone(), ".plasma".clone()), "config.toml".clone())
+        let cfg = match fs_read_text_opt(cfg_path.clone()) {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        assert cfg.contains("thinking = \"high\"")
+        tui_command(mut state, mut rt, "/think nonsense".clone())
+        assert rt.settings.thinking is .High
+        tui_command(mut state, mut rt, "/think off".clone())
+        assert rt.settings.thinking is .Off
+        assert state.thinking == "off"
+        // the configuration view's Thinking row triggers the cycle step
+        state.modal = 3
+        state.settings_index = 4
+        let step = tui_settings_key(mut state, terminal.KEY_ENTER)
+        assert step is .CycleThinking
+        // the status bar shows the thinking level only when it is on
+        state.modal = 0
+        state.model = "m1".clone()
+        state.mode = "manual".clone()
+        state.status = "ready".clone()
+        state.lines = []
+        let app = tui.TestApp.new<TuiMsg>(90, 24)
+        app.draw { mut v => tui_draw(state.clone(), mut v) }
+        assert !app.contains("thinking ")
+        state.thinking = "high".clone()
+        app.draw { mut v => tui_draw(state.clone(), mut v) }
+        assert app.contains("thinking high")
+    }
 }

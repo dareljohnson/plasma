@@ -14,10 +14,12 @@ pub struct StreamAcc {
     pub stop_reason: StopReason
     pub usage: Usage
     pub done: bool
+    pub thinking: str
+    pub thinking_signature: str
 }
 
 priv fn stream_acc_new() -> StreamAcc {
-    StreamAcc { text: "", tool_calls: [], stop_reason: .Other, usage: usage_zero(), done: false }
+    StreamAcc { text: "", tool_calls: [], stop_reason: .Other, usage: usage_zero(), done: false, thinking: "", thinking_signature: "" }
 }
 
 priv fn acc_ensure(mut acc: StreamAcc, idx: u64) {
@@ -48,11 +50,15 @@ priv fn parse_stop_reason(s: str) -> StopReason {
 
 /// Anthropic Messages request body (streaming, tools, system prompt).
 priv fn anthropic_request_body(move req: ChatRequest) -> str {
-    let ChatRequest { model, system, messages, tools, max_tokens } = req
+    let ChatRequest { model, system, messages, tools, max_tokens, thinking } = req
+    let budget: u64 = thinking.budget()
+    let base_max: u64 = if max_tokens == 0 { 8192 } else { max_tokens }
+    let need: u64 = if budget > 0 { budget + 4096 } else { 0 }
+    let eff_max: u64 = if base_max < need { need } else { base_max }
     let out: str = "{\"model\":"
     out.push(json_quote(model))
     out.push(",\"max_tokens\":")
-    std.text.push_u64(mut out, if max_tokens == 0 { 8192 } else { max_tokens })
+    std.text.push_u64(mut out, eff_max)
     out.push(",\"stream\":true,\"system\":")
     out.push(json_quote(system))
     out.push(",\"messages\":[")
@@ -68,10 +74,21 @@ priv fn anthropic_request_body(move req: ChatRequest) -> str {
                 out.push(json_quote(text))
                 out.push("}]}")
             },
-            .Assistant { text, tool_calls } => {
+            .Assistant { text, tool_calls, thinking, thinking_signature } => {
                 out.push("{\"role\":\"assistant\",\"content\":[")
                 let wrote = false
+                if budget > 0 && (thinking.len() > 0 || thinking_signature.len() > 0) {
+                    out.push("{\"type\":\"thinking\",\"thinking\":")
+                    out.push(json_quote(thinking))
+                    out.push(",\"signature\":")
+                    out.push(json_quote(thinking_signature))
+                    out.push("}")
+                    wrote = true
+                }
                 if text.len() > 0 {
+                    if wrote {
+                        out.push(",")
+                    }
                     out.push("{\"type\":\"text\",\"text\":")
                     out.push(json_quote(text))
                     out.push("}")
@@ -129,16 +146,25 @@ priv fn anthropic_request_body(move req: ChatRequest) -> str {
         }
         out.push("]")
     }
+    if budget > 0 {
+        out.push(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
+        std.text.push_u64(mut out, budget)
+        out.push("}")
+    }
     out.push("}")
     out
 }
 
 /// OpenAI-compatible Chat Completions request body (streaming, tools).
 priv fn openai_request_body(move req: ChatRequest) -> str {
-    let ChatRequest { model, system, messages, tools, max_tokens } = req
+    let ChatRequest { model, system, messages, tools, max_tokens, thinking } = req
     let _ = max_tokens
     let out: str = "{\"model\":"
     out.push(json_quote(model))
+    if !(thinking is .Off) {
+        out.push(",\"reasoning_effort\":")
+        out.push(json_quote(thinking.effort()))
+    }
     out.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[")
     let first = true
     if system.len() > 0 {
@@ -158,7 +184,7 @@ priv fn openai_request_body(move req: ChatRequest) -> str {
                 out.push(json_quote(text))
                 out.push("}")
             },
-            .Assistant { text, tool_calls } => {
+            .Assistant { text, tool_calls, .. } => {
                 out.push("{\"role\":\"assistant\",\"content\":")
                 out.push(json_quote(text))
                 if tool_calls.len() > 0 {
@@ -218,9 +244,14 @@ priv fn openai_request_body(move req: ChatRequest) -> str {
 /// Request body for the OpenAI Responses API (`/responses`): `instructions` + typed `input`
 /// items (`message`, `function_call`, `function_call_output`) and flat function tools.
 priv fn responses_request_body(move req: ChatRequest) -> str {
-    let ChatRequest { model, system, messages, tools, max_tokens } = req
+    let ChatRequest { model, system, messages, tools, max_tokens, thinking } = req
     let out: str = "{\"model\":"
     out.push(json_quote(model))
+    if !(thinking is .Off) {
+        out.push(",\"reasoning\":{\"effort\":")
+        out.push(json_quote(thinking.effort()))
+        out.push("}")
+    }
     if system.len() > 0 {
         out.push(",\"instructions\":")
         out.push(json_quote(system))
@@ -238,7 +269,7 @@ priv fn responses_request_body(move req: ChatRequest) -> str {
                 out.push(json_quote(text))
                 out.push("}")
             },
-            .Assistant { text, tool_calls } => {
+            .Assistant { text, tool_calls, .. } => {
                 if text.len() > 0 {
                     if !first {
                         out.push(",")
@@ -371,6 +402,16 @@ priv fn anthropic_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (),
                 if pj.len() > 0 {
                     acc_ensure(mut acc, idx)
                     acc.tool_calls[idx].arguments.push(pj)
+                }
+            } else if dty == "thinking_delta" {
+                let t = j_str(dc, "thinking")?
+                if t.len() > 0 {
+                    acc.thinking.push(t)
+                }
+            } else if dty == "signature_delta" {
+                let sig = j_str(dc, "signature")?
+                if sig.len() > 0 {
+                    acc.thinking_signature.push(sig)
                 }
             }
         }
@@ -597,7 +638,7 @@ priv fn stream_finish(acc: StreamAcc) -> TurnResult fails { ProviderError } {
     if stop_reason is .Other {
         fail ProviderError { message: "provider returned no content", retryable: true }
     }
-    TurnResult { text: acc.text.clone(), tool_calls: calls, stop_reason, usage: acc.usage }
+    TurnResult { text: acc.text.clone(), tool_calls: calls, stop_reason, usage: acc.usage, thinking: acc.thinking.clone(), thinking_signature: acc.thinking_signature.clone() }
 }
 
 /// Base URL without trailing slashes.

@@ -672,3 +672,111 @@ test "fake demo stream: streamed text, run_shell call, ask_user_question call an
         assert t4.tool_calls[0].name == "run_shell"
     }
 }
+
+// ---------------------------------------------------------------- thinking modes
+
+test "thinking modes: parse, names, cycle, effort and budget" {
+    assert ThinkingMode.parse("off".clone()) is .Some(.Off)
+    assert ThinkingMode.parse("none".clone()) is .Some(.Off)
+    assert ThinkingMode.parse("low".clone()) is .Some(.Low)
+    assert ThinkingMode.parse("think".clone()) is .Some(.Low)
+    assert ThinkingMode.parse("medium".clone()) is .Some(.Medium)
+    assert ThinkingMode.parse("think-hard".clone()) is .Some(.Medium)
+    assert ThinkingMode.parse("high".clone()) is .Some(.High)
+    assert ThinkingMode.parse("ultrathink".clone()) is .Some(.High)
+    assert ThinkingMode.parse("max".clone()) is .Some(.High)
+    assert ThinkingMode.parse("extreme".clone()) is .None
+    let off: ThinkingMode = .Off
+    let low: ThinkingMode = .Low
+    let medium: ThinkingMode = .Medium
+    let high: ThinkingMode = .High
+    assert off.name() == "off"
+    assert high.name() == "high"
+    assert off.cycle() is .Low
+    assert low.cycle() is .Medium
+    assert medium.cycle() is .High
+    assert high.cycle() is .Off
+    assert high.effort() == "high"
+    assert off.effort() == ""
+    assert off.budget() == 0
+    assert low.budget() == 1024
+    assert medium.budget() == 4096
+    assert high.budget() == 16384
+}
+
+test "anthropic body sends a thinking budget and raises max_tokens" {
+    let req = ChatRequest { model: "claude-test", system: "", messages: [Message.User { text: "hi" }], tools: [], max_tokens: 8192, thinking: .High }
+    let body = anthropic_request_body(move req)
+    assert body.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16384}")
+    assert body.contains("\"max_tokens\":20480")
+    let req2 = ChatRequest { model: "claude-test", system: "", messages: [Message.User { text: "hi" }], tools: [], max_tokens: 8192, thinking: .Medium }
+    let body2 = anthropic_request_body(move req2)
+    assert body2.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096}")
+    assert body2.contains("\"max_tokens\":8192")
+    let req3 = ChatRequest { model: "claude-test", system: "", messages: [Message.User { text: "hi" }], tools: [], max_tokens: 8192 }
+    let body3 = anthropic_request_body(move req3)
+    assert !body3.contains("thinking")
+}
+
+test "anthropic body echoes the thinking block with its signature only when thinking is on" {
+    let req = ChatRequest {
+        model: "claude-test",
+        system: "",
+        messages: [
+            Message.User { text: "read a.txt" },
+            Message.Assistant { text: "sure", tool_calls: [ToolCall { id: "t1", name: "read_file", arguments: "{\"path\":\"a.txt\"}" }], thinking: "I should read the file.", thinking_signature: "sig-abc" },
+            Message.Tool { call_id: "t1", name: "read_file", content: "hi", is_error: false },
+        ],
+        tools: [],
+        max_tokens: 8192,
+        thinking: .Low,
+    }
+    let body = anthropic_request_body(move req)
+    assert body.contains("{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"I should read the file.\",\"signature\":\"sig-abc\"},{\"type\":\"text\",\"text\":\"sure\"}")
+    let req2 = ChatRequest {
+        model: "claude-test",
+        system: "",
+        messages: [Message.Assistant { text: "sure", tool_calls: [], thinking: "hidden", thinking_signature: "sig-abc" }],
+        tools: [],
+        max_tokens: 8192,
+    }
+    let body2 = anthropic_request_body(move req2)
+    assert !body2.contains("thinking")
+    assert !body2.contains("sig-abc")
+}
+
+test "openai and responses bodies send reasoning effort for thinking modes" {
+    let req = ChatRequest { model: "gpt-test", system: "", messages: [], tools: [], max_tokens: 0, thinking: .Medium }
+    let body = openai_request_body(move req)
+    assert body.contains(",\"reasoning_effort\":\"medium\"")
+    let req2 = ChatRequest { model: "gpt-test", system: "", messages: [], tools: [], max_tokens: 0 }
+    let body2 = openai_request_body(move req2)
+    assert !body2.contains("reasoning")
+    let req3 = ChatRequest { model: "gpt-test", system: "sys", messages: [], tools: [], max_tokens: 0, thinking: .Low }
+    let body3 = responses_request_body(move req3)
+    assert body3.contains(",\"reasoning\":{\"effort\":\"low\"}")
+    let req4 = ChatRequest { model: "gpt-test", system: "sys", messages: [], tools: [], max_tokens: 0 }
+    let body4 = responses_request_body(move req4)
+    assert !body4.contains("reasoning")
+}
+
+test "anthropic stream accumulates thinking text and signature into the turn" {
+    let acc = stream_acc_new()
+    let emitted: bool = false
+    let said: str = ""
+    let r1: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}".clone(), { t => said.push(t) }, mut emitted)? }
+    let r2: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me \"}}".clone(), { t => said.push(t) }, mut emitted)? }
+    let r3: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think\"}}".clone(), { t => said.push(t) }, mut emitted)? }
+    let r4: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-\"}}".clone(), { t => said.push(t) }, mut emitted)? }
+    let r5: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"xyz\"}}".clone(), { t => said.push(t) }, mut emitted)? }
+    let r6: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}".clone(), { t => said.push(t) }, mut emitted)? }
+    assert r1.is_ok() && r2.is_ok() && r3.is_ok() && r4.is_ok() && r5.is_ok() && r6.is_ok()
+    assert acc.thinking == "let me think"
+    assert acc.thinking_signature == "sig-xyz"
+    assert said == "answer"
+    assert emitted
+    let turn = stream_finish(acc) catch { ProviderError { .. } => { assert false; return } }
+    assert turn.thinking == "let me think"
+    assert turn.thinking_signature == "sig-xyz"
+    assert turn.text == "answer"
+}
