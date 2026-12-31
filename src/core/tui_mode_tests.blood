@@ -1070,3 +1070,65 @@ test "transcript follows the tail and PageUp/PageDown scroll back" {
     app.draw { mut v => tui_draw(state.clone(), mut v) }
     assert app.text().contains("row-59")
 }
+
+test "mouse wheel and scrollbar drag scroll the transcript" {
+    let state = tui_state_new()
+    for i in 0..60 {
+        let l: str = "row-"
+        std.text.push_u64(mut l, i)
+        state.lines.push(l)
+    }
+    // 80x24: visible = 24 - 7 = 17 rows; top = 60 - 17 = 43 rows above the tail.
+    assert tui_visible_rows(state.clone(), 24) == 17
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    // Wheel up 3 rows: the view no longer shows the tail.
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_SCROLL_UP, 0, 10, 5, 80, 24)
+    assert state.scroll_back == 3
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let t1 = app.text()
+    assert !t1.contains("row-59")
+    assert t1.contains("row-40")
+    // Wheel down returns to the tail; further wheel down stays there.
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_SCROLL_DOWN, 0, 10, 5, 80, 24)
+    assert state.scroll_back == 0
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_SCROLL_DOWN, 0, 10, 5, 80, 24)
+    assert state.scroll_back == 0
+    // Wheel up past the top clamps at the first row instead of scrolling into a dead zone.
+    for _ in 0..20 {
+        let _ = tui_mouse_apply(mut state, terminal.MOUSE_SCROLL_UP, 0, 10, 5, 80, 24)
+    }
+    assert state.scroll_back == 43
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.text().contains("row-0")
+    // Press on the scrollbar column (cols - 2 = 78) at the bottom viewport row jumps to the tail.
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_PRESS, 0, 78, 17, 80, 24)
+    assert state.scroll_drag
+    assert state.scroll_back == 0
+    // Dragging to the top row scrolls back to the first line.
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_DRAG, 0, 78, 1, 80, 24)
+    assert state.scroll_back == 43
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.text().contains("row-0")
+    // Release ends the drag; later drags without a press are ignored.
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_RELEASE, 0, 78, 1, 80, 24)
+    assert !state.scroll_drag
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_DRAG, 0, 78, 17, 80, 24)
+    assert state.scroll_back == 43
+    // Pressing in the middle of the track centres the thumb there (row 10 -> local 9 -> back 20).
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_PRESS, 0, 78, 10, 80, 24)
+    assert state.scroll_drag
+    assert state.scroll_back == 20
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_RELEASE, 0, 78, 10, 80, 24)
+    // Pressing elsewhere (transcript text) does not start a drag.
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_PRESS, 0, 10, 5, 80, 24)
+    assert !state.scroll_drag
+    // A modal (config, models, approval) swallows mouse events.
+    state.modal = 3
+    let _ = tui_mouse_apply(mut state, terminal.MOUSE_SCROLL_DOWN, 0, 10, 5, 80, 24)
+    assert state.scroll_back == 20
+    // PageUp can overshoot the top; the poll clamp (same as tui_scroll_clamp) pins it back.
+    state.modal = 0
+    state.scroll_back = 50
+    tui_scroll_clamp(mut state, 24)
+    assert state.scroll_back == 43
+}
