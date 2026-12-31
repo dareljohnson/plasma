@@ -294,3 +294,4 @@ else
 fi
 
 say "plasma $ver installed: $ver_dir/plasma (command: $link)"
+say "Alpha: Plasma is alpha software - use with caution; features and behaviour may change or break between releases."

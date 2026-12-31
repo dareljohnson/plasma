@@ -9,6 +9,8 @@ server tools), gates risky actions behind approval, and persists sessions.
 
 Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 
+> **Alpha software** — Plasma is in early alpha. Use it with caution: features and behaviour may change or break between releases.
+>
 > Status: v0.2.24. Implemented and tested: providers (Anthropic, OpenAI-compatible Chat Completions, and the
 > OpenAI Responses API via `--provider responses` for reasoning models such as `gpt-6.3-astra`), the agent loop,
 > workspace tools (read/write/edit/glob/grep, shell, web_fetch, ask_user_question, todo_write, memory, skill,

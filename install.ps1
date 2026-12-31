@@ -214,6 +214,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     }
 
     Write-Host "plasma $ver installed: $target (command: $shim)"
+    Write-Host "Alpha: Plasma is alpha software - use with caution; features and behaviour may change or break between releases."
     if (-not $NoPath) {
         Write-Host "PLASMA_HOME=$Root set for the user; $binDir added to the user PATH and to this session"
         Write-Host "Run 'plasma' in this window (when installed with irm ... | iex) or open a new terminal"
