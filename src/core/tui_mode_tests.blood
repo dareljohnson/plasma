@@ -58,7 +58,12 @@ test "tui key handling edits the input and submits commands; mode switching work
         assert text == "/cost"
         assert state.input == ""
         tui_command(mut state, mut rt, text)
-        assert state.lines[state.lines.len() - 1].contains("tokens: input 0")
+        // /cost opens the Cost info dialog instead of printing into the transcript
+        assert state.modal == 7
+        assert state.info_title == "Cost"
+        assert state.info_lines[0].contains("tokens: input 0")
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.modal == 0
         tui_command(mut state, mut rt, "/mode yolo".clone())
         assert rt.settings.permission_mode is .Yolo
         assert state.mode == "auto"
@@ -917,6 +922,71 @@ test "tui /key without arguments opens the API key dialog; Enter returns the typ
         app.draw { mut v => tui_draw(state.clone(), mut v) }
         assert app.contains("API key")
         assert app.contains("key env: OPENAI_API_KEY  (set)")
+    }
+}
+
+test "tui /help, /mcp, /memory, /skills and /cost open info dialogs" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        // /help opens the Help dialog with the command catalogue (no inline transcript output)
+        let before = state.lines.len()
+        tui_command(mut state, mut rt, "/help".clone())
+        assert state.modal == 7
+        assert state.info_title == "Help"
+        assert state.info_lines.len() == tui_commands().len() + 1
+        assert state.lines.len() == before
+        let shown = tui_info_lines(state.clone())
+        assert shown.len() == tui_info_window()
+        assert shown[0] == "Commands:"
+        // Down scrolls one row, PageDown a window (clamped to the last page), PageUp back to the top
+        let max_start = state.info_lines.len() - tui_info_window()
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+        assert state.info_scroll == 1
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_DOWN))
+        assert state.info_scroll == max_start
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_UP))
+        assert state.info_scroll == 0
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+        assert state.info_scroll == 1
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+        assert state.info_scroll == 0
+        // the overlay draws the title, windowed rows and the hint
+        let app = tui.TestApp.new<TuiMsg>(90, 24)
+        app.draw { mut v => tui_draw(state.clone(), mut v) }
+        assert app.contains("Help")
+        assert app.contains("Commands:")
+        assert app.contains("Up/Down scroll | Esc close")
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.modal == 0
+        // /mcp lists MCP servers in a dialog
+        tui_command(mut state, mut rt, "/mcp".clone())
+        assert state.modal == 7
+        assert state.info_title == "MCP servers"
+        assert state.info_lines.len() > 0
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        // /memory shows the remembered rules (none yet)
+        tui_command(mut state, mut rt, "/memory".clone())
+        assert state.modal == 7
+        assert state.info_title == "Memory"
+        assert state.info_lines[0] == "no remembered rules"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        // /skills lists discovered skills in a dialog
+        tui_command(mut state, mut rt, "/skills".clone())
+        assert state.modal == 7
+        assert state.info_title == "Skills"
+        assert state.info_lines.len() > 0
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        // /cost shows the token usage in a dialog
+        tui_command(mut state, mut rt, "/cost".clone())
+        assert state.modal == 7
+        assert state.info_title == "Cost"
+        assert state.info_lines[0].contains("tokens: input 0")
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.modal == 0
     }
 }
 

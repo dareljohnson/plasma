@@ -206,6 +206,10 @@ pub struct TuiState {
     /// API key dialog (modal 6): the key being typed and the endpoint's key environment variable.
     pub key_buf: str
     pub key_env: str
+    /// Info dialog (modal 7): read-only listing (/help, /mcp, /memory, /skills, /cost) and its scroll.
+    pub info_title: str
+    pub info_lines: Vec<str>
+    pub info_scroll: u64
     pub endpoint: str
     pub model: str
     pub mode: str
@@ -291,6 +295,9 @@ pub fn tui_state_new() -> TuiState {
         pick_index: 0,
         key_buf: "",
         key_env: "",
+        info_title: "",
+        info_lines: [],
+        info_scroll: 0,
         endpoint: "",
         model: "",
         mode: "",
@@ -1141,7 +1148,15 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
         }
         v.text("Enter send · Tab complete · Shift+Tab mode · /help · /quit · Ctrl-C quits", .{ foreground: th.quiet.foreground })
     }
-    if s.modal == 6 {
+    if s.modal == 7 {
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+            v.text(tui_sanitize(s.info_title.clone()), .{ foreground: th.accent.foreground, bold: true })
+            for line in tui_info_lines(s) {
+                v.text_untrusted(line, tui_panel_line_options(line, th))
+            }
+            v.text("Up/Down scroll | Esc close".clone(), .{ foreground: th.quiet.foreground })
+        }
+    } else if s.modal == 6 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text("API key".clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_key_lines(s) {
@@ -1307,6 +1322,9 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     }
     if s.modal == 6 {
         return tui_key_dialog_key(mut s, code)
+    }
+    if s.modal == 7 {
+        return tui_info_key(mut s, code)
     }
     if s.modal != 0 {
         return .Idle
@@ -2302,6 +2320,65 @@ pub fn tui_key_dialog_key(mut s: TuiState, code: u32) -> TuiStep {
     .Idle
 }
 
+/// Rows of the info dialog shown at once (the listing is windowed when longer).
+pub fn tui_info_window() -> u64 {
+    12
+}
+
+/// Open the read-only info dialog (modal 7) with `title` and `lines` (e.g. /help, /mcp).
+pub fn tui_info_open(mut s: TuiState, title: str, lines: Vec<str>) {
+    s.modal = 7
+    s.info_title = title.clone()
+    s.info_lines = lines.clone()
+    s.info_scroll = 0
+}
+
+/// Windowed lines of the info dialog: scrolled by `info_scroll`, at most tui_info_window() rows.
+pub fn tui_info_lines(s: TuiState) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.info_lines.len()
+    let w = tui_info_window()
+    let max_start = n.saturating_sub(w)
+    let start = if s.info_scroll > max_start { max_start } else { s.info_scroll }
+    let end0 = start + w
+    let end = if end0 > n { n } else { end0 }
+    for i in start..end {
+        out.push(s.info_lines[i].clone())
+    }
+    out
+}
+
+/// Keys while the info dialog (modal 7) is open: Up/Down one row, PageUp/PageDown a window, Esc closes.
+pub fn tui_info_key(mut s: TuiState, code: u32) -> TuiStep {
+    if code == terminal.KEY_ESCAPE {
+        s.modal = 0
+        return .Idle
+    }
+    let n = s.info_lines.len()
+    let w = tui_info_window()
+    let max_start = n.saturating_sub(w)
+    if code == terminal.KEY_UP {
+        s.info_scroll = s.info_scroll.saturating_sub(1)
+        return .Idle
+    }
+    if code == terminal.KEY_DOWN {
+        if s.info_scroll < max_start {
+            s.info_scroll += 1
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_PAGE_UP {
+        s.info_scroll = s.info_scroll.saturating_sub(w)
+        return .Idle
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let next = s.info_scroll + w
+        s.info_scroll = if next > max_start { max_start } else { next }
+        return .Idle
+    }
+    .Idle
+}
+
 /// Parse and apply a thinking level, save it to the project config and echo the result.
 pub fn tui_set_thinking(mut s: TuiState, mut rt: Runtime, name: str) needs { std.sys.Fs } {
     match ThinkingMode.parse(name.trim()) {
@@ -2443,9 +2520,7 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     let parts = line.split(" ")
     let cmd = parts[0].trim()
     if cmd == "/help" {
-        for l in tui_help_lines() {
-            s.lines.push(l.clone())
-        }
+        tui_info_open(mut s, "Help".clone(), tui_help_lines())
         return
     }
     if cmd == "/config" || cmd == "/settings" {
@@ -2588,7 +2663,8 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         std.text.push_u64(mut out, rt.state.usage.input_tokens)
         out.push(", output ")
         std.text.push_u64(mut out, rt.state.usage.output_tokens)
-        s.lines.push(out)
+        let lines: Vec<str> = [out]
+        tui_info_open(mut s, "Cost".clone(), lines)
         return
     }
     if cmd == "/mcp" {
@@ -2638,32 +2714,38 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
             return
         }
         let text = mcp_manager_status_text(rt.mcp)
+        let lines: Vec<str> = []
         for l in text.split("\n") {
             if l.len() > 0 {
-                s.lines.push(l.clone())
+                lines.push(l.clone())
             }
         }
+        tui_info_open(mut s, "MCP servers".clone(), lines)
         return
     }
     if cmd == "/memory" {
         let sec = memory_section(rt.settings.project_dir.clone(), rt.settings.global_dir.clone())
+        let lines: Vec<str> = []
         if sec.len() == 0 {
-            s.lines.push("no remembered rules".clone())
+            lines.push("no remembered rules".clone())
         } else {
             for l in sec.split("\n") {
-                s.lines.push(l.clone())
+                lines.push(l.clone())
             }
         }
+        tui_info_open(mut s, "Memory".clone(), lines)
         return
     }
     if cmd == "/skills" {
         let home = skills_home(std.sys.Env.snapshot())
         let text = skills_listing(skills_discover(rt.workspace.clone(), home))
+        let lines: Vec<str> = []
         for l in text.split("\n") {
             if l.len() > 0 {
-                s.lines.push(l.clone())
+                lines.push(l.clone())
             }
         }
+        tui_info_open(mut s, "Skills".clone(), lines)
         return
     }
     let msg: str = "unknown command '"
