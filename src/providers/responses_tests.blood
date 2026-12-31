@@ -22,9 +22,9 @@ test "responses api body and events map to a tool-use turn" {
     let acc = stream_acc_new()
     let emitted: bool = false
     let said: str = ""
-    let r1: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc, "{\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}", { t => said.push(t) }, mut emitted)? }
-    let r2: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc, "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"glob\",\"arguments\":\"x\"}}", { _t => () }, mut emitted)? }
-    let r3: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc, "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}", { _t => () }, mut emitted)? }
+    let r1: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc, "{\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}", { t => said.push(t) }, { _t => () }, mut emitted)? }
+    let r2: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc, "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"glob\",\"arguments\":\"x\"}}", { _t => () }, { _t => () }, mut emitted)? }
+    let r3: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc, "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}", { _t => () }, { _t => () }, mut emitted)? }
     assert r1.is_ok()
     assert r2.is_ok()
     assert r3.is_ok()
@@ -44,7 +44,7 @@ test "responses api body and events map to a tool-use turn" {
 test "responses api failed response surfaces an error" {
     let acc = stream_acc_new()
     let emitted: bool = false
-    let r: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc, "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"quota exceeded\"}}}", { _t => () }, mut emitted)? }
+    let r: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc, "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"quota exceeded\"}}}", { _t => () }, { _t => () }, mut emitted)? }
     let .Ok(opt_err) = r else {
         assert false
         return
