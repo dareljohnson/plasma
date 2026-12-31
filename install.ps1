@@ -5,9 +5,11 @@
 
 .DESCRIPTION
     Downloads plasma-<ver>-windows-x64.zip and SHA256SUMS.txt from GitHub Releases, verifies the
-    SHA-256 fail-closed, installs under <Root>\<ver> with a <Root>\bin\plasma.exe shim, and sets
+    SHA-256 fail-closed, installs under <Root>\<ver> with a <Root>\bin\plasma.exe shim, sets
     the User environment idempotently: PLASMA_HOME=<Root> and <Root>\bin prepended to PATH (no
-    duplicates), then broadcasts WM_SETTINGCHANGE. Re-running is safe.
+    duplicates), then broadcasts WM_SETTINGCHANGE, and creates a per-user Start Menu shortcut
+    "Plasma" (target: the shim, icon: <Root>\<ver>\plasma.ico when the archive ships it).
+    Re-running is safe (the shortcut is replaced, never duplicated).
 
 .EXAMPLE
     pwsh -NoProfile -File install.ps1
@@ -28,7 +30,9 @@ param(
     [string]$Checksums = "",
     [switch]$NoPath,
     [switch]$Force,
-    [switch]$AcceptPolicies
+    [switch]$AcceptPolicies,
+    [switch]$NoShortcut,
+    [string]$StartMenuDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,6 +41,19 @@ Set-StrictMode -Version Latest
 function Fail([string]$Message) {
     [Console]::Error.WriteLine("plasma-install: $Message")
     exit 1
+}
+
+# Create (or replace) the per-user Start Menu shortcut "Plasma.lnk" with the Plasma icon.
+function New-PlasmaShortcut([string]$Dir, [string]$Target, [string]$Icon, [string]$WorkingDir) {
+    $lnkPath = Join-Path $Dir "Plasma.lnk"
+    $ws = New-Object -ComObject WScript.Shell
+    $lnk = $ws.CreateShortcut($lnkPath)
+    $lnk.TargetPath = $Target
+    $lnk.WorkingDirectory = $WorkingDir
+    $lnk.Description = "Plasma - an AI coding agent harness"
+    if ($Icon) { $lnk.IconLocation = "$Icon,0" }
+    $lnk.Save()
+    return $lnkPath
 }
 
 if (-not $Root) {
@@ -139,6 +156,10 @@ try {
         New-Item -ItemType Directory -Force -Path $legalDst | Out-Null
         Copy-Item -Path (Join-Path $legalSrc.FullName "*") -Destination $legalDst -Force
     }
+    # The Plasma icon used by the Start Menu shortcut (the archive ships it at its root; fall back to the binary).
+    $iconPath = Join-Path $verDir "plasma.ico"
+    $iconSrc = Get-ChildItem -Path $stage -Recurse -Filter "plasma.ico" -File | Select-Object -First 1
+    if ($iconSrc) { Copy-Item -LiteralPath $iconSrc.FullName -Destination $iconPath -Force }
     & $shim --version | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "the installed binary did not start ($shim --version exit $LASTEXITCODE)" }
 
@@ -169,6 +190,20 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         }
         $result = [UIntPtr]::Zero
         [void][Plasma.Native]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 2, 2000, [ref]$result)
+    }
+
+    # --- Start Menu shortcut with the Plasma icon (per-user; replaced on every install).
+    if (-not $NoShortcut) {
+        try {
+            $smDir = if ($StartMenuDir) { $StartMenuDir } else { [Environment]::GetFolderPath("Programs") }
+            if (-not $smDir) { $smDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs" }
+            $iconForLnk = if (Test-Path -LiteralPath $iconPath) { $iconPath } else { $shim }
+            New-Item -ItemType Directory -Force -Path $smDir | Out-Null
+            $lnkPath = New-PlasmaShortcut -Dir $smDir -Target $shim -Icon $iconForLnk -WorkingDir $env:USERPROFILE
+            Write-Host "Start Menu shortcut: $lnkPath"
+        } catch {
+            Write-Warning "could not create the Start Menu shortcut: $($_.Exception.Message)"
+        }
     }
 
     Write-Host "plasma $ver installed: $target (command: $shim)"
