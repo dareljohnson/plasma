@@ -149,6 +149,7 @@ pub fn tui_history_prev(mut s: TuiState) {
         s.hist_pos -= 1
     }
     s.input = s.history[s.hist_pos.to_u64()].clone()
+    s.cursor = s.input.len()
     tui_refresh_suggest(mut s)
 }
 
@@ -165,6 +166,7 @@ pub fn tui_history_next(mut s: TuiState) {
         s.hist_pos = -1
         s.input = s.draft.clone()
     }
+    s.cursor = s.input.len()
     tui_refresh_suggest(mut s)
 }
 
@@ -225,6 +227,10 @@ pub struct TuiState {
     pub turn_tools: Vec<str>
     /// One-line recap of the finished turn ("recap: read 2 files · edited 1 file").
     pub activity_recap: str
+    /// Byte index of the prompt cursor inside `input` (0..=input.len()).
+    pub cursor: u64
+    /// Cursor blink phase (0 = cursor block shown, 1 = hidden), toggled every 500 ms while idle.
+    pub blink_phase: u8
 }
 
 /// Terminal-bound UI context behind a mutex so turn callbacks can repaint during a turn.
@@ -311,6 +317,8 @@ pub fn tui_state_new() -> TuiState {
         activity_done: "",
         turn_tools: [],
         activity_recap: "",
+        cursor: 0,
+        blink_phase: 0,
     }
 }
 
@@ -1124,10 +1132,36 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             v.text("".clone(), .{})
         }
         v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0), border_color: prompt_border, background: th.raised }) { mut v =>
-            if s.input.len() > 0 {
-                v.text("> ${s.input}", .{ foreground: th.title.foreground, bold: true })
-            } else {
-                v.text("> Type a message, or / for slash commands", .{ foreground: th.quiet.foreground })
+            // Prompt with a blinking reverse-video cursor block at s.cursor (moves with Left/Right).
+            let cur: u64 = tui_cursor_at(s)
+            let blink_on = s.blink_phase == 0
+            v.rich(tui.TextOptions {}) { mut v =>
+                tui_md_span(mut v, "> ".clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                if s.input.len() == 0 {
+                    if blink_on {
+                        tui_md_span(mut v, " ".clone(), tui.Style { reverse: true })
+                    } else {
+                        tui_md_span(mut v, " ".clone(), tui.Style {})
+                    }
+                    tui_md_span(mut v, "Type a message, or / for slash commands".clone(), tui.Style { foreground: th.quiet.foreground })
+                } else if cur >= s.input.len() {
+                    tui_md_span(mut v, s.input.clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                    if blink_on {
+                        tui_md_span(mut v, " ".clone(), tui.Style { reverse: true })
+                    }
+                } else {
+                    tui_md_span(mut v, s.input[0..cur].clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                    let d = std.text.decode_char(s.input, cur)
+                    let clen = d.len
+                    let one = s.input[cur..cur + clen].clone()
+                    let tail = s.input[cur + clen..s.input.len()].clone()
+                    if blink_on {
+                        tui_md_span(mut v, one.clone(), tui.Style { foreground: th.title.foreground, bold: true, reverse: true })
+                    } else {
+                        tui_md_span(mut v, one.clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                    }
+                    tui_md_span(mut v, tail.clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                }
             }
         }
         v.rich(tui.TextOptions { width: .Fill }) { mut v =>
@@ -1354,6 +1388,26 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         }
         return .Idle
     }
+    if code == terminal.KEY_LEFT {
+        if s.cursor > 0 {
+            let target: u64 = s.cursor - 1
+            if target > s.input.len() {
+                target = s.input.len()
+            }
+            s.cursor = s.input.floor_char_boundary(target)
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_RIGHT {
+        if s.cursor < s.input.len() {
+            let target: u64 = s.cursor + 1
+            while target < s.input.len() && !s.input.is_char_boundary(target) {
+                target += 1
+            }
+            s.cursor = target
+        }
+        return .Idle
+    }
     if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 {
         // Shift+Tab cycles the agent mode (manual / auto-edits / auto / plan).
         return .CycleMode
@@ -1363,6 +1417,7 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             let picked: str = s.suggest[s.suggest_index].name.clone()
             picked.push(" ")
             s.input = picked
+            s.cursor = s.input.len()
             s.suggest = []
             s.suggest_index = 0
             s.hist_pos = -1
@@ -1384,6 +1439,7 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             s.suggest_index = 0
         } else {
             s.input = "".clone()
+            s.cursor = 0
             s.hist_pos = -1
         }
         return .Idle
@@ -1399,6 +1455,7 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             return .Idle
         }
         s.input = "".clone()
+        s.cursor = 0
         s.suggest = []
         s.suggest_index = 0
         s.hist_pos = -1
@@ -1412,9 +1469,13 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         return .Submit { text: line }
     }
     if code == terminal.KEY_BACKSPACE || code == 127 {
-        if s.input.len() > 0 {
-            let n = s.input.len() - 1
-            s.input = s.input[0..n].clone()
+        let cur: u64 = if s.cursor > s.input.len() { s.input.len() } else { s.cursor }
+        if cur > 0 {
+            let start = s.input.floor_char_boundary(cur - 1)
+            let out: str = s.input[0..start].clone()
+            out.push(s.input[cur..s.input.len()].clone())
+            s.input = out
+            s.cursor = start
             s.hist_pos = -1
             tui_refresh_suggest(mut s)
         }
@@ -1425,7 +1486,13 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         let bytes: Vec<u8> = [b]
         match try { std.text.from_utf8(bytes)? } {
             .Ok(ch) => {
-                s.input.push(ch)
+                // Insert at the cursor (not just at the end) so Left/Right editing works.
+                let cur: u64 = if s.cursor > s.input.len() { s.input.len() } else { s.cursor }
+                let out: str = s.input[0..cur].clone()
+                out.push(ch)
+                out.push(s.input[cur..s.input.len()].clone())
+                s.input = out
+                s.cursor = cur + 1
                 s.hist_pos = -1
                 tui_refresh_suggest(mut s)
             },
@@ -1530,7 +1597,21 @@ priv fn tui_wait_events(mut u: TuiUi) -> Option<Vec<terminal.Event>>
         if events.len() > 0 {
             return .Some(events)
         }
+        // Cursor blink: toggle the phase every 500 ms while idle so the prompt cursor blinks.
+        let phase: u8 = ((u.h.now() / 500_000_000) % 2).to_u8()
+        if phase != u.state.blink_phase {
+            u.state.blink_phase = phase
+            return .Some(events)
+        }
     }
+}
+
+/// Clamped byte index of the prompt cursor (always on a character boundary).
+pub fn tui_cursor_at(s: TuiState) -> u64 {
+    if s.cursor > s.input.len() {
+        return s.input.len()
+    }
+    s.input.floor_char_boundary(s.cursor)
 }
 
 /// One poll step: paint, wait, and apply the keys that arrived.
@@ -1640,7 +1721,13 @@ pub fn tui_apply_paste(mut s: TuiState, raw: str) {
     if clean.len() == 0 {
         return
     }
-    s.input.push(clean)
+    let cur: u64 = if s.cursor > s.input.len() { s.input.len() } else { s.cursor }
+    let n = clean.len()
+    let out: str = s.input[0..cur].clone()
+    out.push(clean)
+    out.push(s.input[cur..s.input.len()].clone())
+    s.input = out
+    s.cursor = cur + n
     s.hist_pos = -1
     tui_refresh_suggest(mut s)
 }

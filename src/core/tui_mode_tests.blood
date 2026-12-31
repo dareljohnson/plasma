@@ -1184,6 +1184,64 @@ test "activity line has a blank row above and below it" {
     assert app.row((done_row + 2).to_u64()).trim().len() == 0
 }
 
+test "tui prompt cursor: arrows move it, edits apply at the cursor, Enter resets it" {
+    let state = tui_state_new()
+    for ch in "helo".chars() {
+        let _ = tui_key_step(mut state, tui_key(ch))
+    }
+    assert state.input == "helo"
+    assert state.cursor == 4
+    // Left, then type: inserts mid-text ("hello")
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_LEFT))
+    assert state.cursor == 3
+    let _ = tui_key_step(mut state, tui_key('l'))
+    assert state.input == "hello"
+    assert state.cursor == 4
+    // Left twice -> cursor at index 2; Backspace removes the character before it
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_LEFT))
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_LEFT))
+    assert state.cursor == 2
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_BACKSPACE))
+    assert state.input == "hllo"
+    assert state.cursor == 1
+    // Right walks forward but stops at the end; Left at 0 stays at 0
+    for _ in 0..10 {
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_RIGHT))
+    }
+    assert state.cursor == 4
+    for _ in 0..10 {
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_LEFT))
+    }
+    assert state.cursor == 0
+    // Enter submits and resets the cursor for the next prompt
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+    assert state.input == ""
+    assert state.cursor == 0
+}
+
+test "tui prompt draws a blinking cursor block at the cursor position" {
+    let state = tui_state_new()
+    state.input = "hi".clone()
+    state.cursor = 1
+    state.blink_phase = 0
+    let app = tui.TestApp.new<TuiMsg>(90, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.text().contains("> hi")
+    let on = app.ansi_str()
+    state.blink_phase = 1
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let off = app.ansi_str()
+    // the reverse-video cursor block shows in the "on" phase only
+    assert on != off
+    assert on.len() > off.len()
+    // the empty prompt keeps its placeholder under the cursor
+    let empty = tui_state_new()
+    empty.blink_phase = 0
+    let app2 = tui.TestApp.new<TuiMsg>(90, 24)
+    app2.draw { mut v => tui_draw(empty.clone(), mut v) }
+    assert app2.text().contains("Type a message, or / for slash commands")
+}
+
 test "tui paste sanitizes text into the prompt and refreshes suggestions" {
     let state = tui_state_new()
     tui_apply_paste(mut state, "hello\nworld".clone())
