@@ -200,6 +200,7 @@ pub struct TuiState {
     pub activity_frame: u64
     pub activity_elapsed_s: u64
     pub activity_tokens: u64
+    pub activity_stream_chars: u64
     pub activity_started_ms: u64
     pub activity_done: str
 }
@@ -262,6 +263,7 @@ pub fn tui_state_new() -> TuiState {
         activity_frame: 0,
         activity_elapsed_s: 0,
         activity_tokens: 0,
+        activity_stream_chars: 0,
         activity_started_ms: 0,
         activity_done: "",
     }
@@ -288,7 +290,9 @@ priv fn tui_append_delta(mut s: TuiState, text: str) {
 pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
     match ev.clone() {
         .TextDelta { text } => {
+            let n = text.len()
             tui_append_delta(mut s, text)
+            s.activity_stream_chars += n
             if s.activity_verb == "Thinking" {
                 s.activity_verb = "Writing".clone()
             }
@@ -314,6 +318,7 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
         .Usage { turn, total } => {
             let _ = turn
             s.activity_tokens = total.output_tokens
+            s.activity_stream_chars = 0
         },
         _ => (),
     }
@@ -411,6 +416,7 @@ pub fn tui_activity_start(mut s: TuiState, verb: str, now_ms: u64) {
     s.activity_frame = 0
     s.activity_elapsed_s = 0
     s.activity_tokens = 0
+    s.activity_stream_chars = 0
     s.activity_started_ms = now_ms
     s.activity_done = "".clone()
 }
@@ -455,14 +461,13 @@ pub fn tui_activity_finish(mut s: TuiState, label: str, now_ms: u64) {
     let out: str = verb.clone()
     if verb.len() > 0 {
         out.push(" for ")
-        std.text.push_u64(mut out, secs)
-        out.push("s · ")
+        out.push(tui_format_duration(secs))
+        out.push(" · ")
         out.push(label.clone())
     } else {
         out.push(label.clone())
         out.push(" in ")
-        std.text.push_u64(mut out, secs)
-        out.push("s")
+        out.push(tui_format_duration(secs))
     }
     s.activity_verb = "".clone()
     s.activity_elapsed_s = secs
@@ -496,8 +501,50 @@ pub fn tui_format_tokens(n: u64) -> str {
     out
 }
 
-/// The live activity line drawn above the prompt box: spinner + verb + elapsed + tokens while a
-/// turn runs, or the finished turn's text; empty when there is nothing to show.
+/// Human duration for the activity line: `42s`, `1m 2s`, `2m 0s`, `1h 2m`.
+pub fn tui_format_duration(secs: u64) -> str {
+    let out: str = ""
+    if secs < 60 {
+        std.text.push_u64(mut out, secs)
+        out.push("s")
+        return out
+    }
+    if secs < 3600 {
+        std.text.push_u64(mut out, secs / 60)
+        out.push("m ")
+        std.text.push_u64(mut out, secs % 60)
+        out.push("s")
+        return out
+    }
+    std.text.push_u64(mut out, secs / 3600)
+    out.push("h ")
+    std.text.push_u64(mut out, (secs % 3600) / 60)
+    out.push("m")
+    out
+}
+
+/// The stats parenthesis of the running activity line:
+/// `(1m 2s · ↓ 10.1k tokens · still thinking with max effort)`.
+pub fn tui_activity_detail(s: TuiState) -> str {
+    let out: str = "("
+    out.push(tui_format_duration(s.activity_elapsed_s))
+    // exact output tokens from the last usage report, plus ~4 streamed characters per token in flight
+    let live_tokens = s.activity_tokens + s.activity_stream_chars / 4
+    if live_tokens > 0 {
+        out.push(" · ↓ ")
+        out.push(tui_format_tokens(live_tokens))
+        out.push(" tokens")
+    }
+    if s.activity_verb == "Thinking" && s.thinking != "off" {
+        out.push(" · still thinking with ")
+        out.push(s.thinking.clone())
+        out.push(" effort")
+    }
+    out.push(")")
+    out
+}
+/// The live activity line drawn above the prompt box: spinner + verb + stats while a turn runs,
+/// or the finished turn's text; empty when there is nothing to show.
 pub fn tui_activity_line(s: TuiState) -> str {
     let frames = tui_activity_frames()
     if s.activity_verb.len() > 0 {
@@ -505,13 +552,7 @@ pub fn tui_activity_line(s: TuiState) -> str {
         out.push(" ")
         out.push(tui_activity_verb_for(s.activity_verb.clone(), s.activity_elapsed_s))
         out.push("… ")
-        std.text.push_u64(mut out, s.activity_elapsed_s)
-        out.push("s")
-        if s.activity_tokens > 0 {
-            out.push(" · ")
-            out.push(tui_format_tokens(s.activity_tokens))
-            out.push(" tokens")
-        }
+        out.push(tui_activity_detail(s.clone()))
         return out
     }
     if s.activity_done.len() > 0 {
@@ -570,21 +611,13 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 let frames = tui_activity_frames()
                 let glyph = frames[s.activity_frame % frames.len()].clone()
                 let verb = tui_activity_verb_for(s.activity_verb.clone(), s.activity_elapsed_s)
+                let detail = tui_activity_detail(s)
                 v.rich(tui.TextOptions {}) { mut v =>
                     v.span(glyph, tui.Style { foreground: th.accent.foreground, bold: true })
                     v.span(" ".clone(), tui.Style {})
                     v.span(verb, tui.Style { foreground: th.title.foreground, bold: true })
                     v.span("… ".clone(), tui.Style { foreground: th.quiet.foreground })
-                    let el: str = ""
-                    std.text.push_u64(mut el, s.activity_elapsed_s)
-                    el.push("s")
-                    v.span(el, tui.Style { foreground: th.quiet.foreground })
-                    if s.activity_tokens > 0 {
-                        v.span(" · ".clone(), tui.Style { foreground: th.faint.foreground })
-                        let tok: str = tui_format_tokens(s.activity_tokens)
-                        tok.push(" tokens")
-                        v.span(tok, tui.Style { foreground: th.quiet.foreground })
-                    }
+                    v.span(detail, tui.Style { foreground: th.quiet.foreground })
                 }
             } else {
                 v.text(act, .{ foreground: th.quiet.foreground })
