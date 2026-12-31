@@ -1,0 +1,12 @@
+# Error reports
+
+When the CLI fails it prepares a GitHub issue (title + description with the error, PC info, local
+timezone, username and git email; secrets/PII in the error text are masked with `[REDACTED:*]`).
+
+- Without a token nothing leaves the machine: the report is saved under
+  `.plasma/error-reports/` and a prefilled `github.com/dareljohnson/plasma/issues/new` link is
+  printed for you to file.
+- With `GITHUB_TOKEN` (the GitHub token configured on the machine, e.g. Windows user
+  environment) or `PLASMA_GITHUB_TOKEN` set (a token that may open issues on the repo) Plasma
+  creates the issue automatically. `PLASMA_GITHUB_REPO` overrides the target repo and `PLASMA_GITHUB_API` the
+  API base. `PLASMA_REPORT_ERRORS=0` turns reporting off.
