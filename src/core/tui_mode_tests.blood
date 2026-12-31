@@ -26,7 +26,7 @@ test "tui renders transcript, input line and status bar" {
     app.draw { mut v => tui_draw(state, mut v) }
     assert app.contains("hello world")
     assert app.contains("second line")
-    assert app.contains("plasma> hi there")
+    assert app.contains("> hi there")
     assert app.contains("m1 | ask | ready")
     assert app.contains("Allow tool?")
     assert app.contains("tool: write_file")
@@ -372,4 +372,19 @@ test "tui history recalls submitted inputs with up and down" {
     let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
     assert state.input == "dra"
     assert state.history.len() == 3
+}
+
+test "tui draws a bordered prompt area with a placeholder" {
+    let state = tui_state_new()
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    app.draw { mut v => tui_draw(state, mut v) }
+    let empty = app.text()
+    assert empty.contains("Type a message, or / for slash commands")
+    assert empty.contains("─")
+    state.input = "hello".clone()
+    app.draw { mut v => tui_draw(state, mut v) }
+    let typed = app.text()
+    assert typed.contains("> hello")
+    assert !typed.contains("Type a message")
+    assert typed.contains("│")
 }
