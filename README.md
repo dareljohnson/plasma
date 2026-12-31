@@ -78,6 +78,20 @@ The Windows one-liner (`irm … | iex`) also updates the calling PowerShell sess
 child process (`pwsh -File install.ps1`) open a new terminal to pick up the new `PATH`.
 ## Updating and releases
 
+### `plasma update`
+
+```sh
+plasma update --check   # report only: current and latest version (exit 0 = up to date, 10 = update available)
+plasma update           # download, verify SHA-256 and replace the installed binary
+```
+
+`plasma update` asks the GitHub API for the latest release (`releases/latest`), picks the
+`plasma-<version>-<target>` asset for this platform (`windows-x64`, `macos-arm64`, `macos-x64`,
+`linux-x64`, `linux-arm64`), downloads the archive and `SHA256SUMS.txt` (following GitHub's `302`
+redirect to the release-assets host, up to five hops), checks the SHA-256 (fail-closed), extracts the
+archive with `tar` and swaps the binary (`plasma.old.exe` on Windows, removed on the next start). Dev
+builds are never replaced. `PLASMA_UPDATE_REPO` (default `dareljohnson/plasma`) and
+`PLASMA_GITHUB_API` override the source.
 - **Automatic delivery:** an installed copy (from `install.ps1` / `install.sh`) checks the latest
   GitHub Release on startup and self-updates: download → SHA-256 check against `SHA256SUMS.txt`
   (fail-closed) → `tar -xf` → atomic swap of the binary (`plasma.old.exe` on Windows, removed on
