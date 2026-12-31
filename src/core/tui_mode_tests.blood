@@ -196,3 +196,90 @@ test "tui blocks a prompt until a model is configured" {
     assert !tui_guard_model(mut state, "gpt-x".clone())
     assert state.lines.len() == 1
 }
+
+test "tui slash suggestions filter commands by prefix" {
+    assert tui_suggest("".clone()).len() == 0
+    assert tui_suggest("hello".clone()).len() == 0
+    let all = tui_suggest("/".clone())
+    assert all.len() == tui_commands().len()
+    assert all.len() >= 10
+    let mo = tui_suggest("/mo".clone())
+    assert mo.len() == 2
+    assert mo[0].name == "/mode"
+    assert mo[1].name == "/model"
+    assert tui_suggest("/model gpt".clone()).len() == 0
+}
+
+test "tui slash list navigates with arrows, tab completes, enter runs the highlighted command" {
+    let state = tui_state_new()
+    // no list: arrows are no-ops
+    let n0 = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert n0 is .Idle
+    assert state.suggest.len() == 0
+    // "/" lists everything
+    let _ = tui_key_step(mut state, tui_key('/'))
+    assert state.suggest.len() == tui_commands().len()
+    assert state.suggest_index == 0
+    // up wraps to the last command, down wraps back to the first
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+    assert state.suggest_index == state.suggest.len() - 1
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert state.suggest_index == 0
+    // narrow to "/mo" -> /mode, /model; Down selects /model; Enter submits it
+    let _ = tui_key_step(mut state, tui_key('m'))
+    let _ = tui_key_step(mut state, tui_key('o'))
+    assert state.suggest.len() == 2
+    assert state.suggest[0].name == "/mode"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert state.suggest_index == 1
+    let picked = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+    let .Submit { text } = picked else {
+        assert false
+        return
+    }
+    assert text == "/model"
+    assert state.input == ""
+    assert state.suggest.len() == 0
+    // Tab completes the highlighted command with a trailing space
+    let _ = tui_key_step(mut state, tui_key('/'))
+    let _ = tui_key_step(mut state, tui_key('m'))
+    let _ = tui_key_step(mut state, tui_key('o'))
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_TAB))
+    assert state.input == "/mode "
+    assert state.suggest.len() == 0
+    // arguments after the space submit as typed
+    for ch in "yolo".chars() {
+        let _ = tui_key_step(mut state, tui_key(ch))
+    }
+    let run = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+    let .Submit { text: t2 } = run else {
+        assert false
+        return
+    }
+    assert t2 == "/mode yolo"
+    // Backspace removes a character and refreshes the list
+    let _ = tui_key_step(mut state, tui_key('/'))
+    let _ = tui_key_step(mut state, tui_key('h'))
+    assert state.suggest.len() == 1
+    assert state.suggest[0].name == "/help"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_BACKSPACE))
+    assert state.input == "/"
+    assert state.suggest.len() == tui_commands().len()
+    // Esc clears the input and the list
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert state.input == ""
+    assert state.suggest.len() == 0
+}
+
+test "tui draws the slash command list with the highlighted row" {
+    let state = tui_state_new()
+    state.input = "/mo".clone()
+    tui_refresh_suggest(mut state)
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    app.draw { mut v => tui_draw(state, mut v) }
+    assert app.contains("> /mode")
+    assert app.contains("/model")
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    app.draw { mut v => tui_draw(state, mut v) }
+    assert app.contains("> /model")
+}

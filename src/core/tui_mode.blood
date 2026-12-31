@@ -22,6 +22,51 @@ priv fn permission_mode_name(m: PermissionMode) -> str {
     }
 }
 
+/// One slash command shown in the prompt's command list.
+pub struct TuiCommand {
+    pub name: str
+    pub desc: str
+}
+
+/// All slash commands with their one-line descriptions (the same set as `/help`).
+pub fn tui_commands() -> Vec<TuiCommand> {
+    [
+        TuiCommand { name: "/help".clone(), desc: "this list".clone() },
+        TuiCommand { name: "/endpoint".clone(), desc: "list endpoints or switch to one".clone() },
+        TuiCommand { name: "/mode".clone(), desc: "show or change the permission mode".clone() },
+        TuiCommand { name: "/model".clone(), desc: "show or change the model".clone() },
+        TuiCommand { name: "/key".clone(), desc: "set the API key for this session only".clone() },
+        TuiCommand { name: "/mcp".clone(), desc: "MCP servers: status, add <name> <command> [args...], remove <name>".clone() },
+        TuiCommand { name: "/memory".clone(), desc: "remembered rules".clone() },
+        TuiCommand { name: "/skills".clone(), desc: "discovered skills".clone() },
+        TuiCommand { name: "/clear".clone(), desc: "clear the transcript".clone() },
+        TuiCommand { name: "/cost".clone(), desc: "token usage so far".clone() },
+        TuiCommand { name: "/quit".clone(), desc: "leave Plasma".clone() },
+        TuiCommand { name: "/exit".clone(), desc: "leave Plasma".clone() },
+    ]
+}
+
+/// Slash commands matching the current prompt text: only while it starts with "/" and has no
+/// space yet (a space starts the arguments); prefix match on the command name.
+pub fn tui_suggest(input: str) -> Vec<TuiCommand> {
+    let out: Vec<TuiCommand> = []
+    if !input.starts_with("/") || input.contains(" ") {
+        return out
+    }
+    for c in tui_commands() {
+        if c.name.starts_with(input) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Recompute the suggestion list from `s.input` and reset the highlight to the first match.
+pub fn tui_refresh_suggest(mut s: TuiState) {
+    s.suggest = tui_suggest(s.input.clone())
+    s.suggest_index = 0
+}
+
 /// Screen state of the interactive TUI.
 pub struct TuiState {
     pub lines: Vec<str>
@@ -32,6 +77,8 @@ pub struct TuiState {
     pub modal_title: str
     pub modal_body: Vec<str>
     pub modal_options: Vec<str>
+    pub suggest: Vec<TuiCommand>
+    pub suggest_index: u64
     pub endpoint: str
     pub model: str
     pub mode: str
@@ -56,6 +103,8 @@ pub fn tui_state_new() -> TuiState {
         modal_title: "",
         modal_body: [],
         modal_options: [],
+        suggest: [],
+        suggest_index: 0,
         endpoint: "",
         model: "",
         mode: "",
@@ -108,6 +157,25 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 v.text_untrusted(line)
             }
         }
+        if s.suggest.len() > 0 {
+            let n = s.suggest.len()
+            let start: u64 = if s.suggest_index >= 8 { s.suggest_index - 7 } else { 0 }
+            let end: u64 = if start + 8 < n { start + 8 } else { n }
+            for i in start..end {
+                let row: str = if i == s.suggest_index { "> " } else { "  " }
+                row.push(s.suggest[i].name.clone())
+                let pad: u64 = if s.suggest[i].name.len() < 10 { 10 - s.suggest[i].name.len() } else { 1 }
+                for _ in 0..pad {
+                    row.push(" ")
+                }
+                row.push(s.suggest[i].desc.clone())
+                if i == s.suggest_index {
+                    v.text(row, .{ bold: true })
+                } else {
+                    v.text(row)
+                }
+            }
+        }
         v.text("plasma> ${s.input}", .{ bold: true })
         v.text("${s.endpoint} | ${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
         v.text("Enter send | /help commands | /quit exit | Ctrl-C quits", .{ dim: true })
@@ -139,12 +207,54 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     if s.modal != 0 {
         return .Idle
     }
+    if code == terminal.KEY_UP {
+        if s.suggest.len() > 0 {
+            if s.suggest_index == 0 {
+                s.suggest_index = s.suggest.len() - 1
+            } else {
+                s.suggest_index -= 1
+            }
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_DOWN {
+        if s.suggest.len() > 0 {
+            s.suggest_index += 1
+            if s.suggest_index >= s.suggest.len() {
+                s.suggest_index = 0
+            }
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_TAB {
+        if s.suggest.len() > 0 {
+            let picked: str = s.suggest[s.suggest_index].name.clone()
+            picked.push(" ")
+            s.input = picked
+            s.suggest = []
+            s.suggest_index = 0
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_ESCAPE {
+        s.input = "".clone()
+        s.suggest = []
+        s.suggest_index = 0
+        return .Idle
+    }
     if code == terminal.KEY_ENTER {
-        let line = s.input.trim().clone()
+        // With the command list showing, Enter runs the highlighted command instead of the prefix.
+        let line: str = if s.suggest.len() > 0 {
+            s.suggest[s.suggest_index].name.clone()
+        } else {
+            s.input.trim().clone()
+        }
         if line.len() == 0 {
             return .Idle
         }
         s.input = "".clone()
+        s.suggest = []
+        s.suggest_index = 0
         if line == "/quit" || line == "/exit" {
             return .Quit
         }
@@ -154,6 +264,7 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         if s.input.len() > 0 {
             let n = s.input.len() - 1
             s.input = s.input[0..n].clone()
+            tui_refresh_suggest(mut s)
         }
         return .Idle
     }
@@ -161,7 +272,10 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         let b: u8 = (code & 0x7F).to_u8()
         let bytes: Vec<u8> = [b]
         match try { std.text.from_utf8(bytes)? } {
-            .Ok(ch) => s.input.push(ch),
+            .Ok(ch) => {
+                s.input.push(ch)
+                tui_refresh_suggest(mut s)
+            },
             .Err(_) => (),
         }
     }
