@@ -108,6 +108,10 @@ jobs:
           cp "$BIN" README.md LICENSE "dist/$name/"
           cp -r legal "dist/$name/legal"
           if [ "$TARGET" = "windows-x64" ]; then
+            # The Start Menu shortcut created by install.ps1 uses this icon.
+            cp assets/plasma.ico "dist/$name/plasma.ico"
+          fi
+          if [ "$TARGET" = "windows-x64" ]; then
             # Windows runners have no `zip`; Compress-Archive is built into PowerShell.
             pwsh -NoProfile -Command "Compress-Archive -Path 'dist/$name' -DestinationPath 'dist/$name.zip' -Force"
           else
