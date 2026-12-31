@@ -83,6 +83,45 @@ test "tui markdown renders headings, inline styles, lists, quotes, tables and co
     assert text.contains("after the block")
 }
 
+test "tui markdown tables align columns per the GFM delimiter row and count wide characters" {
+    assert tui_md_width("abc".clone()) == 3
+    assert tui_md_width("🔵x".clone()) == 3
+    let cells = tui_md_table_cells("| a \\| b | c |".clone())
+    assert cells.len() == 2
+    assert cells[0] == "a | b"
+    assert cells[1] == "c"
+    assert tui_md_is_delimiter_row("|---|---|".clone())
+    assert tui_md_is_delimiter_row("|:---|---:|".clone())
+    assert !tui_md_is_delimiter_row("| A | B |".clone())
+    assert tui_md_col_align(":---:".clone()) == 1
+    assert tui_md_col_align("---:".clone()) == 2
+    assert tui_md_col_align(":---".clone()) == 0
+    // left column, right-aligned number column: padded, rule from the delimiter row
+    let state = tui_state_new()
+    state.lines.push("| A | B |".clone())
+    state.lines.push("|:---|---:|".clone())
+    state.lines.push("| x | 12 |".clone())
+    state.lines.push("| yy | 3 |".clone())
+    let app = tui.TestApp.new<TuiMsg>(100, 30)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let text = app.text()
+    assert text.contains("│ A  │  B │")
+    assert text.contains("├────┼────┤")
+    assert text.contains("│ x  │ 12 │")
+    assert text.contains("│ yy │  3 │")
+    // wide (emoji) cells count two columns so the separator stays aligned
+    let s2 = tui_state_new()
+    s2.lines.push("| N | R |".clone())
+    s2.lines.push("|---|---|".clone())
+    s2.lines.push("| 14 | 🔵 Blue |".clone())
+    s2.lines.push("| 1024 | 🟢 x |".clone())
+    let app2 = tui.TestApp.new<TuiMsg>(100, 30)
+    app2.draw { mut v => tui_draw(s2.clone(), mut v) }
+    let t2 = app2.text()
+    assert t2.contains("│ 14   │ 🔵 Blue │")
+    assert t2.contains("│ 1024 │ 🟢 x    │")
+}
+
 test "tui markdown colours the inline spans, headings and code keywords" {
     let state = tui_state_new()
     state.lines.push("plain".clone())
