@@ -2,7 +2,7 @@ namespace plasma
 
 /// Plasma command line. `plasma --help` prints every flag.
 @derive(cli.Command)
-@cli.Command(name: "plasma", version: "plasma 0.2.15", about: "Plasma - an AI coding agent harness")
+@cli.Command(name: "plasma", version: "plasma 0.2.16", about: "Plasma - an AI coding agent harness")
 pub struct Cli {
     @cli.Command(short: "p", long: "print", value_name: "PROMPT", help: "Run one prompt non-interactively and print the result")
     pub print: Option<str>,
