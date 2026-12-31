@@ -164,6 +164,19 @@ Recorded from real CLI runs against the local kindi endpoint (frames render the 
 | Live tool loop | JSON output | Update check |
 |---|---|---|
 | ![plasma -p read_file tool loop](docs/demo/demo-3-tools.png) | ![plasma -p --output-format json](docs/demo/demo-4-json.png) | ![plasma update --check](docs/demo/demo-5-update.png) |
+### Terminal session (PTY) recording
+
+`docs/demo/tty-session.cast` is a recorded real-terminal session of the interactive TUI (play it with
+`asciinema play docs/demo/tty-session.cast`): startup banner, a streamed reply, the approval modal
+(denied with `Esc`), the ask modal (answered with `1`) and `/quit`. It is produced offline by the
+scripted `--provider fake` turns and verified on every run by the cross-platform PTY smoke:
+
+```sh
+python scripts/pty_smoke.py --exe ./plasma --record docs/demo/tty-session.cast
+```
+
+`scripts/pty_smoke.py` needs `pywinpty` on Windows (ConPTY) and only the standard library `pty` module on macOS/Linux.
+
 ## Policies
 
 Installing or using Plasma requires accepting its policies. Both installers show them and ask you to opt in before anything is downloaded or installed (automated installs pass `-AcceptPolicies` for `install.ps1` or `--accept-policies` for `install.sh`). Acceptance is recorded locally in `<install root>/consent.txt` and never transmitted; the documents ship in every release archive under `legal/`.

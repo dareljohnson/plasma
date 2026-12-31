@@ -799,6 +799,16 @@ priv fn provider_stream(settings: Settings, move req: ChatRequest, on_text: str 
     }
 }
 
+/// The model stream for a run: the scripted offline turns for `--provider fake`, else the HTTP provider.
+pub fn provider_stream_for(settings: Settings, move req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken) -> TurnResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ProviderError } {
+    if settings.kind is .Fake {
+        let fake_turn = fake_demo_stream(settings.clone(), req, on_text, cancel)
+        return fake_turn
+    }
+    let real_turn = provider_stream(settings, move req, on_text, cancel)?
+    real_turn
+}
 /// Parse a `/models` response: the ids in `data[].id`.
 priv fn provider_parse_models(text: str) -> Vec<str> fails { std.json.Bad } {
     let out: Vec<str> = []

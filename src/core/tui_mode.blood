@@ -602,7 +602,7 @@ priv fn tui_open_approval(mut s: TuiState, tool: str, summary: str) {
     let l2: str = "action: "
     l2.push(summary.clone())
     body.push(l2)
-    body.push("y = allow once   a = always allow   n = deny".clone())
+    body.push("y = allow once   a = always allow   n / Esc = deny".clone())
     s.modal_body = body
     s.status = "waiting for approval".clone()
 }
@@ -1509,7 +1509,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
                             u.state.lines.push(l)
                         } })
                         let settings = rt.settings.clone()
-                        tui_turn_with(ui, mut rt, text.clone(), { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } })
+                        tui_turn_with(ui, mut rt, text.clone(), { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream_for(settings, req.clone(), on_text, cancel)? } } })
                     }
                 }
             },

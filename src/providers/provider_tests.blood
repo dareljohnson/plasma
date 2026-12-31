@@ -627,3 +627,48 @@ test "auto model picks the first id from /models" {
         }
     }
 }
+
+// ---------------------------------------------------------------- fake demo stream
+
+priv fn fake_req_with_last(last: Message) -> ChatRequest {
+    ChatRequest { model: "fake".clone(), system: "".clone(), messages: [last.clone()], tools: [], max_tokens: 0 }
+}
+
+test "fake demo stream: streamed text, run_shell call, ask_user_question call and final summary" {
+    provide { http.Client.Host, http.tls.Live } {
+        let settings = test_settings("http://127.0.0.1:1".clone(), .Fake, .None, "fake".clone())
+        let (t1, seen1, t2, asked2, t3, r4): (TurnResult, str, TurnResult, str, TurnResult, Result<TurnResult, ProviderError>) = scope {
+            let cancel = std.tasks.scope_token()
+            let seen: str = ""
+            let a = fake_demo_stream(settings.clone(), fake_req_with_last(Message.User { text: "hi".clone() }), { t => seen.push(t) }, cancel)
+            let asked: str = ""
+            let b = fake_demo_stream(settings.clone(), fake_req_with_last(Message.Tool { call_id: "c1".clone(), name: "run_shell".clone(), content: "User denied this tool call.".clone(), is_error: true }), { t => asked.push(t) }, cancel)
+            let c = fake_demo_stream(settings.clone(), fake_req_with_last(Message.Tool { call_id: "c2".clone(), name: "ask_user_question".clone(), content: "User answered: Yes".clone(), is_error: false }), { t => seen.push(t) }, cancel)
+            // provider_stream_for routes the fake kind to the scripted turns (no network)
+            let d = try { provider_stream_for(settings.clone(), fake_req_with_last(Message.User { text: "again".clone() }), { t => seen.push(t) }, cancel)? }
+            (a, seen, b, asked, c, d)
+        }
+        assert t1.stop_reason is .ToolUse
+        assert t1.tool_calls.len() == 1
+        assert t1.tool_calls[0].name == "run_shell"
+        assert t1.tool_calls[0].arguments.contains("echo plasma-pty-ok")
+        assert seen1.contains(t1.text)
+        assert t2.stop_reason is .ToolUse
+        assert t2.tool_calls.len() == 1
+        assert t2.tool_calls[0].name == "ask_user_question"
+        assert t2.tool_calls[0].arguments.contains("Proceed with the demo?")
+        assert asked2 == t2.text
+        assert t3.stop_reason is .EndTurn
+        assert t3.tool_calls.len() == 0
+        assert t3.text.contains("Demo complete")
+        let t4 = match move r4 {
+            .Ok(t) => t,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert t4.tool_calls.len() == 1
+        assert t4.tool_calls[0].name == "run_shell"
+    }
+}
