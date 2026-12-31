@@ -893,3 +893,27 @@ test "activity follows turn events: verbs, tokens and the drawn line" {
     app.draw { mut v => tui_draw(state.clone(), mut v) }
     assert app.contains("Brewing for 6s · done")
 }
+
+test "tui paste sanitizes text into the prompt and refreshes suggestions" {
+    let state = tui_state_new()
+    tui_apply_paste(mut state, "hello\nworld".clone())
+    assert state.input == "hello world"
+    let state2 = tui_state_new()
+    tui_apply_paste(mut state2, "a\u{1b}[31mb".clone())
+    assert state2.input == "ab"
+    let state3 = tui_state_new()
+    tui_apply_paste(mut state3, "/mo".clone())
+    assert state3.suggest.len() == 2
+    assert state3.suggest[0].name == "/mode"
+    assert state3.suggest[1].name == "/model"
+    let state4 = tui_state_new()
+    state4.modal = 3
+    tui_apply_paste(mut state4, "nope".clone())
+    assert state4.input == ""
+    let big: str = ""
+    for _ in 0..5000 {
+        big.push("x")
+    }
+    assert tui_paste_text(big).len() == tui_paste_max()
+    assert tui_paste_max() == 4096
+}
