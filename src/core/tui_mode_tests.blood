@@ -1027,14 +1027,15 @@ test "activity line: spinner frames, elapsed time, tokens and done text" {
     assert tui_format_tokens(1234) == "1.2k"
     assert tui_format_tokens(12_300) == "12.3k"
     assert tui_format_tokens(1_250_000) == "1.2M"
-    tui_activity_finish(mut state, "done".clone(), 13_400)
+    tui_activity_finish(mut state, "done".clone(), 13_400, "3:33 PM".clone())
     assert state.activity_verb == ""
-    assert state.activity_done == "Conjuring for 12s · done"
-    assert tui_activity_line(state.clone()) == "✻ Conjuring for 12s · done"
+    assert state.activity_done == "Conjuring for 12s  done 3:33 PM"
+    assert tui_activity_line(state.clone()) == "Conjuring for 12s  done 3:33 PM"
+    assert state.activity_recap == "recap: no tool calls"
     let state2 = tui_state_new()
     tui_activity_start(mut state2, "Thinking".clone(), 0)
-    tui_activity_finish(mut state2, "error".clone(), 2000)
-    assert state2.activity_done == "Pondering for 2s · error"
+    tui_activity_finish(mut state2, "error".clone(), 2000, "9:05 AM".clone())
+    assert state2.activity_done == "Pondering for 2s  error 9:05 AM"
     // the thinking verb rotates every 4 seconds; phase verbs stay as they are
     assert tui_thinking_verbs().len() == 20
     assert tui_activity_verb_for("Thinking".clone(), 0) == "Pondering"
@@ -1044,6 +1045,19 @@ test "activity line: spinner frames, elapsed time, tokens and done text" {
     assert tui_activity_verb_for("Thinking".clone(), 80) == "Pondering"
     assert tui_activity_verb_for("Writing".clone(), 12) == "Writing"
     assert tui_activity_verb_for("Running read_file".clone(), 12) == "Running read_file"
+}
+
+test "tui turn recap counts tool actions and the 12-hour clock time formats" {
+    let none: Vec<str> = []
+    assert tui_turn_recap(none.clone()) == "recap: no tool calls"
+    let tools: Vec<str> = ["read_file".clone(), "read_file".clone(), "edit_file".clone(), "run_shell".clone(), "grep".clone(), "web_fetch".clone(), "task".clone()]
+    assert tui_turn_recap(tools.clone()) == "recap: read 2 files · edited 1 file · ran 1 command · searched 1 time · fetched 1 page · called 1 other tool"
+    let one: Vec<str> = ["write_file".clone()]
+    assert tui_turn_recap(one.clone()) == "recap: edited 1 file"
+    assert tui_hhmm_12("15:33".clone()) == "3:33 PM"
+    assert tui_hhmm_12("00:05".clone()) == "12:05 AM"
+    assert tui_hhmm_12("12:00".clone()) == "12:00 PM"
+    assert tui_hhmm_12("09:05".clone()) == "9:05 AM"
 }
 
 test "activity follows turn events: verbs, tokens and the drawn line" {
@@ -1061,9 +1075,10 @@ test "activity follows turn events: verbs, tokens and the drawn line" {
     let app = tui.TestApp.new<TuiMsg>(90, 30)
     app.draw { mut v => tui_draw(state.clone(), mut v) }
     assert app.contains("Brewing… (5s · ↓ 40 tokens)")
-    tui_activity_finish(mut state, "done".clone(), 6000)
+    tui_activity_finish(mut state, "done".clone(), 6000, "3:33 PM".clone())
     app.draw { mut v => tui_draw(state.clone(), mut v) }
-    assert app.contains("Brewing for 6s · done")
+    assert app.contains("Brewing for 6s  done 3:33 PM")
+    assert app.contains("recap: read 1 file")
 }
 
 test "tui paste sanitizes text into the prompt and refreshes suggestions" {
@@ -1134,13 +1149,13 @@ test "activity stats: duration format, tokens arrow and thinking effort note" {
     tui_apply_event(mut state, AgentEvent.TextDelta { text: "hi".clone() })
     assert state.activity_verb == "Writing"
     assert tui_activity_line(state.clone()) == "✻ Writing… (12s · ↓ 10.1k tokens)"
-    tui_activity_finish(mut state, "done".clone(), 12_000)
-    assert tui_activity_line(state.clone()) == "✻ Writing for 12s · done"
+    tui_activity_finish(mut state, "done".clone(), 12_000, "3:33 PM".clone())
+    assert tui_activity_line(state.clone()) == "Writing for 12s  done 3:33 PM"
     let s2 = tui_state_new()
     tui_activity_start(mut s2, "Thinking".clone(), 0)
     tui_activity_advance(mut s2, 62_000)
-    tui_activity_finish(mut s2, "done".clone(), 62_000)
-    assert s2.activity_done == "Germinating for 1m 2s · done"
+    tui_activity_finish(mut s2, "done".clone(), 62_000, "3:33 PM".clone())
+    assert s2.activity_done == "Germinating for 1m 2s  done 3:33 PM"
     let s3 = tui_state_new()
     tui_activity_start(mut s3, "Thinking".clone(), 0)
     tui_activity_advance(mut s3, 3_000)
