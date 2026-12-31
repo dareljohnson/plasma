@@ -219,17 +219,23 @@ priv fn count_matches(hay: str, needle: str) -> u64 {
     count
 }
 
-/// Walk files under `root` (gitignore-aware), calling `on_file(rel_posix)` for each regular file.
-priv fn walk_files(root: str, max_files: u64, on_file: str -> ()) needs { std.sys.Fs } {
+/// Walk files under `root` (gitignore-aware), calling `on_file(rel_posix)` for each regular
+/// file. Stops after `max_files` files or when `deadline_ns` (monotonic, `std.perf.now_ns`) has
+/// passed, so a huge tree cannot freeze the TUI; returns true when the walk finished within
+/// both limits.
+priv fn walk_files(root: str, max_files: u64, deadline_ns: u64, on_file: str -> ()) -> bool needs { std.sys.Fs } {
     let opts = walk.Options { roots: [std.path.OsPath.from_str(root)], gitignore: .Always }
     let w = walk.Walk.new(move opts)
     let seen: u64 = 0
     loop {
         if seen >= max_files {
-            break
+            return false
+        }
+        if std.perf.now_ns() > deadline_ns {
+            return false
         }
         let nxt = w.next()
-        let .Some(e) = nxt else { break }
+        let .Some(e) = nxt else { return true }
         if e.kind is .File {
             let rel = e.rel.to_str_lossy()
             seen += 1
@@ -254,7 +260,9 @@ priv fn tool_glob(workspace: str, args: str) -> ToolOutcome needs { std.sys.Fs }
     let g = walk.Glob.parse(pattern)
     let matches: Vec<str> = []
     let prefix = rel_path(root, full)
-    walk_files(full, 20000, { rel => {
+    // Time-bounded (4 s): a huge tree stops early with partial results instead of freezing.
+    let deadline = std.perf.now_ns() + 4_000_000_000
+    let completed = walk_files(full, 20000, deadline, { rel => {
         if g.matches(rel, .File) {
             if matches.len() < 200 {
                 if prefix.len() > 0 {
@@ -270,12 +278,19 @@ priv fn tool_glob(workspace: str, args: str) -> ToolOutcome needs { std.sys.Fs }
     } })
     matches.sort()
     if matches.len() == 0 {
-        return tool_ok("(no files matched '$pattern')")
+        let msg: str = "(no files matched '$pattern')"
+        if !completed {
+            msg.push(" — search stopped early (time or file limit)")
+        }
+        return tool_ok(msg)
     }
     let out: str = ""
     for m in matches {
         out.push(m)
         out.push("\n")
+    }
+    if !completed {
+        out.push("... (stopped early: time or file limit — partial results)\n")
     }
     tool_ok(out)
 }
@@ -318,16 +333,24 @@ priv fn tool_grep(workspace: str, args: str) -> ToolOutcome needs { std.sys.Fs }
     let out: str = ""
     let found: u64 = 0
     let files: Vec<str> = []
-    walk_files(full, 20000, { rel => {
+    // Time- and size-bounded (8 s, 32 MB scanned): a big tree cannot freeze the TUI.
+    let deadline = std.perf.now_ns() + 8_000_000_000
+    let completed_walk = walk_files(full, 20000, deadline, { rel => {
         let keep = if filter_glob is .Some(fg) { fg.matches(rel, .File) } else { true }
         if keep && files.len() < 5000 {
             files.push(rel.clone())
         }
     } })
+    let stopped: bool = !completed_walk
+    let scanned: u64 = 0
     files.sort()
     for rel in files {
         if found >= 200 {
             out.push("... (match cap reached)\n")
+            break
+        }
+        if stopped || std.perf.now_ns() > deadline || scanned > 32_000_000 {
+            stopped = true
             break
         }
         let file_path: str = full.clone()
@@ -337,6 +360,7 @@ priv fn tool_grep(workspace: str, args: str) -> ToolOutcome needs { std.sys.Fs }
             .Ok(b) => b,
             .Err(_) => continue,
         }
+        scanned += bytes.len()
         if contains_nul(bytes.view_of()) {
             continue
         }
@@ -357,6 +381,11 @@ priv fn tool_grep(workspace: str, args: str) -> ToolOutcome needs { std.sys.Fs }
             if found >= 200 {
                 break
             }
+            // Check the time budget every 128 lines so one huge file cannot stall the search.
+            if (i & 127) == 0 && std.perf.now_ns() > deadline {
+                stopped = true
+                break
+            }
             let line = lines[i].clone()
             if matcher.find_bytes_at(line, 0) is .Some(_) {
                 out.push(display)
@@ -368,9 +397,18 @@ priv fn tool_grep(workspace: str, args: str) -> ToolOutcome needs { std.sys.Fs }
                 found += 1
             }
         }
+        if stopped && found < 200 {
+            break
+        }
     }
     if found == 0 {
+        if stopped {
+            return tool_ok("(no matches — search stopped early: time or size limit)")
+        }
         return tool_ok("(no matches)")
+    }
+    if stopped {
+        out.push("... (stopped early: time or size limit — partial results)\n")
     }
     tool_ok(out)
 }
