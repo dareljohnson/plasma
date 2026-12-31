@@ -131,6 +131,8 @@ jobs:
     # The release gate: the `release` environment has required reviewers configured in the repo
     # settings. The job waits for approval and never runs for a merged PR.
     environment: release
+    outputs:
+      release_url: ${{ steps.publish.outputs.url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -234,6 +236,7 @@ jobs:
           cat dist/release-manifest.json
 
       - name: Publish the GitHub Release
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -246,3 +249,21 @@ jobs:
           else
             gh release create "$TAG" dist/* --title "$title" --notes-file NOTES.md
           fi
+          echo "url=$(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_OUTPUT"
+
+  # Closing the release's issues and milestone. This runs as a reusable-workflow call instead of
+  # relying on the `release: published` event: a release created with the default GITHUB_TOKEN
+  # does not emit a workflow run (GitHub's recursion guard), so close-on-release.yml would never
+  # start from that event. Its own `release: published` trigger stays for releases published by
+  # other means (e.g. a person's token in the web UI).
+  close-issues:
+    name: close the release's issues and milestone
+    needs: release
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: ./.github/workflows/close-on-release.yml
+    with:
+      tag: ${{ github.event.inputs.tag || github.ref_name }}
+      release_url: ${{ needs.release.outputs.release_url }}
