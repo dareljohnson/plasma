@@ -110,6 +110,9 @@ jobs:
           if [ "$TARGET" = "windows-x64" ]; then
             # The Start Menu shortcut created by install.ps1 uses this icon.
             cp assets/plasma.ico "dist/$name/plasma.ico"
+          else
+            # The Linux launcher (plasma.desktop) created by install.sh uses this icon.
+            cp assets/plasma-logo-256.png "dist/$name/plasma.png"
           fi
           if [ "$TARGET" = "windows-x64" ]; then
             # Windows runners have no `zip`; Compress-Archive is built into PowerShell.

@@ -2,10 +2,12 @@
 # Per-user installer for Plasma on macOS (15+, arm64 or Intel x64) and Linux (x64, arm64).
 #
 # Downloads plasma-<ver>-<target>.tar.gz and SHA256SUMS.txt from GitHub Releases, verifies the
-# SHA-256 fail-closed, installs under <root>/<ver>/plasma with a ~/.local/bin/plasma symlink, and
-# (unless --no-modify-path) writes one managed block into the user's shell rc file:
+# SHA-256 fail-closed, installs under <root>/<ver>/plasma with a ~/.local/bin/plasma symlink,
+# creates a launcher with the Plasma icon (Linux: ~/.local/share/applications/plasma.desktop;
+# macOS: ~/Applications/Plasma.app), and (unless --no-modify-path) writes one managed block into
+# the user's shell rc file:
 #   # >>> plasma >>>  ... export PLASMA_HOME=...; PATH includes ~/.local/bin ... # <<< plasma <<<
-# Re-running is safe (the block is replaced, never duplicated).
+# Re-running is safe (the block and the launcher are replaced, never duplicated).
 set -eu
 
 say() { printf '%s\n' "$*"; }
@@ -20,6 +22,8 @@ usage: install.sh [options]
   --archive FILE       Install from a local .tar.gz instead of downloading
   --checksums FILE     Local SHA256SUMS.txt for --archive
   --no-modify-path     Do not write the shell rc block
+  --no-launcher        Do not create the desktop launcher (plasma.desktop / Plasma.app)
+  --launcher-dir DIR   Create the launcher under DIR instead of the default location
   --force              Install even if this version is already present
   --accept-policies    Accept the Terms of Use, Privacy Policy (incl. GDPR) and Data Usage Policy
                        without prompting (for automated installs)
@@ -39,6 +43,8 @@ checksums=""
 modify_path=1
 force=0
 accept_policies=0
+no_launcher=0
+launcher_dir=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -49,6 +55,8 @@ while [ $# -gt 0 ]; do
         --archive) [ $# -ge 2 ] || die "--archive needs a value"; archive="$2"; shift 2 ;;
         --checksums) [ $# -ge 2 ] || die "--checksums needs a value"; checksums="$2"; shift 2 ;;
         --no-modify-path) modify_path=0; shift ;;
+        --no-launcher) no_launcher=1; shift ;;
+        --launcher-dir) [ $# -ge 2 ] || die "--launcher-dir needs a value"; launcher_dir="$2"; shift 2 ;;
         --force) force=1; shift ;;
         --accept-policies) accept_policies=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -189,6 +197,31 @@ mkdir -p "$root"
     printf 'accepted-version=%s\n' "$ver"
     printf 'policies=TERMS_OF_USE.md,PRIVACY_POLICY.md,DATA_USAGE.md\n'
 } > "$root/consent.txt"
+
+# --- desktop launcher with the Plasma icon (per-user; replaced on every install)
+if [ "$no_launcher" -eq 0 ]; then
+    if [ "$os" = "Linux" ]; then
+        apps_dir="${launcher_dir:-$HOME/.local/share/applications}"
+        icons_dir="$HOME/.local/share/icons/hicolor/256x256/apps"
+        png="$(find "$tmp/x" -type f -name plasma.png | head -n 1)"
+        icon_line="utilities-terminal"
+        if [ -n "$png" ]; then
+            cp "$png" "$ver_dir/plasma.png"
+            if mkdir -p "$icons_dir" 2>/dev/null && cp "$png" "$icons_dir/plasma.png" 2>/dev/null; then
+                icon_line="$icons_dir/plasma.png"
+            else
+                icon_line="$ver_dir/plasma.png"
+            fi
+        fi
+        if mkdir -p "$apps_dir" 2>/dev/null && printf '[Desktop Entry]\nType=Application\nVersion=1.0\nName=Plasma\nComment=Plasma - an AI coding agent harness\nExec="%s"\nIcon=%s\nTerminal=true\nCategories=Development;Utility;\nStartupNotify=false\n' "$link" "$icon_line" > "$apps_dir/plasma.desktop" 2>/dev/null; then
+            chmod 644 "$apps_dir/plasma.desktop" 2>/dev/null || true
+            if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$apps_dir" >/dev/null 2>&1 || true; fi
+            say "application launcher: $apps_dir/plasma.desktop"
+        else
+            say "warning: could not create the application launcher in $apps_dir"
+        fi
+    fi
+fi
 
 # --- shell environment: one managed block, idempotent
 if [ "$modify_path" -eq 1 ]; then
