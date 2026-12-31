@@ -50,12 +50,14 @@ pub fn ProviderKind.parse(s: str) -> Option<ProviderKind> {
     }
 }
 
+/// Accepted names: the permission names (ask, accept-edits, yolo, plan) and the agent-mode
+/// labels (manual = ask, auto-edits = accept-edits, auto = yolo).
 pub fn PermissionMode.parse(s: str) -> Option<PermissionMode> {
-    if s == "ask" {
+    if s == "ask" || s == "manual" {
         .Some(.Ask)
-    } else if s == "accept-edits" {
+    } else if s == "accept-edits" || s == "auto-edits" {
         .Some(.AcceptEdits)
-    } else if s == "yolo" {
+    } else if s == "yolo" || s == "auto" {
         .Some(.Yolo)
     } else if s == "plan" {
         .Some(.Plan)
