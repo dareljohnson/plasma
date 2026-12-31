@@ -917,3 +917,30 @@ test "tui paste sanitizes text into the prompt and refreshes suggestions" {
     assert tui_paste_text(big).len() == tui_paste_max()
     assert tui_paste_max() == 4096
 }
+
+test "tui image commands: /copy-image reports attached images and the picker lists both commands" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        tui_command(mut state, mut rt, "/copy-image".clone())
+        assert state.lines[state.lines.len() - 1] == "no images attached in this session"
+        state.images.push("C:/x/image-1.png".clone())
+        tui_command(mut state, mut rt, "/copy-image 5".clone())
+        assert state.lines[state.lines.len() - 1] == "no image #5 in this session (have 1)"
+        tui_command(mut state, mut rt, "/copy-image nope".clone())
+        assert state.lines[state.lines.len() - 1] == "usage: /copy-image [n]"
+        let all = tui_suggest("/".clone())
+        let names: str = ""
+        for c in all {
+            names.push(c.name.clone())
+            names.push(" ".clone())
+        }
+        assert names.contains("/paste-image")
+        assert names.contains("/copy-image")
+        assert tui_parse_u64("12".clone()) is .Some(12)
+        assert tui_parse_u64("x".clone()) is .None
+    }
+}
