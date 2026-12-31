@@ -544,3 +544,142 @@ test "tui slash picker offers /config and the key handler routes modal 3 to the 
     assert st is .Idle
     assert tui_settings_rows() == 5
 }
+
+test "tui models view lists models, marks the current one and picks with Enter" {
+    let state = tui_state_new()
+    state.modal = 4
+    state.endpoint = "openai".clone()
+    state.model = "gpt-b".clone()
+    state.models = ["gpt-a".clone(), "gpt-b".clone(), "gpt-c".clone()]
+    state.models_index = 1
+    let lines = tui_models_lines(state.clone())
+    assert lines[0] == "current model: gpt-b"
+    assert lines[1] == ""
+    assert lines[2] == "  gpt-a"
+    assert lines[3] == "> gpt-b  (current)"
+    assert lines[4] == "  gpt-c"
+    assert lines[5] == "  type another model name"
+    assert lines[6] == "  API key: not set"
+    assert lines[7] == ""
+    assert lines[8] == "Up/Down select | Enter choose | Esc close"
+    assert tui_models_rows(state.clone()) == 5
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.contains("Models — openai")
+    assert app.contains("> gpt-b  (current)")
+    // Down/Up wrap over the five rows; the key handler routes modal 4 to the models view
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert state.models_index == 2
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert state.models_index == 4
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert state.models_index == 0
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+    assert state.models_index == 4
+    // Enter on a listed model selects it and closes the view
+    state.models_index = 2
+    let picked = tui_models_key(mut state, terminal.KEY_ENTER)
+    let .SetModel { value } = picked else {
+        assert false
+        return
+    }
+    assert value == "gpt-c"
+    assert state.modal == 0
+}
+
+test "tui models view: manual entry, API key edit, failure note and windowing" {
+    let state = tui_state_new()
+    state.modal = 4
+    state.endpoint = "openai".clone()
+    state.models_note = "could not list models: boom".clone()
+    let lines = tui_models_lines(state.clone())
+    assert lines[0] == "current model: (not set)"
+    assert lines[1] == "could not list models: boom"
+    assert lines[2] == ""
+    assert lines[3] == "> type another model name"
+    assert lines[4] == "  API key: not set"
+    // Enter on the manual row starts the model edit; Enter applies it
+    let _ = tui_models_key(mut state, terminal.KEY_ENTER)
+    assert state.models_edit == 1
+    for ch in "my-model".chars() {
+        let _ = tui_models_key(mut state, ch)
+    }
+    assert state.models_buf == "my-model"
+    let applied = tui_models_key(mut state, terminal.KEY_ENTER)
+    let .SetModel { value } = applied else {
+        assert false
+        return
+    }
+    assert value == "my-model"
+    assert state.models_edit == 0
+    assert state.modal == 4
+    // Down to the API key row
+    let _ = tui_models_key(mut state, terminal.KEY_DOWN)
+    assert state.models_index == 1
+    let _ = tui_models_key(mut state, terminal.KEY_ENTER)
+    assert state.models_edit == 2
+    for ch in "sk-test".chars() {
+        let _ = tui_models_key(mut state, ch)
+    }
+    let keyed = tui_models_key(mut state, terminal.KEY_ENTER)
+    let .SetKey { value: k } = keyed else {
+        assert false
+        return
+    }
+    assert k == "sk-test"
+    // Esc in an edit cancels it; Esc in the list closes the view
+    let _ = tui_models_key(mut state, terminal.KEY_ENTER)
+    assert state.models_edit == 2
+    let _ = tui_models_key(mut state, 'x')
+    let _ = tui_models_key(mut state, terminal.KEY_ESCAPE)
+    assert state.models_edit == 0
+    assert state.modal == 4
+    let _ = tui_models_key(mut state, terminal.KEY_ESCAPE)
+    assert state.modal == 0
+    // Windowing keeps the selected row visible
+    assert tui_models_window() == 8
+    assert tui_models_window_start(0, 5) == 0
+    assert tui_models_window_start(7, 20) == 0
+    assert tui_models_window_start(8, 20) == 1
+    assert tui_models_window_start(10, 20) == 3
+    assert tui_models_window_start(20, 20) == 12
+    assert tui_models_window_start(21, 20) == 12
+    let wide = tui_state_new()
+    wide.modal = 4
+    let ids: Vec<str> = []
+    for i in 0..20 {
+        let s: str = "m-"
+        std.text.push_u64(mut s, i)
+        ids.push(s)
+    }
+    wide.models = ids
+    wide.models_index = 10
+    let wl = tui_models_lines(wide.clone())
+    assert wl.len() == 14
+    assert wl[2] == "  m-3"
+    assert wl[9] == "> m-10"
+    assert wl[10] == "  type another model name"
+    assert wl[11] == "  API key: not set"
+    assert wl[13] == "Up/Down select | Enter choose | Esc close"
+}
+
+test "tui /model without arguments opens the models view" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        tui_command(mut state, mut rt, "/model".clone())
+        assert state.modal == 4
+        assert state.models.len() == 0
+        assert state.models_note == "model listing is not available for the fake provider"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+        assert state.models_edit == 1
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.models_edit == 0
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.modal == 0
+    }
+}
