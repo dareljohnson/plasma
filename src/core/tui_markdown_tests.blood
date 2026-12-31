@@ -1,0 +1,99 @@
+namespace plasma
+
+test "tui markdown helpers: heading levels, list markers and code languages" {
+    assert tui_md_heading_level("# Title".clone()) == 1
+    assert tui_md_heading_level("### Sub".clone()) == 3
+    assert tui_md_heading_level("###### Six".clone()) == 6
+    assert tui_md_heading_level("####### Seven".clone()) == 0
+    assert tui_md_heading_level("No hash".clone()) == 0
+    assert tui_md_heading_level("#NoSpace".clone()) == 0
+    assert tui_md_numbered_marker("1. one".clone()) == 3
+    assert tui_md_numbered_marker("12) twelve".clone()) == 4
+    assert tui_md_numbered_marker("- bullet".clone()) == 0
+    assert tui_md_numbered_marker("word".clone()) == 0
+    assert tui_md_lang_family("python".clone()) == 1
+    assert tui_md_lang_family("TS".clone()) == 2
+    assert tui_md_lang_family("blood".clone()) == 3
+    assert tui_md_lang_family("mermaid".clone()) == 10
+    assert tui_md_lang_family("plain".clone()) == 0
+    assert tui_md_keywords(1).contains(" def ")
+    assert tui_md_keywords(3).contains(" pub ")
+    assert tui_md_keywords(10).contains(" sequenceDiagram ")
+}
+
+test "tui markdown lines are the plain transcript lines, not roles" {
+    assert tui_is_markdown_line("plain assistant text".clone())
+    assert tui_is_markdown_line("# Heading".clone())
+    assert !tui_is_markdown_line("you> hi".clone())
+    assert !tui_is_markdown_line("ok read_file · 2 lines".clone())
+    assert !tui_is_markdown_line("warning: something".clone())
+    assert !tui_is_markdown_line("Type a message below, / for slash commands".clone())
+    assert !tui_is_markdown_line("✻ thinking: hmm".clone())
+    assert !tui_is_markdown_line("  │ continuation".clone())
+    assert !tui_is_markdown_line("[image #1] /tmp/x.png".clone())
+    // "> " rows: tool calls stay tool rows, other rows are markdown blockquotes
+    assert !tui_is_markdown_line("> read_file note.txt".clone())
+    assert !tui_is_markdown_line("> run_shell ls".clone())
+    assert !tui_is_markdown_line("> /help".clone())
+    assert tui_is_markdown_line("> quoted".clone())
+}
+
+test "tui markdown renders headings, inline styles, lists, quotes, tables and code fences" {
+    let state = tui_state_new()
+    state.lines.push("# Title".clone())
+    state.lines.push("Solve **\\(X = 8\\)** now".clone())
+    state.lines.push("Use `plasma update` and *read* this".clone())
+    state.lines.push("- item one".clone())
+    state.lines.push("1. first step".clone())
+    state.lines.push("> quoted".clone())
+    state.lines.push("| A | B |".clone())
+    state.lines.push("|---|---|".clone())
+    state.lines.push("| 1 | 2 |".clone())
+    state.lines.push("---".clone())
+    state.lines.push("```python".clone())
+    state.lines.push("def f(x):  # note".clone())
+    state.lines.push("    return \"s\" + 42".clone())
+    state.lines.push("```".clone())
+    state.lines.push("after the block".clone())
+    let app = tui.TestApp.new<TuiMsg>(100, 40)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let text = app.text()
+    // headings: marker stripped
+    assert text.contains("Title")
+    assert !text.contains("# Title")
+    // inline: bold + math delimiters stripped, code and italic markers stripped
+    assert text.contains("Solve")
+    assert text.contains("X = 8")
+    assert !text.contains("\\(")
+    assert !text.contains("**")
+    assert text.contains("Use plasma update and read this")
+    // list markers and quote
+    assert text.contains("• item one")
+    assert text.contains("1. first step")
+    assert text.contains("│ quoted")
+    // table
+    assert text.contains("│ A │ B │")
+    assert text.contains("│ 1 │ 2 │")
+    // fenced code: label line, code text, closing fence hidden
+    assert text.contains("── python ──")
+    assert text.contains("def f(x):")
+    assert text.contains("return \"s\" + 42")
+    assert !text.contains("```")
+    // text after the closing fence is back to normal markdown
+    assert text.contains("after the block")
+}
+
+test "tui markdown colours the inline spans, headings and code keywords" {
+    let state = tui_state_new()
+    state.lines.push("plain".clone())
+    state.lines.push("**strong**".clone())
+    state.lines.push("```python".clone())
+    state.lines.push("return x".clone())
+    state.lines.push("```".clone())
+    let app = tui.TestApp.new<TuiMsg>(100, 20)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let ansi = app.ansi_str()
+    // the rich spans emit escape sequences: bold for **strong**, accent for the keyword
+    assert ansi.contains("\x1b[")
+    assert ansi.len() > app.text().len()
+}

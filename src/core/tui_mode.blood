@@ -880,9 +880,12 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     }
     v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1) }) { mut v =>
         v.scroll("transcript", tui.Scroll { width: .Fill, height: .Fill, offset_y: tail_offset }) { mut v =>
+            let md = TuiMdState { in_code: false, lang: "".clone() }
             for line in s.lines {
                 if tui_is_banner_line(line) {
                     tui_draw_banner_line(mut v, line, th)
+                } else if tui_is_markdown_line(line) {
+                    tui_draw_markdown_line(mut v, line, th, mut md)
                 } else {
                     v.text_untrusted(line, tui_line_options(line, th))
                 }

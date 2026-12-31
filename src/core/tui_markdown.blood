@@ -1,0 +1,485 @@
+namespace plasma
+
+// Markdown rendering for the TUI transcript (issue #106): model replies arrive as markdown
+// text; these helpers draw them as styled rows — headings, lists, quotes, tables, rules,
+// inline `code` / **bold** / *italic* / math, and fenced code blocks with a light
+// language-aware syntax colouring (keywords, strings, comments, numbers). Diagrams
+// (mermaid, plantuml) are shown as highlighted code blocks, as the competitor CLIs do.
+
+/// Draw-time state for the transcript markdown renderer: whether the current transcript
+/// line is inside a fenced code block, and the fence's language tag.
+pub struct TuiMdState {
+    pub in_code: bool
+    pub lang: str
+}
+
+/// True when a `> …` row is a tool-call line: `> <tool name> …` for one of the built-in
+/// tools. Other `> ` rows (not `> /command` echoes) are markdown blockquotes.
+priv fn tui_md_is_tool_line(line: str) -> bool {
+    if !line.starts_with("> ") {
+        return false
+    }
+    let rest = line.trim()[2..line.trim().len()].trim()
+    let name: str = ""
+    for c in rest.chars() {
+        if c == ' ' {
+            break
+        }
+        std.text.push_char(mut name, c)
+    }
+    for spec in tools_specs() {
+        if spec.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the transcript line is assistant markdown text: not a banner row and without a
+/// role prefix (user, tool, thinking, diff, errors, warnings, hints). A `> ` row is a tool
+/// call only when it names a built-in tool; other `> ` rows are markdown blockquotes.
+pub fn tui_is_markdown_line(line: str) -> bool {
+    if tui_is_banner_line(line) {
+        return false
+    }
+    if line.starts_with("you> ") || line.starts_with("ok ") || line.starts_with("x ") || line.starts_with("> /") {
+        return false
+    }
+    if line.starts_with("> ") && tui_md_is_tool_line(line) {
+        return false
+    }
+    if line.starts_with("error: ") || line.starts_with("warning: ") || line.starts_with("No model configured") {
+        return false
+    }
+    if line.starts_with("  Plasma v") || line.starts_with("Type a message below") {
+        return false
+    }
+    if line.starts_with("✻ thinking: ") || line.starts_with("  │ ") || line.starts_with("  + ") || line.starts_with("  - ") {
+        return false
+    }
+    if line.starts_with("[image #") {
+        return false
+    }
+    true
+}
+
+/// Heading level of a trimmed markdown line: 1..6 when it starts with that many `#`
+/// followed by a space, else 0.
+pub fn tui_md_heading_level(t: str) -> u8 {
+    let n: u8 = 0
+    while n < 6 && n.to_u64() < t.len() && t.byte(n.to_u64()) == 35 {
+        n += 1
+    }
+    if n == 0 || n.to_u64() >= t.len() || t.byte(n.to_u64()) != 32 {
+        return 0
+    }
+    n
+}
+
+/// Length of a numbered-list marker ("1. " or "1) ") at the start of `t`, else 0.
+pub fn tui_md_numbered_marker(t: str) -> u32 {
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) >= 48 && t.byte(i) <= 57 {
+        i += 1
+    }
+    if i == 0 || i + 1 >= t.len() {
+        return 0
+    }
+    let b = t.byte(i)
+    if (b == 46 || b == 41) && t.byte(i + 1) == 32 {
+        return (i + 2).to_u32()
+    }
+    0
+}
+
+/// Language family of a fenced code block's info string: 1 python, 2 js/ts, 3 blood,
+/// 4 go, 5 rust, 6 c-family, 7 shell, 8 sql, 9 data (json/yaml/toml), 10 diagrams
+/// (mermaid/plantuml), 0 plain.
+pub fn tui_md_lang_family(lang: str) -> u8 {
+    let l = std.text.ascii_lower_str(lang.trim())
+    if l == "py" || l == "python" {
+        return 1
+    }
+    if l == "js" || l == "javascript" || l == "jsx" || l == "ts" || l == "typescript" || l == "tsx" {
+        return 2
+    }
+    if l == "blood" {
+        return 3
+    }
+    if l == "go" || l == "golang" {
+        return 4
+    }
+    if l == "rs" || l == "rust" {
+        return 5
+    }
+    if l == "c" || l == "h" || l == "cpp" || l == "c++" || l == "cc" || l == "cxx" || l == "cs" || l == "csharp" || l == "java" || l == "kotlin" || l == "kt" || l == "swift" {
+        return 6
+    }
+    if l == "sh" || l == "bash" || l == "shell" || l == "zsh" || l == "console" {
+        return 7
+    }
+    if l == "sql" {
+        return 8
+    }
+    if l == "json" || l == "jsonc" || l == "yaml" || l == "yml" || l == "toml" || l == "ini" {
+        return 9
+    }
+    if l == "mermaid" || l == "plantuml" || l == "puml" || l == "dot" || l == "graphviz" {
+        return 10
+    }
+    0
+}
+
+/// Space-delimited keyword list for a language family (leading and trailing space
+/// included, so `" ${word} "` matches whole words only).
+pub fn tui_md_keywords(fam: u8) -> str {
+    let k: str = " "
+    if fam == 1 {
+        k.push("def class return if elif else for while in not and or is None True False import from as with try except finally raise lambda yield pass break continue global nonlocal assert del async await self".clone())
+    } else if fam == 2 {
+        k.push("function const let var return if else for while switch case break continue new class extends import export from default async await try catch finally throw typeof instanceof null undefined true false this super yield of in delete void static get set interface type enum implements public private protected readonly namespace declare".clone())
+    } else if fam == 3 {
+        k.push("pub priv fn let mut move if else loop for in while match return continue break struct enum test provide needs fails try catch defer errdefer view as is and or not true false const type impl trait where ensures requires derive".clone())
+    } else if fam == 4 {
+        k.push("package import func return if else for range var const type struct interface map chan go defer select case switch break continue nil true false".clone())
+    } else if fam == 5 {
+        k.push("fn let mut pub use mod struct enum impl trait for in if else match return while loop break continue const static self Self crate super as where async await move ref dyn type unsafe true false Some None Ok Err".clone())
+    } else if fam == 6 {
+        k.push("int char float double void long short unsigned signed bool if else for while do switch case break continue return struct union enum typedef static const extern goto sizeof class public private protected new delete this throw try catch finally namespace using interface extends implements abstract final boolean byte string var null true false".clone())
+    } else if fam == 7 {
+        k.push("if then else elif fi for in do done case esac while until function return exit export local readonly echo cd set unset source trap".clone())
+    } else if fam == 8 {
+        k.push("select from where insert into update delete create table alter drop index join left right inner outer on group by order having limit offset union all as distinct and or not null is like in between values set primary key foreign references default".clone())
+    } else if fam == 9 {
+        k.push("true false null".clone())
+    } else if fam == 10 {
+        k.push("graph flowchart sequenceDiagram classDiagram stateDiagram erDiagram gantt pie journey mindmap timeline subgraph end participant actor loop alt else opt par critical note over right of left click classDef style linkStyle direction TB TD BT RL LR --> --- -->> -.-> ==>".clone())
+    }
+    k.push(" ")
+    k
+}
+
+priv fn tui_md_is_ident_start(c: std.text.Char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn tui_md_is_ident_part(c: std.text.Char) -> bool {
+    tui_md_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn tui_md_is_num_char(c: std.text.Char) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' || c == 'X' || c == '.'
+}
+
+priv fn tui_md_span(mut v: tui.View<TuiMsg>, s: str, st: tui.Style) {
+    v.span(tui_sanitize(s), st)
+}
+
+priv fn tui_md_inline_style(th: tui.Theme, heading: bool, bold: bool, italic: bool, code: bool, math: bool) -> tui.Style {
+    if code {
+        return tui.Style { foreground: th.link.foreground }
+    }
+    if math {
+        return tui.Style { foreground: th.accent.foreground, italic: true }
+    }
+    if heading {
+        return tui.Style { foreground: th.accent.foreground, bold: true }
+    }
+    tui.Style { bold: bold, italic: italic }
+}
+
+/// Append inline markdown spans to the current rich text row: `code`, **bold**, *italic*,
+/// \(inline math\) and \[display math\] delimiters are parsed, the math content is kept and
+/// drawn in the accent colour. `heading` makes the base text bold accent. The caller must
+/// be inside a `v.rich(...)` body.
+pub fn tui_md_inline_spans(mut v: tui.View<TuiMsg>, text: str, th: tui.Theme, heading: bool) {
+    let cs: Vec<std.text.Char> = []
+    for c in text.chars() {
+        cs.push(c)
+    }
+    let run: str = ""
+    let bold: bool = false
+    let italic: bool = false
+    let code: bool = false
+    let math: bool = false
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        let next: std.text.Char = if i + 1 < cs.len() { cs[i + 1] } else { std.text.Char(0) }
+        if c == '*' && next == '*' {
+            if run.len() > 0 {
+                tui_md_span(mut v, run.clone(), tui_md_inline_style(th, heading, bold, italic, code, math))
+                run = "".clone()
+            }
+            bold = !bold
+            i += 2
+            continue
+        }
+        if c == '`' {
+            if run.len() > 0 {
+                tui_md_span(mut v, run.clone(), tui_md_inline_style(th, heading, bold, italic, code, math))
+                run = "".clone()
+            }
+            code = !code
+            i += 1
+            continue
+        }
+        if c == '\\' && (next == '(' || next == '[') {
+            if run.len() > 0 {
+                tui_md_span(mut v, run.clone(), tui_md_inline_style(th, heading, bold, italic, code, math))
+                run = "".clone()
+            }
+            math = true
+            i += 2
+            continue
+        }
+        if c == '\\' && math && (next == ')' || next == ']') {
+            if run.len() > 0 {
+                tui_md_span(mut v, run.clone(), tui_md_inline_style(th, heading, bold, italic, code, math))
+                run = "".clone()
+            }
+            math = false
+            i += 2
+            continue
+        }
+        if c == '*' && !code && !math {
+            if run.len() > 0 {
+                tui_md_span(mut v, run.clone(), tui_md_inline_style(th, heading, bold, italic, code, math))
+                run = "".clone()
+            }
+            italic = !italic
+            i += 1
+            continue
+        }
+        std.text.push_char(mut run, std.text.Char(c))
+        i += 1
+    }
+    if run.len() > 0 {
+        tui_md_span(mut v, run.clone(), tui_md_inline_style(th, heading, bold, italic, code, math))
+    }
+}
+
+/// Draw one fenced-code line with light syntax colouring: keywords (accent, bold),
+/// strings (ok), comments (quiet, italic), numbers (warn), everything else plain. Unknown
+/// languages draw the raw code line.
+pub fn tui_md_code_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme, lang: str) {
+    let fam = tui_md_lang_family(lang)
+    if fam == 0 {
+        v.text_untrusted(line, .{})
+        return
+    }
+    let kws = tui_md_keywords(fam)
+    let hash_comment: bool = fam == 1 || fam == 7 || fam == 9 || fam == 10
+    let slash_comment: bool = fam == 2 || fam == 3 || fam == 4 || fam == 5 || fam == 6
+    let dash_comment: bool = fam == 8
+    v.rich(tui.TextOptions {}) { mut v =>
+        let cs: Vec<std.text.Char> = []
+        for c in line.chars() {
+            cs.push(c)
+        }
+        let i: u64 = 0
+        while i < cs.len() {
+            let c = cs[i]
+            let next: std.text.Char = if i + 1 < cs.len() { cs[i + 1] } else { std.text.Char(0) }
+            if (hash_comment && c == '#') || (slash_comment && c == '/' && next == '/') || (dash_comment && c == '-' && next == '-') {
+                let rest: str = ""
+                while i < cs.len() {
+                    std.text.push_char(mut rest, std.text.Char(cs[i]))
+                    i += 1
+                }
+                tui_md_span(mut v, rest.clone(), tui.Style { foreground: th.quiet.foreground, italic: true })
+                break
+            }
+            if c == '"' || c == '\'' || (c == '`' && fam == 2) {
+                let s: str = ""
+                std.text.push_char(mut s, std.text.Char(c))
+                i += 1
+                while i < cs.len() {
+                    let ch = cs[i]
+                    std.text.push_char(mut s, std.text.Char(ch))
+                    i += 1
+                    if ch == '\\' && i < cs.len() {
+                        std.text.push_char(mut s, std.text.Char(cs[i]))
+                        i += 1
+                        continue
+                    }
+                    if ch == c {
+                        break
+                    }
+                }
+                tui_md_span(mut v, s.clone(), tui.Style { foreground: th.ok.foreground })
+                continue
+            }
+            if c >= '0' && c <= '9' {
+                let n: str = ""
+                while i < cs.len() && tui_md_is_num_char(cs[i]) {
+                    std.text.push_char(mut n, std.text.Char(cs[i]))
+                    i += 1
+                }
+                tui_md_span(mut v, n.clone(), tui.Style { foreground: th.warn.foreground })
+                continue
+            }
+            if tui_md_is_ident_start(c) {
+                let w: str = ""
+                while i < cs.len() && tui_md_is_ident_part(cs[i]) {
+                    std.text.push_char(mut w, std.text.Char(cs[i]))
+                    i += 1
+                }
+                let needle: str = " ${w} "
+                if kws.contains(needle) {
+                    tui_md_span(mut v, w.clone(), tui.Style { foreground: th.accent.foreground, bold: true })
+                } else {
+                    tui_md_span(mut v, w.clone(), tui.Style {})
+                }
+                continue
+            }
+            let run: str = ""
+            while i < cs.len() {
+                let ch = cs[i]
+                let nx: std.text.Char = if i + 1 < cs.len() { cs[i + 1] } else { std.text.Char(0) }
+                if ch == '"' || ch == '\'' || (ch == '`' && fam == 2) {
+                    break
+                }
+                if ch >= '0' && ch <= '9' || tui_md_is_ident_start(ch) {
+                    break
+                }
+                if (hash_comment && ch == '#') || (slash_comment && ch == '/' && nx == '/') || (dash_comment && ch == '-' && nx == '-') {
+                    break
+                }
+                std.text.push_char(mut run, std.text.Char(ch))
+                i += 1
+            }
+            if run.len() == 0 {
+                std.text.push_char(mut run, std.text.Char(cs[i]))
+                i += 1
+            }
+            tui_md_span(mut v, run.clone(), tui.Style {})
+        }
+    }
+}
+
+priv fn tui_md_table_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme) {
+    let t = line.trim()
+    let sep: bool = true
+    for c in t.chars() {
+        if c != '|' && c != '-' && c != ':' && c != ' ' {
+            sep = false
+        }
+    }
+    if sep {
+        v.text("  ────────────────────────────".clone(), .{ foreground: th.faint.foreground })
+        return
+    }
+    let parts = t.split("|")
+    v.rich(tui.TextOptions {}) { mut v =>
+        tui_md_span(mut v, "│ ".clone(), tui.Style { foreground: th.faint.foreground })
+        let first: bool = true
+        for i in 0..parts.len() {
+            let cell = parts[i].trim()
+            if i == 0 && cell.len() == 0 {
+                continue
+            }
+            if i == parts.len() - 1 && cell.len() == 0 {
+                continue
+            }
+            if !first {
+                tui_md_span(mut v, " │ ".clone(), tui.Style { foreground: th.faint.foreground })
+            }
+            first = false
+            tui_md_inline_spans(mut v, cell.clone(), th, false)
+        }
+        tui_md_span(mut v, " │".clone(), tui.Style { foreground: th.faint.foreground })
+    }
+}
+
+/// Draw one non-code transcript line as markdown: headings, lists, blockquotes, tables,
+/// horizontal rules, otherwise inline markdown.
+pub fn tui_md_text_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme) {
+    let t = line.trim()
+    if t.len() == 0 {
+        v.text("".clone(), .{})
+        return
+    }
+    if t == "---" || t == "***" || t == "___" {
+        v.text("  ────────────────────────────".clone(), .{ foreground: th.faint.foreground })
+        return
+    }
+    let level = tui_md_heading_level(t)
+    if level > 0 {
+        let n = level.to_u64()
+        let body = t[n..t.len()].trim().clone()
+        v.rich(tui.TextOptions {}) { mut v =>
+            tui_md_inline_spans(mut v, body.clone(), th, true)
+        }
+        return
+    }
+    if t.starts_with("- ") || t.starts_with("* ") {
+        let rest = t[2..t.len()].trim().clone()
+        v.rich(tui.TextOptions {}) { mut v =>
+            tui_md_span(mut v, "• ".clone(), tui.Style { foreground: th.accent.foreground, bold: true })
+            tui_md_inline_spans(mut v, rest.clone(), th, false)
+        }
+        return
+    }
+    let num_end = tui_md_numbered_marker(t)
+    if num_end > 0 {
+        let ne = num_end.to_u64()
+        let marker = t[0..ne].clone()
+        let rest = t[ne..t.len()].trim().clone()
+        v.rich(tui.TextOptions {}) { mut v =>
+            tui_md_span(mut v, marker.clone(), tui.Style { foreground: th.accent.foreground, bold: true })
+            tui_md_inline_spans(mut v, rest.clone(), th, false)
+        }
+        return
+    }
+    if t.starts_with("> ") || t == ">" {
+        let rest: str = if t.len() > 2 {
+            t[2..t.len()].trim().clone()
+        } else {
+            "".clone()
+        }
+        v.rich(tui.TextOptions {}) { mut v =>
+            tui_md_span(mut v, "│ ".clone(), tui.Style { foreground: th.faint.foreground })
+            tui_md_inline_spans(mut v, rest.clone(), th, false)
+        }
+        return
+    }
+    if t.starts_with("|") {
+        tui_md_table_line(mut v, line, th)
+        return
+    }
+    v.rich(tui.TextOptions {}) { mut v =>
+        tui_md_inline_spans(mut v, line.clone(), th, false)
+    }
+}
+
+/// Draw one transcript line as markdown. Fence rows (`\`\`\`lang` … `\`\`\``) toggle `md` and
+/// are drawn as a faint label; lines inside a fence are syntax-coloured code; everything
+/// else goes through `tui_md_text_line`.
+pub fn tui_draw_markdown_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme, mut md: TuiMdState) {
+    let t = line.trim()
+    if t.starts_with("```") {
+        if md.in_code {
+            md.in_code = false
+            md.lang = "".clone()
+            v.text("  ──".clone(), .{ foreground: th.faint.foreground })
+        } else {
+            md.in_code = true
+            md.lang = t[3..t.len()].trim().clone()
+            let label: str = "  ── "
+            if md.lang.len() > 0 {
+                label.push(md.lang.clone())
+            } else {
+                label.push("code".clone())
+            }
+            label.push(" ──".clone())
+            v.text(label, .{ foreground: th.faint.foreground })
+        }
+        return
+    }
+    if md.in_code {
+        tui_md_code_line(mut v, line, th, md.lang.clone())
+        return
+    }
+    tui_md_text_line(mut v, line, th)
+}
