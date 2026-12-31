@@ -82,8 +82,9 @@ jobs:
           fi
 
           # 2) Open issues in the milestone named like the release tag (vX.Y.Z).
+          # gh api --jq takes no jq flags (--arg); pipe the JSON into jq instead.
           ms=$(gh api "repos/$REPO/milestones?state=open&per_page=100" \
-                 --jq --arg tag "$TAG" '.[] | select(.title == $tag) | .number' | head -n1 || true)
+                 | jq -r --arg tag "$TAG" '.[] | select(.title == $tag) | .number' | head -n1 || true)
           if [ -n "$ms" ]; then
             for issue in $(gh api "repos/$REPO/issues?state=open&milestone=$ms&per_page=100" --paginate \
                              --jq '.[] | select(.pull_request == null) | .number'); do
