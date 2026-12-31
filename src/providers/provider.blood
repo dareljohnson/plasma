@@ -748,7 +748,7 @@ priv fn provider_stream_attempt(settings: Settings, body: str, on_text: str -> (
         .with_text_body(body)
     let r1 = hdr(move r0, "content-type", "application/json")?
     let r2 = hdr(move r1, "accept", "text/event-stream")?
-    let r3 = hdr(move r2, "user-agent", "plasma/0.2.18")?
+    let r3 = hdr(move r2, "user-agent", "plasma/0.2.19")?
     let r = provider_auth_headers(move r3, settings)?
     let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext }
     let stream = try { http.HttpStream.open_with_cancel(r, cfg, cancel)? } catch {
@@ -919,7 +919,7 @@ priv fn provider_stream_attempt_activity(settings: Settings, body: str, on_text:
         .with_text_body(body)
     let r1 = hdr(move r0, "content-type", "application/json")?
     let r2 = hdr(move r1, "accept", "text/event-stream")?
-    let r3 = hdr(move r2, "user-agent", "plasma/0.2.18")?
+    let r3 = hdr(move r2, "user-agent", "plasma/0.2.19")?
     let r = provider_auth_headers(move r3, settings)?
     let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext }
     let stream = try { http.HttpStream.open(r, cfg)? } catch {
@@ -1062,7 +1062,7 @@ priv fn provider_list_models(settings: Settings) -> Vec<str>
     let r0 = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 60_000, idle_ms: 30_000 })
     let r1 = hdr(move r0, "accept", "application/json")?
-    let r2 = hdr(move r1, "user-agent", "plasma/0.2.18")?
+    let r2 = hdr(move r1, "user-agent", "plasma/0.2.19")?
     let r = provider_auth_headers(move r2, settings)?
     let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext }
     let resp = try { http.HttpStream.open(r, cfg)? } catch {
