@@ -50,3 +50,42 @@ priv fn fake_stream(mut provider: FakeProvider, req: ChatRequest, on_text: str -
     }
     TurnResult { text: turn.text, tool_calls: turn.tool_calls, stop_reason: turn.stop_reason, usage: turn.usage }
 }
+
+/// Scripted offline stream for `--provider fake` (demos and PTY smokes): after a user prompt the
+/// model streams text and calls `run_shell` (approval modal); after the tool result it calls
+/// `ask_user_question` (ask modal); after the answer it closes the turn with a summary.
+pub fn fake_demo_stream(settings: Settings, req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken) -> TurnResult {
+    let _ = settings
+    let _ = cancel
+    let n = req.messages.len()
+    let last: Option<Message> = if n > 0 { req.messages.get_cloned(n - 1) } else { .None }
+    match last {
+        .Some(.Tool { name, content, .. }) => {
+            if name == "run_shell" {
+                let text: str = "Approval answered. Now asking you a question to open the ask modal."
+                on_text(text.clone())
+                let args: str = "{\"header\":\"Demo\",\"question\":\"Proceed with the demo?\",\"options\":[{\"label\":\"Yes\",\"description\":\"continue the demo\"},{\"label\":\"No\",\"description\":\"stop here\"}]}"
+                let calls: Vec<ToolCall> = [ToolCall { id: "fake_ask_1".clone(), name: "ask_user_question".clone(), arguments: args }]
+                return TurnResult { text, tool_calls: calls, stop_reason: .ToolUse, usage: Usage { input_tokens: 12, output_tokens: 6 } }
+            }
+            if name == "ask_user_question" {
+                let text: str = "Demo complete. Question result: "
+                text.push(content.clone())
+                on_text(text.clone())
+                return TurnResult { text, tool_calls: [], stop_reason: .EndTurn, usage: Usage { input_tokens: 14, output_tokens: 8 } }
+            }
+            let text: str = "Demo turn complete."
+            on_text(text.clone())
+            TurnResult { text, tool_calls: [], stop_reason: .EndTurn, usage: Usage { input_tokens: 10, output_tokens: 4 } }
+        },
+        _ => {
+            on_text("Running the demo shell command ".clone())
+            on_text("so the approval modal opens. ".clone())
+            on_text("Press Esc to deny it.".clone())
+            let text: str = "Running the demo shell command so the approval modal opens. Press Esc to deny it."
+            let args: str = "{\"command\":\"echo plasma-pty-ok\"}"
+            let calls: Vec<ToolCall> = [ToolCall { id: "fake_shell_1".clone(), name: "run_shell".clone(), arguments: args }]
+            TurnResult { text, tool_calls: calls, stop_reason: .ToolUse, usage: Usage { input_tokens: 10, output_tokens: 5 } }
+        },
+    }
+}
