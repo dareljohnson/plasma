@@ -23,7 +23,8 @@ Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 > commands with their usage above the input; `↑`/`↓` move the highlight, `Tab` completes the highlighted command,
 > `Enter` runs it, `Esc` dismisses the list (a second `Esc` clears the input). With no list showing, `↑`/`↓`
 > recall previously submitted inputs. A slash command is echoed (`> /cost`) before its output; `/help` renders
-> the same usage catalogue. While a turn runs the UI waits for it to finish, so tools that need approval are
+> the same usage catalogue. The prompt is a rounded, bordered input box (`> …`) with a `Type a message, or / for
+> slash commands` placeholder while it is empty. While a turn runs the UI waits for it to finish, so tools that need approval are
 > denied in `ask` mode — use `accept-edits` or `yolo` to let edits and shell commands run.
 
 ## Layout

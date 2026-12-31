@@ -241,9 +241,15 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 }
             }
         }
-        v.text("plasma> ${s.input}", .{ bold: true })
+        v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0) }) { mut v =>
+            if s.input.len() > 0 {
+                v.text("> ${s.input}", .{ bold: true })
+            } else {
+                v.text("> Type a message, or / for slash commands", .{ dim: true })
+            }
+        }
         v.text("${s.endpoint} | ${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
-        v.text("Enter send | /help commands | /quit exit | Ctrl-C quits", .{ dim: true })
+        v.text("Enter send | Tab complete | /help commands | /quit exit | Ctrl-C quits", .{ dim: true })
     }
     if s.modal != 0 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
