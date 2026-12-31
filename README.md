@@ -2,8 +2,8 @@
 
 ![Plasma](assets/plasma-wordmark.svg)
 
-An AI coding agent harness written in [Blood](https://github.com/anomalyco/blood) — a terminal agent in the
-class of Claude Code and GitHub Copilot CLI. It streams responses from an LLM, calls tools against your
+An AI coding agent harness written in [Blood](https://github.com/anomalyco/blood) — a terminal AI coding
+agent for your workspace. It streams responses from an LLM, calls tools against your
 workspace (read/write/edit/search files, run shell commands, fetch web pages, spawn subagents, call MCP
 server tools), gates risky actions behind approval, and persists sessions.
 
@@ -109,7 +109,7 @@ timezone, username and git email; secrets/PII in the error text are masked with 
   creates the issue automatically. `PLASMA_GITHUB_REPO` overrides the target repo and `PLASMA_GITHUB_API` the
   API base. `PLASMA_REPORT_ERRORS=0` turns reporting off.
 
-## Launching from other tools (Ollama, OpenAI-compatible, Claude-style)
+## Launching from other tools (Ollama, OpenAI-compatible, Anthropic-compatible)
 
 Plasma reads the environment conventions those launchers set:
 
@@ -117,7 +117,7 @@ Plasma reads the environment conventions those launchers set:
 |---|---|
 | `OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY` | OpenAI-compatible endpoint (e.g. `http://127.0.0.1:11434/v1`, key `ollama`); with a base URL the key is optional. This is the Ollama/Qwen launch pattern. |
 | `OLLAMA_HOST` | Infers the `ollama` endpoint and `http://<host>/v1` base URL (e.g. `OLLAMA_HOST=127.0.0.1:11434 plasma --model gemma2:2b`). |
-| `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` | Infers the `anthropic` endpoint against a Claude-style proxy (key optional when the base URL is set). |
+| `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` | Infers the `anthropic` endpoint against an Anthropic-compatible proxy (key optional when the base URL is set). |
 
 `ollama launch plasma` needs a `plasma` integration compiled into Ollama (its launch registry has no
 plugin hook); the integration source and steps are in [`integrations/ollama/`](integrations/ollama/README.md).
