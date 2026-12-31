@@ -125,6 +125,41 @@ test "glob matches files, honors gitignore and sorts by path" {
     }
 }
 
+test "walk_files stops at its deadline and max_files limits so tools cannot freeze" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_walk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        ws_write(ws, "a.txt", "a")
+        ws_write(ws, "b.txt", "b")
+        ws_write(ws, "sub/c.txt", "c")
+        // generous deadline: completes and sees every file
+        let seen: u64 = 0
+        let done = walk_files(ws.clone(), 20000, std.perf.now_ns() + 60_000_000_000, { rel => {
+            let _ = rel
+            seen += 1
+        } })
+        assert done
+        assert seen == 3
+        // deadline already passed: stops immediately without walking
+        let seen2: u64 = 0
+        let done2 = walk_files(ws.clone(), 20000, 0, { rel => {
+            let _ = rel
+            seen2 += 1
+        } })
+        assert !done2
+        assert seen2 == 0
+        // max_files cap: stops after one file
+        let seen3: u64 = 0
+        let done3 = walk_files(ws.clone(), 1, std.perf.now_ns() + 60_000_000_000, { rel => {
+            let _ = rel
+            seen3 += 1
+        } })
+        assert !done3
+        assert seen3 == 1
+    }
+}
+
 test "grep returns path line text, honors ignore_case and skips binary" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("plasma_grep")?
