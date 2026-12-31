@@ -855,10 +855,66 @@ priv fn tui_wait_events(mut u: TuiUi) -> Option<Vec<terminal.Event>>
 }
 
 /// One poll step: paint, wait, and apply the keys that arrived.
+/// Longest text accepted from one paste into the prompt (bytes; cut on a character boundary).
+pub fn tui_paste_max() -> u64 {
+    4096
+}
+
+/// Sanitize pasted text for the single-line prompt: terminal escape sequences and control
+/// characters are stripped or turned into spaces (newlines become spaces), capped at `tui_paste_max`.
+pub fn tui_paste_text(raw: str) -> str {
+    let clean: str = if terminal.has_term_hazard(raw) {
+        let b = std.bytes.Bytes.with_capacity(raw.len())
+        terminal.push_sanitized(mut b, raw, false)
+        std.bytes.Bytes.into_str_lossy(move b)
+    } else {
+        raw.clone()
+    }
+    let cap = tui_paste_max()
+    if clean.len() > cap {
+        let end = clean.floor_char_boundary(cap)
+        return clean[0..end].clone()
+    }
+    clean
+}
+
+/// Insert pasted text at the end of the prompt draft (ignored while a modal is open), keep the
+/// slash-command suggestions in sync and leave history browsing.
+pub fn tui_apply_paste(mut s: TuiState, raw: str) {
+    if s.modal != 0 {
+        return
+    }
+    let clean = tui_paste_text(raw)
+    if clean.len() == 0 {
+        return
+    }
+    s.input.push(clean)
+    s.hist_pos = -1
+    tui_refresh_suggest(mut s)
+}
+
+/// Resolve a bracketed-paste event's span out of the runtime's input buffer and insert the text.
+priv fn tui_poll_paste(mut u: TuiUi, span: std.bytes.Span) {
+    let rx = u.r.rx.view_of()
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    if off > rx.len() || len > rx.len() - off {
+        return
+    }
+    let raw = std.text.from_utf8_lossy(rx[off..off + len])
+    tui_apply_paste(mut u.state, raw)
+}
 priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let batch = tui_wait_events(mut u)?
     for i in 0..batch.len() {
         let ev = batch[i]
+        match ev {
+            terminal.Event.Paste { span } => {
+                tui_poll_paste(mut u, span)
+                continue
+            },
+            _ => (),
+        }
         let step = tui_key_step(mut u.state, ev)
         match step {
             .Idle => (),
