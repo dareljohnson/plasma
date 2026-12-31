@@ -22,28 +22,51 @@ priv fn permission_mode_name(m: PermissionMode) -> str {
     }
 }
 
-/// One slash command shown in the prompt's command list.
+/// One slash command shown in the prompt's command list and in `/help`.
 pub struct TuiCommand {
     pub name: str
+    pub args: str
     pub desc: str
 }
 
-/// All slash commands with their one-line descriptions (the same set as `/help`).
+/// All slash commands with usage and a one-line description.
 pub fn tui_commands() -> Vec<TuiCommand> {
     [
-        TuiCommand { name: "/help".clone(), desc: "this list".clone() },
-        TuiCommand { name: "/endpoint".clone(), desc: "list endpoints or switch to one".clone() },
-        TuiCommand { name: "/mode".clone(), desc: "show or change the permission mode".clone() },
-        TuiCommand { name: "/model".clone(), desc: "show or change the model".clone() },
-        TuiCommand { name: "/key".clone(), desc: "set the API key for this session only".clone() },
-        TuiCommand { name: "/mcp".clone(), desc: "MCP servers: status, add <name> <command> [args...], remove <name>".clone() },
-        TuiCommand { name: "/memory".clone(), desc: "remembered rules".clone() },
-        TuiCommand { name: "/skills".clone(), desc: "discovered skills".clone() },
-        TuiCommand { name: "/clear".clone(), desc: "clear the transcript".clone() },
-        TuiCommand { name: "/cost".clone(), desc: "token usage so far".clone() },
-        TuiCommand { name: "/quit".clone(), desc: "leave Plasma".clone() },
-        TuiCommand { name: "/exit".clone(), desc: "leave Plasma".clone() },
+        TuiCommand { name: "/help".clone(), args: "".clone(), desc: "this list".clone() },
+        TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "list endpoints or switch to one".clone() },
+        TuiCommand { name: "/mode".clone(), args: "[ask|accept-edits|yolo|plan]".clone(), desc: "show or change the permission mode".clone() },
+        TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "show or change the model".clone() },
+        TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
+        TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
+        TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
+        TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
+        TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript".clone() },
+        TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage so far".clone() },
+        TuiCommand { name: "/quit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
+        TuiCommand { name: "/exit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
     ]
+}
+
+/// The `/help` output: the command catalogue rendered as aligned rows.
+pub fn tui_help_lines() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("Commands:".clone())
+    for c in tui_commands() {
+        let label: str = c.name.clone()
+        if c.args.len() > 0 {
+            label.push(" ")
+            label.push(c.args.clone())
+        }
+        let row: str = "  "
+        row.push(label.clone())
+        let pad: u64 = if label.len() + 4 < 44 { 44 - label.len() } else { 2 }
+        for _ in 0..pad {
+            row.push(" ")
+        }
+        row.push(c.desc.clone())
+        out.push(row)
+    }
+    out
 }
 
 /// Slash commands matching the current prompt text: only while it starts with "/" and has no
@@ -67,6 +90,37 @@ pub fn tui_refresh_suggest(mut s: TuiState) {
     s.suggest_index = 0
 }
 
+/// Recall the previous submitted input (Up at the prompt when no command list is shown).
+pub fn tui_history_prev(mut s: TuiState) {
+    if s.history.len() == 0 {
+        return
+    }
+    if s.hist_pos < 0 {
+        s.draft = s.input.clone()
+        s.hist_pos = s.history.len().to_i64() - 1
+    } else if s.hist_pos > 0 {
+        s.hist_pos -= 1
+    }
+    s.input = s.history[s.hist_pos.to_u64()].clone()
+    tui_refresh_suggest(mut s)
+}
+
+/// Move forward in history (Down); past the newest entry the saved draft comes back.
+pub fn tui_history_next(mut s: TuiState) {
+    if s.hist_pos < 0 {
+        return
+    }
+    let pos = s.hist_pos
+    if pos + 1 < s.history.len().to_i64() {
+        s.hist_pos = pos + 1
+        s.input = s.history[s.hist_pos.to_u64()].clone()
+    } else {
+        s.hist_pos = -1
+        s.input = s.draft.clone()
+    }
+    tui_refresh_suggest(mut s)
+}
+
 /// Screen state of the interactive TUI.
 pub struct TuiState {
     pub lines: Vec<str>
@@ -79,6 +133,9 @@ pub struct TuiState {
     pub modal_options: Vec<str>
     pub suggest: Vec<TuiCommand>
     pub suggest_index: u64
+    pub history: Vec<str>
+    pub hist_pos: i64
+    pub draft: str
     pub endpoint: str
     pub model: str
     pub mode: str
@@ -105,6 +162,9 @@ pub fn tui_state_new() -> TuiState {
         modal_options: [],
         suggest: [],
         suggest_index: 0,
+        history: [],
+        hist_pos: -1,
+        draft: "",
         endpoint: "",
         model: "",
         mode: "",
@@ -162,9 +222,14 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             let start: u64 = if s.suggest_index >= 8 { s.suggest_index - 7 } else { 0 }
             let end: u64 = if start + 8 < n { start + 8 } else { n }
             for i in start..end {
+                let label: str = s.suggest[i].name.clone()
+                if s.suggest[i].args.len() > 0 {
+                    label.push(" ")
+                    label.push(s.suggest[i].args.clone())
+                }
                 let row: str = if i == s.suggest_index { "> " } else { "  " }
-                row.push(s.suggest[i].name.clone())
-                let pad: u64 = if s.suggest[i].name.len() < 10 { 10 - s.suggest[i].name.len() } else { 1 }
+                row.push(label.clone())
+                let pad: u64 = if label.len() + 4 < 32 { 32 - label.len() } else { 2 }
                 for _ in 0..pad {
                     row.push(" ")
                 }
@@ -208,21 +273,27 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         return .Idle
     }
     if code == terminal.KEY_UP {
-        if s.suggest.len() > 0 {
+        // While browsing history (hist_pos >= 0) arrows keep browsing even if the recalled
+        // text happens to look like a command prefix.
+        if s.suggest.len() > 0 && s.hist_pos < 0 {
             if s.suggest_index == 0 {
                 s.suggest_index = s.suggest.len() - 1
             } else {
                 s.suggest_index -= 1
             }
+        } else {
+            tui_history_prev(mut s)
         }
         return .Idle
     }
     if code == terminal.KEY_DOWN {
-        if s.suggest.len() > 0 {
+        if s.suggest.len() > 0 && s.hist_pos < 0 {
             s.suggest_index += 1
             if s.suggest_index >= s.suggest.len() {
                 s.suggest_index = 0
             }
+        } else {
+            tui_history_next(mut s)
         }
         return .Idle
     }
@@ -233,13 +304,19 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             s.input = picked
             s.suggest = []
             s.suggest_index = 0
+            s.hist_pos = -1
         }
         return .Idle
     }
     if code == terminal.KEY_ESCAPE {
-        s.input = "".clone()
-        s.suggest = []
-        s.suggest_index = 0
+        if s.suggest.len() > 0 {
+            // Dismiss the command list only; the typed text stays (editing reopens the list).
+            s.suggest = []
+            s.suggest_index = 0
+        } else {
+            s.input = "".clone()
+            s.hist_pos = -1
+        }
         return .Idle
     }
     if code == terminal.KEY_ENTER {
@@ -255,6 +332,11 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         s.input = "".clone()
         s.suggest = []
         s.suggest_index = 0
+        s.hist_pos = -1
+        s.draft = "".clone()
+        if s.history.len() == 0 || s.history[s.history.len() - 1] != line {
+            s.history.push(line.clone())
+        }
         if line == "/quit" || line == "/exit" {
             return .Quit
         }
@@ -264,6 +346,7 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         if s.input.len() > 0 {
             let n = s.input.len() - 1
             s.input = s.input[0..n].clone()
+            s.hist_pos = -1
             tui_refresh_suggest(mut s)
         }
         return .Idle
@@ -274,6 +357,7 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         match try { std.text.from_utf8(bytes)? } {
             .Ok(ch) => {
                 s.input.push(ch)
+                s.hist_pos = -1
                 tui_refresh_suggest(mut s)
             },
             .Err(_) => (),
@@ -567,8 +651,7 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     let parts = line.split(" ")
     let cmd = parts[0].trim()
     if cmd == "/help" {
-        let help: str = "/help  this list\n/endpoint [name]  list endpoints or switch to one (openai, openrouter, kindi, ollama, anthropic, custom)\n/model [name]  show or change the model (saved to .plasma/config.toml)\n/key [value]  set the API key for this session only (never saved)\n/mode [ask|accept-edits|yolo|plan]  show or change the permission mode (saved)\n/mcp  MCP server status\n/mcp add <name> <command> [args...]  add an MCP server (saved, connected now)\n/mcp remove <name>  remove an MCP server (saved)\n/clear  clear the transcript\n/cost  token usage so far\n/memory  remembered rules\n/skills  discovered skills\n/quit  leave Plasma"
-        for l in help.split("\n") {
+        for l in tui_help_lines() {
             s.lines.push(l.clone())
         }
         return
@@ -833,7 +916,13 @@ pub fn tui_run(mut rt: Runtime) -> u8
             .Some(.Quit) => quit = true,
             .Some(.Submit { text }) => {
                 if text.starts_with("/") {
-                    std.sync.Shared.with_mutex(ui, { mut u => tui_command(mut u.state, mut rt, text.clone()) })
+                    std.sync.Shared.with_mutex(ui, { mut u => {
+                        // Echo the command line into the transcript, then run it.
+                        let echo: str = "> "
+                        echo.push(text.clone())
+                        u.state.lines.push(echo)
+                        tui_command(mut u.state, mut rt, text.clone())
+                    } })
                 } else {
                     let blocked = std.sync.Shared.with_mutex(ui, { mut u => tui_guard_model(mut u.state, rt.model.clone()) })
                     if !blocked {

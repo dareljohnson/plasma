@@ -20,9 +20,11 @@ Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 > Interactive mode: run `plasma` (optionally `--endpoint`, `--model`, `--permission-mode`, `--resume`). The TUI
 > streams replies into the transcript, runs slash commands (`/help /clear /model /mode /cost /mcp /memory /skills
 > /quit`), and records every turn to `.plasma/sessions/<id>.jsonl`. Typing `/` at the prompt lists the slash
-> commands above the input; `↑`/`↓` move the highlight, `Tab` completes the highlighted command, `Enter` runs it
-> (`Esc` clears the input). While a turn runs the UI waits for it to finish, so tools that need approval are denied
-> in `ask` mode — use `accept-edits` or `yolo` to let edits and shell commands run.
+> commands with their usage above the input; `↑`/`↓` move the highlight, `Tab` completes the highlighted command,
+> `Enter` runs it, `Esc` dismisses the list (a second `Esc` clears the input). With no list showing, `↑`/`↓`
+> recall previously submitted inputs. A slash command is echoed (`> /cost`) before its output; `/help` renders
+> the same usage catalogue. While a turn runs the UI waits for it to finish, so tools that need approval are
+> denied in `ask` mode — use `accept-edits` or `yolo` to let edits and shell commands run.
 
 ## Layout
 
