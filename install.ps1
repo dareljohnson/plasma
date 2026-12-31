@@ -20,6 +20,8 @@
     The installer shows the Plasma Terms of Use, Privacy Policy (incl. GDPR) and Data Usage Policy
     and asks you to opt in before anything is downloaded or installed. Automated installs pass
     -AcceptPolicies. Acceptance is recorded locally in <Root>\consent.txt.
+    It sets PLASMA_HOME and PATH in the User environment and in the current session, so `plasma`
+    works immediately when installed with `irm ... | iex` (with `pwsh -File` open a new terminal).
 #>
 [CmdletBinding()]
 param(
@@ -190,6 +192,11 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         }
         $result = [UIntPtr]::Zero
         [void][Plasma.Native]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 2, 2000, [ref]$result)
+        # Update this process too: with `irm ... | iex` the installer runs in the caller's PowerShell
+        # session, so `plasma` works there immediately (pwsh -File needs a new terminal).
+        $env:PLASMA_HOME = $Root
+        $procParts = @($env:Path -split ';' | Where-Object { $_ -and ($_.TrimEnd('\').ToLowerInvariant() -ne $wanted) })
+        $env:Path = (@($binDir) + $procParts) -join ';'
     }
 
     # --- Start Menu shortcut with the Plasma icon (per-user; replaced on every install).
@@ -208,7 +215,8 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 
     Write-Host "plasma $ver installed: $target (command: $shim)"
     if (-not $NoPath) {
-        Write-Host "PLASMA_HOME=$Root set for the user; $binDir added to the user PATH (open a new terminal to use it)"
+        Write-Host "PLASMA_HOME=$Root set for the user; $binDir added to the user PATH and to this session"
+        Write-Host "Run 'plasma' in this window (when installed with irm ... | iex) or open a new terminal"
     } else {
         Write-Host "environment not changed (-NoPath); run $shim directly or add $binDir to PATH"
     }
