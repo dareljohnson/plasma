@@ -41,6 +41,16 @@ jobs:
           blood lint
           blood test
 
+      - name: README pills
+        shell: bash
+        run: |
+          ver=$(grep -oE 'version: "[0-9]+\.[0-9]+\.[0-9]+"' package.blood | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+          echo "package.blood version: $ver"
+          grep -q "release-v$ver-lightgrey.svg" README.md || { echo "::error::README release pill badge is not v$ver"; exit 1; }
+          grep -q "releases/tag/v$ver" README.md || { echo "::error::README release pill link is not v$ver"; exit 1; }
+          grep -qF "[![Release v$ver]" README.md || { echo "::error::README release pill alt text is not v$ver"; exit 1; }
+          echo "README pills match v$ver"
+
       - name: Build binary
         shell: bash
         run: |
