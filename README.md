@@ -24,7 +24,7 @@ Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 > `Enter` runs it, `Esc` dismisses the list (a second `Esc` clears the input). With no list showing, `↑`/`↓`
 > recall previously submitted inputs. A slash command is echoed (`> /cost`) before its output; `/help` renders
 > the same usage catalogue. The prompt is a rounded, bordered input box (`> …`) with a `Type a message, or / for
-> slash commands` placeholder while it is empty. `Shift+Tab` cycles the agent mode — `manual` (every gated tool
+> slash commands` placeholder while it is empty. At startup the transcript opens with a Plasma wordmark banner and the version (`Plasma v0.2.x — an AI coding agent in your terminal`). `Shift+Tab` cycles the agent mode — `manual` (every gated tool
 > asks), `auto-edits` (file edits allowed), `auto` (all tools, including shell) and `plan` (read-only); `/mode
 > <name>` sets and saves it (`ask`, `accept-edits` and `yolo` are accepted too). While a turn runs the UI waits for
 > it to finish, so tools that need approval are denied in `manual` mode — use `auto-edits` or `auto` to let edits
