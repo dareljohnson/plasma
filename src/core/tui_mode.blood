@@ -11,6 +11,8 @@ pub enum TuiStep {
     Idle
     Quit
     Submit { text: str }
+    /// Shift+Tab: cycle the agent mode (manual → auto-edits → auto → plan → manual).
+    CycleMode
 }
 
 priv fn permission_mode_name(m: PermissionMode) -> str {
@@ -19,6 +21,26 @@ priv fn permission_mode_name(m: PermissionMode) -> str {
         .AcceptEdits => "accept-edits",
         .Yolo => "yolo",
         .Plan => "plan",
+    }
+}
+
+/// User-facing agent-mode label of a permission mode.
+pub fn tui_mode_label(m: PermissionMode) -> str {
+    match m {
+        .Ask => "manual",
+        .AcceptEdits => "auto-edits",
+        .Yolo => "auto",
+        .Plan => "plan",
+    }
+}
+
+/// Next agent mode when cycling with Shift+Tab: manual → auto-edits → auto → plan → manual.
+pub fn tui_mode_cycle(m: PermissionMode) -> PermissionMode {
+    match m {
+        .Ask => .AcceptEdits,
+        .AcceptEdits => .Yolo,
+        .Yolo => .Plan,
+        .Plan => .Ask,
     }
 }
 
@@ -34,7 +56,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
     [
         TuiCommand { name: "/help".clone(), args: "".clone(), desc: "this list".clone() },
         TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "list endpoints or switch to one".clone() },
-        TuiCommand { name: "/mode".clone(), args: "[ask|accept-edits|yolo|plan]".clone(), desc: "show or change the permission mode".clone() },
+        TuiCommand { name: "/mode".clone(), args: "[manual|auto-edits|auto|plan]".clone(), desc: "show or change the agent mode".clone() },
         TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "show or change the model".clone() },
         TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
         TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
@@ -249,7 +271,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             }
         }
         v.text("${s.endpoint} | ${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
-        v.text("Enter send | Tab complete | /help commands | /quit exit | Ctrl-C quits", .{ dim: true })
+        v.text("Enter send | Tab complete | Shift+Tab mode | /help | /quit | Ctrl-C quits", .{ dim: true })
     }
     if s.modal != 0 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
@@ -302,6 +324,10 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             tui_history_next(mut s)
         }
         return .Idle
+    }
+    if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 {
+        // Shift+Tab cycles the agent mode (manual / auto-edits / auto / plan).
+        return .CycleMode
     }
     if code == terminal.KEY_TAB {
         if s.suggest.len() > 0 {
@@ -480,6 +506,7 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .Idle => (),
             .Quit => return .Some(.Quit),
             .Submit { text } => return .Some(.Submit { text }),
+            .CycleMode => return .Some(.CycleMode),
         }
     }
     .Some(.Idle)
@@ -778,17 +805,18 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
                 .Some(m) => {
                     rt.settings.permission_mode = m
                     rt.gate = permission_gate(m)
-                    s.mode = permission_mode_name(m)
+                    s.mode = tui_mode_label(m)
                     let saved = config_project_set(rt.settings.project_dir.clone(), "permission_mode".clone(), json_quote(permission_mode_name(m)))
                     if !saved {
                         s.lines.push("warning: could not write .plasma/config.toml".clone())
                     }
                 },
-                .None => s.lines.push("unknown mode; use ask, accept-edits, yolo or plan".clone()),
+                .None => s.lines.push("unknown mode; use manual, auto-edits, auto or plan (ask, accept-edits, yolo also accepted)".clone()),
             }
         }
         let msg: str = "mode: "
-        msg.push(permission_mode_name(rt.settings.permission_mode))
+        msg.push(tui_mode_label(rt.settings.permission_mode))
+        msg.push("  (Shift+Tab cycles manual, auto-edits, auto, plan)")
         s.lines.push(msg)
         return
     }
@@ -901,8 +929,8 @@ pub fn tui_run(mut rt: Runtime) -> u8
     let state = tui_state_new()
     state.endpoint = rt.settings.endpoint_name.clone()
     state.model = rt.model.clone()
-    state.mode = permission_mode_name(rt.settings.permission_mode)
-    state.lines.push("Plasma - type a prompt, /help for commands, /quit to exit".clone())
+    state.mode = tui_mode_label(rt.settings.permission_mode)
+    state.lines.push("Plasma - type a prompt, /help for commands, /quit to exit (Shift+Tab cycles the agent mode)".clone())
     if rt.model.len() == 0 {
         state.lines.push("No model configured yet: use /endpoint <name> and /model <name>, and /key <api key> when the key is not in the environment.".clone())
     }
@@ -920,6 +948,19 @@ pub fn tui_run(mut rt: Runtime) -> u8
             .None => quit = true,
             .Some(.Idle) => (),
             .Some(.Quit) => quit = true,
+            .Some(.CycleMode) => {
+                let next_mode = tui_mode_cycle(rt.settings.permission_mode)
+                rt.settings.permission_mode = next_mode
+                rt.gate = permission_gate(next_mode)
+                let label = tui_mode_label(next_mode)
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    u.state.mode = label.clone()
+                    let l: str = "mode: "
+                    l.push(label.clone())
+                    l.push("  (Shift+Tab cycles manual, auto-edits, auto, plan; /mode saves)".clone())
+                    u.state.lines.push(l)
+                } })
+            },
             .Some(.Submit { text }) => {
                 if text.starts_with("/") {
                     std.sync.Shared.with_mutex(ui, { mut u => {
