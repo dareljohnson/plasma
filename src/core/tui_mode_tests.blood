@@ -841,15 +841,15 @@ test "activity line: spinner frames, elapsed time, tokens and done text" {
     let state = tui_state_new()
     assert tui_activity_line(state.clone()) == ""
     tui_activity_start(mut state, "Thinking".clone(), 1000)
-    assert tui_activity_line(state.clone()) == "✻ Pondering… 0s"
+    assert tui_activity_line(state.clone()) == "✻ Pondering… (0s)"
     tui_activity_advance(mut state, 1240)
     assert state.activity_frame == 2
-    assert tui_activity_line(state.clone()) == "✶ Pondering… 0s"
+    assert tui_activity_line(state.clone()) == "✶ Pondering… (0s)"
     tui_activity_advance(mut state, 13_000)
     assert state.activity_frame == 0
-    assert tui_activity_line(state.clone()) == "✻ Conjuring… 12s"
+    assert tui_activity_line(state.clone()) == "✻ Conjuring… (12s)"
     state.activity_tokens = 1234
-    assert tui_activity_line(state.clone()) == "✻ Conjuring… 12s · 1.2k tokens"
+    assert tui_activity_line(state.clone()) == "✻ Conjuring… (12s · ↓ 1.2k tokens)"
     assert tui_format_tokens(950) == "950"
     assert tui_format_tokens(1000) == "1k"
     assert tui_format_tokens(1234) == "1.2k"
@@ -888,7 +888,7 @@ test "activity follows turn events: verbs, tokens and the drawn line" {
     tui_activity_advance(mut state, 5000)
     let app = tui.TestApp.new<TuiMsg>(90, 30)
     app.draw { mut v => tui_draw(state.clone(), mut v) }
-    assert app.contains("Brewing… 5s · 40 tokens")
+    assert app.contains("Brewing… (5s · ↓ 40 tokens)")
     tui_activity_finish(mut state, "done".clone(), 6000)
     app.draw { mut v => tui_draw(state.clone(), mut v) }
     assert app.contains("Brewing for 6s · done")
@@ -943,4 +943,47 @@ test "tui image commands: /copy-image reports attached images and the picker lis
         assert tui_parse_u64("12".clone()) is .Some(12)
         assert tui_parse_u64("x".clone()) is .None
     }
+}
+
+test "activity stats: duration format, tokens arrow and thinking effort note" {
+    assert tui_format_duration(0) == "0s"
+    assert tui_format_duration(42) == "42s"
+    assert tui_format_duration(62) == "1m 2s"
+    assert tui_format_duration(120) == "2m 0s"
+    assert tui_format_duration(3600) == "1h 0m"
+    assert tui_format_duration(3725) == "1h 2m"
+    let state = tui_state_new()
+    state.thinking = "max".clone()
+    tui_activity_start(mut state, "Thinking".clone(), 0)
+    tui_activity_advance(mut state, 12_000)
+    assert tui_activity_line(state.clone()) == "✻ Conjuring… (12s · still thinking with max effort)"
+    state.activity_tokens = 10_100
+    assert tui_activity_line(state.clone()) == "✻ Conjuring… (12s · ↓ 10.1k tokens · still thinking with max effort)"
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "hi".clone() })
+    assert state.activity_verb == "Writing"
+    assert tui_activity_line(state.clone()) == "✻ Writing… (12s · ↓ 10.1k tokens)"
+    tui_activity_finish(mut state, "done".clone(), 12_000)
+    assert tui_activity_line(state.clone()) == "✻ Writing for 12s · done"
+    let s2 = tui_state_new()
+    tui_activity_start(mut s2, "Thinking".clone(), 0)
+    tui_activity_advance(mut s2, 62_000)
+    tui_activity_finish(mut s2, "done".clone(), 62_000)
+    assert s2.activity_done == "Germinating for 1m 2s · done"
+    let s3 = tui_state_new()
+    tui_activity_start(mut s3, "Thinking".clone(), 0)
+    tui_activity_advance(mut s3, 3_000)
+    assert tui_activity_line(s3.clone()) == "✻ Pondering… (3s)"
+}
+
+test "activity tokens count up while text streams, then use the exact usage" {
+    let state = tui_state_new()
+    tui_activity_start(mut state, "Thinking".clone(), 0)
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "abcdefghijklmnopqrstuvwxyzabcdefghijklmnop".clone() })
+    assert state.activity_verb == "Writing"
+    assert state.activity_stream_chars == 42
+    assert tui_activity_line(state.clone()) == "✻ Writing… (0s · ↓ 10 tokens)"
+    tui_apply_event(mut state, AgentEvent.Usage { turn: Usage { input_tokens: 5, output_tokens: 25 }, total: Usage { input_tokens: 5, output_tokens: 25 } })
+    assert state.activity_tokens == 25
+    assert state.activity_stream_chars == 0
+    assert tui_activity_line(state.clone()) == "✻ Writing… (0s · ↓ 25 tokens)"
 }
