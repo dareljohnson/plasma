@@ -1381,13 +1381,48 @@ test "tool lines show an argument summary and a result preview" {
     assert state.lines[0] == "● Read(src/core/x.blood)"
     assert state.lines[1] == "ok read_file · 3 lines"
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() } })
-    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() }, content: "exit 1\nerror: boom".clone(), is_error: false })
+    // run_shell prints the command as `  L $ command` under its heading (#146)
     assert state.lines[2] == "● Bash(ls -la)"
-    assert state.lines[3] == "ok run_shell · exit 1 · 1 lines"
+    assert state.lines[3] == "  L $ ls -la"
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() }, content: "exit 1\nerror: boom".clone(), is_error: false })
+    assert state.lines[4] == "ok run_shell · exit 1 · 1 lines"
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "grep".clone(), arguments: "{\"pattern\":\"TODO\"}".clone() } })
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "grep".clone(), arguments: "{\"pattern\":\"TODO\"}".clone() }, content: "grep: cannot read 'x'".clone(), is_error: true })
-    assert state.lines[4] == "● Grep(TODO)"
-    assert state.lines[5] == "x grep · grep: cannot read 'x'"
+    assert state.lines[5] == "● Grep(TODO)"
+    assert state.lines[6] == "x grep · grep: cannot read 'x'"
+    assert state.lines.len() == 7
+}
+
+test "run_shell description becomes the heading and the command wraps under it (#146)" {
+    let state = tui_state_new()
+    let args = "{\"command\":\"ls -la\",\"description\":\"List the project files\"}"
+    let call = ToolCall { id: "s".clone(), name: "run_shell".clone(), arguments: args.clone() }
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: call.clone() })
+    assert state.lines[0] == "● List the project files"
+    assert state.lines[1] == "  L $ ls -la"
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: call.clone(), content: "exit 0\nok".clone(), is_error: false })
+    assert state.lines[2] == "ok run_shell · exit 0 · 1 lines"
+    // a long command wraps at the code width; continuation rows keep the gutter, aligned under the command
+    let long: str = "echo "
+    for _ in 0..20 {
+        long.push("chunk-of-text ")
+    }
+    let args2: str = "{\"command\":\""
+    args2.push(long.clone())
+    args2.push("\",\"description\":\"Echo a long line\"}")
+    let s2 = tui_state_new()
+    tui_apply_event(mut s2, AgentEvent.ToolStarted { call: ToolCall { id: "s2".clone(), name: "run_shell".clone(), arguments: args2.clone() } })
+    assert s2.lines[0] == "● Echo a long line"
+    assert s2.lines[1].starts_with("  L $ echo chunk-of-text")
+    assert s2.lines[1].len() <= 96
+    assert s2.lines.len() >= 3
+    for k in 2..s2.lines.len() {
+        assert s2.lines[k].starts_with("  L   ")
+        assert s2.lines[k].len() <= 96
+    }
+    // a description longer than the heading cap is cut with an ellipsis, and other tools get no command line
+    let lines = tui_tool_command_lines(ToolCall { id: "r".clone(), name: "read_file".clone(), arguments: "{\"path\":\"a.txt\"}".clone() })
+    assert lines.len() == 0
 }
 
 test "edit_file finish lines show a diff summary and preview lines" {

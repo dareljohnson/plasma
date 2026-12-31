@@ -92,8 +92,8 @@ priv fn tools_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_shell",
-            description: "Run a shell command in the workspace (cmd.exe on Windows, /bin/sh elsewhere) and return its exit status and combined output.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command \"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in milliseconds (default 120000, max 600000)\"}},\"required\":[\"command\"]}",
+            description: "Run a shell command in the workspace (cmd.exe on Windows, /bin/sh elsewhere) and return its exit status and combined output. Always pass a short `description` of what the command does — it is shown to the user as the activity heading.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The shell command to run\"},\"description\":{\"type\":\"string\",\"description\":\"Clear, concise description of what this command does in 5-10 words, shown to the user in the activity log (e.g. 'List the project files')\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in milliseconds (default 120000, max 600000)\"}},\"required\":[\"command\"]}",
         },
         ToolSpec {
             name: "web_fetch",
