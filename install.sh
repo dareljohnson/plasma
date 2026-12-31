@@ -220,6 +220,49 @@ if [ "$no_launcher" -eq 0 ]; then
         else
             say "warning: could not create the application launcher in $apps_dir"
         fi
+    elif [ "$os" = "Darwin" ]; then
+        app_root="${launcher_dir:-$HOME/Applications}"
+        app_dir="$app_root/Plasma.app"
+        if mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources" 2>/dev/null; then
+            icns="$(find "$tmp/x" -type f -name plasma.icns | head -n 1)"
+            if [ -n "$icns" ]; then cp "$icns" "$app_dir/Contents/Resources/Plasma.icns"; fi
+            cat > "$app_dir/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Plasma</string>
+	<key>CFBundleDisplayName</key>
+	<string>Plasma</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.dareljohnson.plasma</string>
+	<key>CFBundleVersion</key>
+	<string>${ver}</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${ver}</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleExecutable</key>
+	<string>Plasma</string>
+	<key>CFBundleIconFile</key>
+	<string>Plasma.icns</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+            cat > "$app_dir/Contents/MacOS/Plasma" <<'LAUNCHER'
+#!/bin/sh
+# Opens Plasma in a new Terminal window: the TUI needs a terminal.
+exec /usr/bin/open -a Terminal "$HOME/.local/bin/plasma"
+LAUNCHER
+            chmod 755 "$app_dir/Contents/MacOS/Plasma"
+            touch "$app_dir" 2>/dev/null || true
+            say "application: $app_dir"
+        else
+            say "warning: could not create the Plasma application in $app_root"
+        fi
     fi
 fi
 
