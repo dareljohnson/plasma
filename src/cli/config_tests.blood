@@ -226,3 +226,22 @@ test "ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN resolve the anthropic endpoint
     assert s2.endpoint_name == "anthropic"
     assert s2.api_key.is_none()
 }
+
+test "thinking mode resolves from flag, env and config with off default" {
+    let env = test_env([("OPENAI_API_KEY", "sk-test-12345678"), ("PLASMA_MODEL", "gpt-x")])?
+    let s = config_resolve(no_cli(), env.clone(), .None, .None, "C:/ws".clone())?
+    assert s.thinking is .Off
+    let s_cfg = config_resolve(no_cli(), env.clone(), .Some("thinking = \"high\"\n".clone()), .None, "C:/ws".clone())?
+    assert s_cfg.thinking is .High
+    let env_low = test_env([("OPENAI_API_KEY", "sk-test-12345678"), ("PLASMA_MODEL", "gpt-x"), ("PLASMA_THINKING", "low")])?
+    let s_env = config_resolve(no_cli(), env_low, .Some("thinking = \"high\"\n".clone()), .None, "C:/ws".clone())?
+    assert s_env.thinking is .Low
+    let cli = CliOptions { thinking: .Some("medium".clone()), ..no_cli() }
+    let s_flag = config_resolve(cli, env.clone(), .Some("thinking = \"high\"\n".clone()), .None, "C:/ws".clone())?
+    assert s_flag.thinking is .Medium
+    let bad = try { config_resolve(no_cli(), env, .Some("thinking = \"extreme\"\n".clone()), .None, "C:/ws".clone())? }
+    match move bad {
+        .Err(e) => assert e.message.contains("thinking mode"),
+        .Ok(_) => assert false,
+    }
+}

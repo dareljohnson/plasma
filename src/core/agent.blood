@@ -7,6 +7,7 @@ pub struct AgentConfig {
     pub tools: Vec<ToolSpec>
     pub max_tokens: u64
     pub max_turns: u64
+    pub thinking: ThinkingMode = .Off
 }
 
 /// Conversation state carried across prompts.
@@ -112,6 +113,7 @@ priv fn agent_run_turn(
             messages: state.messages.clone(),
             tools: cfg.tools.clone(),
             max_tokens: cfg.max_tokens,
+            thinking: cfg.thinking,
         }
         let res = stream(req, { delta => on_event(AgentEvent.TextDelta { text: delta.clone() }) })
         let turn = match res {
@@ -130,7 +132,7 @@ priv fn agent_run_turn(
         total.output_tokens += turn.usage.output_tokens
         state.usage = usage_add(state.usage, turn.usage)
         on_event(AgentEvent.Usage { turn: turn.usage, total })
-        state.messages.push(Message.Assistant { text: turn.text.clone(), tool_calls: turn.tool_calls.clone() })
+        state.messages.push(Message.Assistant { text: turn.text.clone(), tool_calls: turn.tool_calls.clone(), thinking: turn.thinking.clone(), thinking_signature: turn.thinking_signature.clone() })
         on_event(AgentEvent.AssistantMessage { text: turn.text.clone(), tool_calls: turn.tool_calls.clone() })
         if turn.text.len() > 0 {
             text.push(turn.text)

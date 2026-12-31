@@ -10,7 +10,7 @@ priv fn compact_estimate(messages: Vec<Message>) -> u64 {
     for m in messages {
         match m {
             .User { text } => chars += text.len(),
-            .Assistant { text, tool_calls } => {
+            .Assistant { text, tool_calls, .. } => {
                 chars += text.len()
                 for tc in tool_calls {
                     chars += tc.name.len() + tc.arguments.len()
@@ -56,7 +56,7 @@ priv fn compact_transcript_text(messages: Vec<Message>) -> str {
                 out.push(text)
                 out.push("\n")
             },
-            .Assistant { text, tool_calls } => {
+            .Assistant { text, tool_calls, .. } => {
                 if text.len() > 0 {
                     out.push("Assistant: ")
                     out.push(text)
