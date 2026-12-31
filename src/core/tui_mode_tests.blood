@@ -61,7 +61,7 @@ test "tui key handling edits the input and submits commands; mode switching work
         assert state.lines[state.lines.len() - 1].contains("tokens: input 0")
         tui_command(mut state, mut rt, "/mode yolo".clone())
         assert rt.settings.permission_mode is .Yolo
-        assert state.mode == "yolo"
+        assert state.mode == "auto"
         // configuration commands persist to .plasma/config.toml
         let cfg_path = join_path(join_path(ws.clone(), ".plasma".clone()), "config.toml".clone())
         let cfg1 = match fs_read_text_opt(cfg_path.clone()) {
@@ -294,18 +294,18 @@ test "tui slash list and help show command usage hints" {
         all.push(l.clone())
         all.push("\n")
     }
-    assert all.contains("/mode [ask|accept-edits|yolo|plan]")
+    assert all.contains("/mode [manual|auto-edits|auto|plan]")
     assert all.contains("/model [name]")
     assert all.contains("/mcp add <name> <command> [args...] | remove <name>")
     let mo = tui_suggest("/mo".clone())
-    assert mo[0].args == "[ask|accept-edits|yolo|plan]"
+    assert mo[0].args == "[manual|auto-edits|auto|plan]"
     assert mo[1].args == "[name]"
     let state = tui_state_new()
     state.input = "/mo".clone()
     tui_refresh_suggest(mut state)
     let app = tui.TestApp.new<TuiMsg>(90, 24)
     app.draw { mut v => tui_draw(state, mut v) }
-    assert app.contains("> /mode [ask|accept-edits|yolo|plan]")
+    assert app.contains("> /mode [manual|auto-edits|auto|plan]")
     assert app.contains("/model [name]")
 }
 
@@ -387,4 +387,42 @@ test "tui draws a bordered prompt area with a placeholder" {
     assert typed.contains("> hello")
     assert !typed.contains("Type a message")
     assert typed.contains("│")
+}
+
+test "agent modes: labels, cycling and aliases" {
+    assert tui_mode_label(.Ask) == "manual"
+    assert tui_mode_label(.AcceptEdits) == "auto-edits"
+    assert tui_mode_label(.Yolo) == "auto"
+    assert tui_mode_label(.Plan) == "plan"
+    assert tui_mode_cycle(.Ask) is .AcceptEdits
+    assert tui_mode_cycle(.AcceptEdits) is .Yolo
+    assert tui_mode_cycle(.Yolo) is .Plan
+    assert tui_mode_cycle(.Plan) is .Ask
+    assert PermissionMode.parse("manual".clone()) is .Some(.Ask)
+    assert PermissionMode.parse("auto-edits".clone()) is .Some(.AcceptEdits)
+    assert PermissionMode.parse("auto".clone()) is .Some(.Yolo)
+    assert PermissionMode.parse("ask".clone()) is .Some(.Ask)
+    assert PermissionMode.parse("accept-edits".clone()) is .Some(.AcceptEdits)
+    assert PermissionMode.parse("yolo".clone()) is .Some(.Yolo)
+    assert PermissionMode.parse("plan".clone()) is .Some(.Plan)
+    assert PermissionMode.parse("nonsense".clone()).is_none()
+}
+
+test "tui shift+tab requests a mode cycle; plain tab still completes" {
+    let state = tui_state_new()
+    let _ = tui_key_step(mut state, tui_key('/'))
+    let _ = tui_key_step(mut state, tui_key('h'))
+    assert state.suggest.len() == 1
+    let shift_tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: 0 }
+    let step = tui_key_step(mut state, shift_tab)
+    assert step is .CycleMode
+    assert state.suggest.len() == 1
+    assert state.input == "/h"
+    let plain = tui_key_step(mut state, tui_key(terminal.KEY_TAB))
+    assert plain is .Idle
+    assert state.input == "/help "
+    // Shift+Tab while a modal is open is ignored
+    state.modal = 1
+    let in_modal = tui_key_step(mut state, shift_tab)
+    assert in_modal is .Idle
 }
