@@ -81,3 +81,28 @@ test "turn pre-approvals allow only listed tool names" {
     assert permission_evaluate(g, perm_call("write_file", "{\"path\":\"a.txt\"}")) is .Ask
     assert permission_evaluate(g, perm_call("edit_file", "{\"path\":\"a.txt\"}")) is .Ask
 }
+
+test "global profile remembers always-allow permission keys across sessions" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_perm")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.r#test.TempDir.path(t)
+        assert permission_allowed_load(dir.clone()).len() == 0
+        assert permission_allowed_add(dir.clone(), "run_shell:ls".clone())
+        assert permission_allowed_add(dir.clone(), "edit_file:src/a.blood".clone())
+        // a duplicate key is not written twice
+        assert permission_allowed_add(dir.clone(), "run_shell:ls".clone())
+        let keys = permission_allowed_load(dir.clone())
+        assert keys.len() == 2
+        assert keys[0] == "run_shell:ls"
+        assert keys[1] == "edit_file:src/a.blood"
+        // a new session's gate starts with the remembered allows: the accepted call runs, others ask
+        let g = permission_gate_global(.Ask, dir.clone())
+        assert permission_evaluate(g.clone(), perm_call("run_shell", "{\"command\":\"ls\"}")) is .Allow
+        assert permission_evaluate(g.clone(), perm_call("edit_file", "{\"path\":\"src/a.blood\"}")) is .Allow
+        assert permission_evaluate(g.clone(), perm_call("run_shell", "{\"command\":\"rm -rf build\"}")) is .Ask
+        // without a global profile nothing is remembered
+        assert permission_gate_global(.Ask, "".clone()).session_allows.len() == 0
+        assert !permission_allowed_add("".clone(), "run_shell:ls".clone())
+    }
+}

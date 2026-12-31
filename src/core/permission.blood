@@ -68,3 +68,59 @@ priv fn permission_remember(mut gate: PermissionGate, call: ToolCall) {
         gate.session_allows.push(key)
     }
 }
+
+/// Path of the global profile's remembered tool permissions: `<global_dir>/permissions.txt`.
+pub fn permission_allowed_path(global_dir: str) -> str {
+    join_path(global_dir.clone(), "permissions.txt".clone())
+}
+
+/// Permission keys the user accepted with "always allow" in earlier sessions, from the global
+/// profile (one key per line: `tool:target`, e.g. `run_shell:ls`, `edit_file:src/a.blood`).
+pub fn permission_allowed_load(global_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if global_dir.len() == 0 {
+        return out
+    }
+    let text = fs_read_text_opt(permission_allowed_path(global_dir)) ?? ""
+    for line in text.split("\n") {
+        let k = line.trim()
+        if k.len() > 0 {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+/// Persist one "always allow" permission key in the global profile (no duplicates); false when
+/// the file cannot be written.
+pub fn permission_allowed_add(global_dir: str, key: str) -> bool needs { std.sys.Fs } {
+    if global_dir.len() == 0 {
+        return false
+    }
+    if permission_allowed_load(global_dir.clone()).contains(key.clone()) {
+        return true
+    }
+    match try { std.sys.Fs.make_dir_all(global_dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let path = permission_allowed_path(global_dir)
+    let next: str = fs_read_text_opt(path.clone()) ?? ""
+    if next.len() > 0 && !next.ends_with("\n") {
+        next.push("\n")
+    }
+    next.push(key.clone())
+    next.push("\n")
+    match try { std.sys.Fs.write(path, std.bytes.of_str(next.clone()))? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Gate for a new runtime: the session allowlist starts with the "always allow" choices
+/// remembered in the global profile, so they survive across sessions.
+pub fn permission_gate_global(mode: PermissionMode, global_dir: str) -> PermissionGate needs { std.sys.Fs } {
+    let g = permission_gate(mode)
+    g.session_allows = permission_allowed_load(global_dir)
+    g
+}
