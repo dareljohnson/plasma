@@ -841,15 +841,15 @@ test "activity line: spinner frames, elapsed time, tokens and done text" {
     let state = tui_state_new()
     assert tui_activity_line(state.clone()) == ""
     tui_activity_start(mut state, "Thinking".clone(), 1000)
-    assert tui_activity_line(state.clone()) == "✻ Thinking… 0s"
+    assert tui_activity_line(state.clone()) == "✻ Pondering… 0s"
     tui_activity_advance(mut state, 1240)
     assert state.activity_frame == 2
-    assert tui_activity_line(state.clone()) == "✶ Thinking… 0s"
+    assert tui_activity_line(state.clone()) == "✶ Pondering… 0s"
     tui_activity_advance(mut state, 13_000)
     assert state.activity_frame == 0
-    assert tui_activity_line(state.clone()) == "✻ Thinking… 12s"
+    assert tui_activity_line(state.clone()) == "✻ Conjuring… 12s"
     state.activity_tokens = 1234
-    assert tui_activity_line(state.clone()) == "✻ Thinking… 12s · 1.2k tokens"
+    assert tui_activity_line(state.clone()) == "✻ Conjuring… 12s · 1.2k tokens"
     assert tui_format_tokens(950) == "950"
     assert tui_format_tokens(1000) == "1k"
     assert tui_format_tokens(1234) == "1.2k"
@@ -857,12 +857,21 @@ test "activity line: spinner frames, elapsed time, tokens and done text" {
     assert tui_format_tokens(1_250_000) == "1.2M"
     tui_activity_finish(mut state, "done".clone(), 13_400)
     assert state.activity_verb == ""
-    assert state.activity_done == "done in 12s"
-    assert tui_activity_line(state.clone()) == "✻ done in 12s"
+    assert state.activity_done == "Conjuring for 12s · done"
+    assert tui_activity_line(state.clone()) == "✻ Conjuring for 12s · done"
     let state2 = tui_state_new()
     tui_activity_start(mut state2, "Thinking".clone(), 0)
     tui_activity_finish(mut state2, "error".clone(), 2000)
-    assert state2.activity_done == "error after 2s"
+    assert state2.activity_done == "Pondering for 2s · error"
+    // the thinking verb rotates every 4 seconds; phase verbs stay as they are
+    assert tui_thinking_verbs().len() == 20
+    assert tui_activity_verb_for("Thinking".clone(), 0) == "Pondering"
+    assert tui_activity_verb_for("Thinking".clone(), 3) == "Pondering"
+    assert tui_activity_verb_for("Thinking".clone(), 4) == "Brewing"
+    assert tui_activity_verb_for("Thinking".clone(), 8) == "Marinating"
+    assert tui_activity_verb_for("Thinking".clone(), 80) == "Pondering"
+    assert tui_activity_verb_for("Writing".clone(), 12) == "Writing"
+    assert tui_activity_verb_for("Running read_file".clone(), 12) == "Running read_file"
 }
 
 test "activity follows turn events: verbs, tokens and the drawn line" {
@@ -879,8 +888,8 @@ test "activity follows turn events: verbs, tokens and the drawn line" {
     tui_activity_advance(mut state, 5000)
     let app = tui.TestApp.new<TuiMsg>(90, 30)
     app.draw { mut v => tui_draw(state.clone(), mut v) }
-    assert app.contains("Thinking… 5s · 40 tokens")
+    assert app.contains("Brewing… 5s · 40 tokens")
     tui_activity_finish(mut state, "done".clone(), 6000)
     app.draw { mut v => tui_draw(state.clone(), mut v) }
-    assert app.contains("done in 6s")
+    assert app.contains("Brewing for 6s · done")
 }
