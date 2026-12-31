@@ -426,3 +426,23 @@ test "tui shift+tab requests a mode cycle; plain tab still completes" {
     let in_modal = tui_key_step(mut state, shift_tab)
     assert in_modal is .Idle
 }
+
+test "tui banner shows the Plasma wordmark and version" {
+    let b = tui_banner_lines()
+    assert b.len() == 7
+    assert b[0].contains("██")
+    let all: str = ""
+    for l in b {
+        all.push(l.clone())
+        all.push("\n")
+    }
+    assert all.contains("Plasma v")
+    assert all.contains(update_current_version())
+    let state = tui_state_new()
+    state.lines.push(b[0].clone())
+    state.lines.push(b[6].clone())
+    let app = tui.TestApp.new<TuiMsg>(90, 24)
+    app.draw { mut v => tui_draw(state, mut v) }
+    assert app.contains("Plasma v")
+    assert app.contains("██")
+}
