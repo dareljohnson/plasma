@@ -64,7 +64,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/config".clone(), args: "".clone(), desc: "open the configuration view (endpoint, model, API key, agent mode)".clone() },
         TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "list endpoints or switch to one".clone() },
         TuiCommand { name: "/mode".clone(), args: "[manual|auto-edits|auto|plan]".clone(), desc: "show or change the agent mode".clone() },
-        TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "show or change the model".clone() },
+        TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "pick a model from the list or set one by name".clone() },
         TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
         TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
@@ -169,6 +169,11 @@ pub struct TuiState {
     pub settings_index: u64
     pub settings_edit: u8
     pub settings_buf: str
+    pub models: Vec<str>
+    pub models_index: u64
+    pub models_note: str
+    pub models_edit: u8
+    pub models_buf: str
     pub endpoint: str
     pub model: str
     pub mode: str
@@ -218,6 +223,11 @@ pub fn tui_state_new() -> TuiState {
         settings_index: 0,
         settings_edit: 0,
         settings_buf: "",
+        models: [],
+        models_index: 0,
+        models_note: "",
+        models_edit: 0,
+        models_buf: "",
         endpoint: "",
         model: "",
         mode: "",
@@ -304,7 +314,15 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
         v.text("${s.endpoint} | ${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
         v.text("Enter send | Tab complete | Shift+Tab mode | /help | /quit | Ctrl-C quits", .{ dim: true })
     }
-    if s.modal == 3 {
+    if s.modal == 4 {
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
+            v.text("Models — ${s.endpoint}".clone(), .{ bold: true })
+            for line in tui_models_lines(s) {
+                v.text_untrusted(line)
+            }
+            v.text("Pick a model from the list or type a name; an API key typed here is kept for this session only.".clone(), .{ dim: true })
+        }
+    } else if s.modal == 3 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
             v.text("Configuration".clone(), .{ bold: true })
             for line in tui_settings_lines(s) {
@@ -338,6 +356,9 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     }
     if s.modal == 3 {
         return tui_settings_key(mut s, code)
+    }
+    if s.modal == 4 {
+        return tui_models_key(mut s, code)
     }
     if s.modal != 0 {
         return .Idle
@@ -836,6 +857,191 @@ pub fn tui_settings_key(mut s: TuiState, code: u32) -> TuiStep {
     .Idle
 }
 
+/// Lines of the model list shown at once in the models view (the list is windowed).
+pub fn tui_models_window() -> u64 {
+    8
+}
+
+/// Selectable rows in the models view: the listed models, "type another model name", and "API key".
+pub fn tui_models_rows(s: TuiState) -> u64 {
+    s.models.len() + 2
+}
+
+/// First listed model shown so the selected row stays inside the window.
+pub fn tui_models_window_start(selected: u64, count: u64) -> u64 {
+    let w = tui_models_window()
+    if count <= w {
+        return 0
+    }
+    if selected >= count {
+        return count - w
+    }
+    if selected >= w {
+        return selected - w + 1
+    }
+    0
+}
+
+priv fn tui_models_row(selected: u64, row: u64, text: str) -> str {
+    let out: str = if selected == row { "> " } else { "  " }
+    out.push(text.clone())
+    out
+}
+
+/// Lines shown in the models overlay: the current model, the endpoint's model list (windowed),
+/// the manual entry row, the API key row, then the edit or help line.
+pub fn tui_models_lines(s: TuiState) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = "current model: "
+    if s.model.len() > 0 {
+        cur.push(s.model.clone())
+    } else {
+        cur.push("(not set)".clone())
+    }
+    out.push(cur)
+    if s.models_note.len() > 0 {
+        out.push(s.models_note.clone())
+    }
+    out.push("".clone())
+    let n = s.models.len()
+    let start = tui_models_window_start(s.models_index, n)
+    let w = tui_models_window()
+    let end0 = start + w
+    let end: u64 = if end0 > n { n } else { end0 }
+    for i in start..end {
+        let row: str = if s.models_index == i { "> " } else { "  " }
+        row.push(s.models[i].clone())
+        if s.models[i] == s.model {
+            row.push("  (current)".clone())
+        }
+        out.push(row)
+    }
+    out.push(tui_models_row(s.models_index, n, "type another model name".clone()))
+    let key_text: str = if s.key_set { "set".clone() } else { "not set".clone() }
+    out.push(tui_models_row(s.models_index, n + 1, "API key: ${key_text}".clone()))
+    out.push("".clone())
+    if s.models_edit == 1 {
+        let e: str = "model> "
+        e.push(s.models_buf.clone())
+        e.push("_")
+        out.push(e)
+        out.push("Enter apply | Esc cancel".clone())
+    } else if s.models_edit == 2 {
+        let e: str = "api key> "
+        e.push(s.models_buf.clone())
+        e.push("_")
+        out.push(e)
+        out.push("Enter apply (session only) | Esc cancel".clone())
+    } else {
+        out.push("Up/Down select | Enter choose | Esc close".clone())
+    }
+    out
+}
+
+/// Fill the models view state from the endpoint's `/models` listing; manual entry stays available on failure.
+priv fn tui_models_fetch(mut s: TuiState, settings: Settings) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    s.models = []
+    s.models_note = "".clone()
+    s.models_index = 0
+    if settings.kind is .Fake {
+        s.models_note = "model listing is not available for the fake provider".clone()
+        return
+    }
+    let listed: Result<Vec<str>, ProviderError> = try { provider_list_models(settings.clone())? }
+    match listed {
+        .Ok(ids) => {
+            s.models = ids
+            for i in 0..s.models.len() {
+                if s.models[i] == s.model {
+                    s.models_index = i
+                }
+            }
+        },
+        .Err(e) => {
+            let note: str = "could not list models: "
+            note.push(e.message)
+            s.models_note = note
+        },
+    }
+}
+
+/// Keys while the models view (modal 4) is open.
+pub fn tui_models_key(mut s: TuiState, code: u32) -> TuiStep {
+    if s.models_edit != 0 {
+        if code == terminal.KEY_ENTER {
+            let value = s.models_buf.trim().clone()
+            let which = s.models_edit
+            s.models_edit = 0
+            s.models_buf = "".clone()
+            if value.len() == 0 {
+                return .Idle
+            }
+            if which == 1 {
+                return .SetModel { value }
+            }
+            return .SetKey { value }
+        }
+        if code == terminal.KEY_ESCAPE {
+            s.models_edit = 0
+            s.models_buf = "".clone()
+            return .Idle
+        }
+        if code == terminal.KEY_BACKSPACE || code == 127 {
+            if s.models_buf.len() > 0 {
+                let n = s.models_buf.len() - 1
+                s.models_buf = s.models_buf[0..n].clone()
+            }
+            return .Idle
+        }
+        if code >= 32 && code < 127 {
+            let b: u8 = (code & 0x7F).to_u8()
+            let bytes: Vec<u8> = [b]
+            match try { std.text.from_utf8(bytes)? } {
+                .Ok(ch) => s.models_buf.push(ch),
+                .Err(_) => (),
+            }
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_ESCAPE {
+        s.modal = 0
+        return .Idle
+    }
+    let rows = tui_models_rows(s)
+    if code == terminal.KEY_UP {
+        if s.models_index == 0 {
+            s.models_index = rows - 1
+        } else {
+            s.models_index -= 1
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_DOWN {
+        s.models_index += 1
+        if s.models_index >= rows {
+            s.models_index = 0
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_ENTER {
+        let n = s.models.len()
+        if s.models_index < n {
+            let picked = s.models[s.models_index].clone()
+            s.modal = 0
+            return .SetModel { value: picked }
+        }
+        if s.models_index == n {
+            s.models_edit = 1
+            s.models_buf = "".clone()
+            return .Idle
+        }
+        s.models_edit = 2
+        s.models_buf = "".clone()
+        return .Idle
+    }
+    .Idle
+}
+
 /// Switch the runtime to endpoint `name`, persist it and report the result in the transcript.
 priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
     needs { std.sys.Fs, std.sys.Env, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
@@ -988,10 +1194,15 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
             if !config_project_set(rt.settings.project_dir.clone(), "model".clone(), json_quote(rt.model.clone())) {
                 s.lines.push("warning: could not write .plasma/config.toml".clone())
             }
+            let msg: str = "model: "
+            msg.push(rt.model.clone())
+            s.lines.push(msg)
+        } else {
+            s.modal = 4
+            s.models_edit = 0
+            s.models_buf = "".clone()
+            tui_models_fetch(mut s, rt.settings.clone())
         }
-        let msg: str = "model: "
-        msg.push(rt.model.clone())
-        s.lines.push(msg)
         return
     }
     if cmd == "/mode" {
@@ -1182,6 +1393,9 @@ pub fn tui_run(mut rt: Runtime) -> u8
                 std.sync.Shared.with_mutex(ui, { mut u => {
                     u.state.key_set = true
                     u.state.lines.push("API key set for this session only (kept in memory, never written to disk).".clone())
+                    if u.state.modal == 4 {
+                        tui_models_fetch(mut u.state, rt.settings.clone())
+                    }
                 } })
             },
             .Some(.Submit { text }) => {
