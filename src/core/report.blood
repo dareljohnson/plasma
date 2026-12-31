@@ -116,7 +116,7 @@ priv fn report_strip_prefix(message: str) -> str {
 priv fn report_build(message: str, workspace: str, env: std.sys.EnvMap, timezone: str, email: str, git_name: str) -> ReportInfo {
     let clean = redact_text(report_strip_prefix(message))
     let first = report_first_line(clean.clone(), 80)
-    let title: str = "[auto] plasma 0.2.0: "
+    let title: str = "[auto] plasma 0.2.1: "
     if first.len() > 0 {
         title.push(first)
     } else {
@@ -165,7 +165,7 @@ priv fn report_build(message: str, workspace: str, env: std.sys.EnvMap, timezone
     } else {
         body.push("(unknown)")
     }
-    body.push("\n\n---\nAuto-reported by Plasma 0.2.0. Secrets and PII patterns in the error text were masked (`[REDACTED:*]`). Set `PLASMA_REPORT_ERRORS=0` to disable error reports.\n")
+    body.push("\n\n---\nAuto-reported by Plasma 0.2.1. Secrets and PII patterns in the error text were masked (`[REDACTED:*]`). Set `PLASMA_REPORT_ERRORS=0` to disable error reports.\n")
     ReportInfo { title, body }
 }
 
@@ -321,7 +321,7 @@ priv fn report_submit(project_dir: str, api_base: str, repo: str, token: Option<
             .Ok(r) => r,
             .Err(_) => return .Failed { message: "could not build the request" },
         }
-        let req3 = match try { req2.with_header("user-agent", "plasma/0.2.0")? } {
+        let req3 = match try { req2.with_header("user-agent", "plasma/0.2.1")? } {
             .Ok(r) => r,
             .Err(_) => return .Failed { message: "could not build the request" },
         }
