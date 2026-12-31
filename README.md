@@ -18,15 +18,15 @@ Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 > self-update and error reports. See the feature spec for requirements, plan and validation.
 >
 > Interactive mode: run `plasma` (optionally `--endpoint`, `--model`, `--permission-mode`, `--resume`). The TUI
-> streams replies into the transcript, runs slash commands (`/help /clear /model /mode /cost /mcp /memory /skills
+> streams replies into the transcript, runs slash commands (`/help /clear /model /mode /think /cost /mcp /memory /skills
 > /quit`), and records every turn to `.plasma/sessions/<id>.jsonl`. Typing `/` at the prompt lists the slash
 > commands with their usage above the input; `↑`/`↓` move the highlight, `Tab` completes the highlighted command,
 > `Enter` runs it, `Esc` dismisses the list (a second `Esc` clears the input). With no list showing, `↑`/`↓`
 > recall previously submitted inputs. A slash command is echoed (`> /cost`) before its output; `/help` renders
 > the same usage catalogue. The prompt is a rounded, bordered input box (`> …`) with a `Type a message, or / for
-> slash commands` placeholder while it is empty. At startup the transcript opens with a Plasma wordmark banner and the version (`Plasma v0.2.x — an AI coding agent in your terminal`). `/config` (or `/settings`) opens a configuration view — select Endpoint, Model, API key, Agent mode or Close with `↑`/`↓` and `Enter` (Esc closes; Model and Endpoint are persisted, a session API key is never written). `/model` without arguments opens a Models view that lists the models the current endpoint offers (fetched from its `/models` API) — pick one with `↑`/`↓` and `Enter`, type another model name, or set the API key for this session. `Shift+Tab` cycles the agent mode — `manual` (every gated tool
+> slash commands` placeholder while it is empty. At startup the transcript opens with a Plasma wordmark banner and the version (`Plasma v0.2.x — an AI coding agent in your terminal`). `/config` (or `/settings`) opens a configuration view — select Endpoint, Model, API key, Agent mode, Thinking or Close with `↑`/`↓` and `Enter` (Esc closes; Model and Endpoint are persisted, a session API key is never written). `/model` without arguments opens a Models view that lists the models the current endpoint offers (fetched from its `/models` API) — pick one with `↑`/`↓` and `Enter`, type another model name, or set the API key for this session. `Shift+Tab` cycles the agent mode — `manual` (every gated tool
 > asks), `auto-edits` (file edits allowed), `auto` (all tools, including shell) and `plan` (read-only); `/mode
-> <name>` sets and saves it (`ask`, `accept-edits` and `yolo` are accepted too). While a turn runs the UI waits for
+> <name>` sets and saves it (`ask`, `accept-edits` and `yolo` are accepted too). `/think <level>` sets the reasoning effort for models that support thinking — `off`, `low`, `medium` or `high` (also `--thinking`, `PLASMA_THINKING` or `thinking` in `.plasma/config.toml`); it is sent as Anthropic extended thinking (`budget_tokens`), OpenAI `reasoning_effort` or the Responses API `reasoning.effort`. While a turn runs the UI waits for
 > it to finish, so tools that need approval are denied in `manual` mode — use `auto-edits` or `auto` to let edits
 > and shell commands run.
 

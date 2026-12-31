@@ -27,6 +27,68 @@ pub enum OutputFormat {
     Json
 }
 
+/// Reasoning effort for models that support thinking. `Off` sends no thinking parameters.
+@derive(Copy, Eq, Show)
+pub enum ThinkingMode {
+    Off
+    Low
+    Medium
+    High
+}
+
+pub fn ThinkingMode.name(m: ThinkingMode) -> str {
+    match m {
+        .Off => "off",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+    }
+}
+
+/// Accepted names: off/none/disabled, low/think, medium/think-hard, high/ultrathink/max.
+pub fn ThinkingMode.parse(s: str) -> Option<ThinkingMode> {
+    if s == "off" || s == "none" || s == "disabled" {
+        .Some(.Off)
+    } else if s == "low" || s == "think" {
+        .Some(.Low)
+    } else if s == "medium" || s == "think-hard" || s == "think_hard" {
+        .Some(.Medium)
+    } else if s == "high" || s == "ultrathink" || s == "max" {
+        .Some(.High)
+    } else {
+        .None
+    }
+}
+
+/// Next mode in the cycle used by the configuration view: off -> low -> medium -> high -> off.
+pub fn ThinkingMode.cycle(m: ThinkingMode) -> ThinkingMode {
+    match m {
+        .Off => .Low,
+        .Low => .Medium,
+        .Medium => .High,
+        .High => .Off,
+    }
+}
+
+/// OpenAI `reasoning_effort` value for the mode (empty when off).
+pub fn ThinkingMode.effort(m: ThinkingMode) -> str {
+    match m {
+        .Off => "",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+    }
+}
+
+/// Anthropic extended-thinking token budget for the mode (0 = off).
+pub fn ThinkingMode.budget(m: ThinkingMode) -> u64 {
+    match m {
+        .Off => 0,
+        .Low => 1024,
+        .Medium => 4096,
+        .High => 16384,
+    }
+}
 pub fn ProviderKind.name(k: ProviderKind) -> str {
     match k {
         .Anthropic => "anthropic",
@@ -93,7 +155,7 @@ pub struct ToolSpec {
 /// One transcript entry (the system prompt is separate).
 pub enum Message {
     User { text: str }
-    Assistant { text: str, tool_calls: Vec<ToolCall> }
+    Assistant { text: str, tool_calls: Vec<ToolCall>, thinking: str = "", thinking_signature: str = "" }
     Tool { call_id: str, name: str, content: str, is_error: bool }
 }
 
@@ -131,6 +193,7 @@ pub struct ChatRequest {
     pub messages: Vec<Message>
     pub tools: Vec<ToolSpec>
     pub max_tokens: u64
+    pub thinking: ThinkingMode = .Off
 }
 
 /// What one model call produced.
@@ -139,6 +202,9 @@ pub struct TurnResult {
     pub tool_calls: Vec<ToolCall>
     pub stop_reason: StopReason
     pub usage: Usage
+    /// Anthropic extended-thinking text and its signature, echoed back on tool-use round trips.
+    pub thinking: str = ""
+    pub thinking_signature: str = ""
 }
 
 /// A provider or transport failure with a user-facing message.
