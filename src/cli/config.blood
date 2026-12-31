@@ -116,6 +116,13 @@ priv fn config_env_u64(env: std.sys.EnvMap, name: str) -> Option<u64> fails { Co
 }
 
 /// Directory holding the per-user config and memory (`%APPDATA%\plasma` or `~/.config/plasma`).
+/// Default model-turn budget for one prompt (#149): generous enough for long multi-step tasks
+/// (a big build can take 100+ model turns); raise it per session with `/max-turns N`, the
+/// `--max-turns` flag, `PLASMA_MAX_TURNS` or `max_turns` in config.toml.
+pub fn config_default_max_turns() -> u64 {
+    200
+}
+
 pub fn config_global_dir(env: std.sys.EnvMap) -> str {
     if std.os.windows() {
         if config_env_str(env, "APPDATA") is .Some(base) {
@@ -274,7 +281,7 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
         .None => fail ConfigError { message: "unknown thinking mode '$thinking_s'; use off, low, medium, high or max" },
     }
 
-    let max_turns: u64 = or_opt(cli.max_turns, or_opt(config_env_u64(env, "PLASMA_MAX_TURNS")?, or_opt(project.max_turns, global.max_turns))) ?? 40
+    let max_turns: u64 = or_opt(cli.max_turns, or_opt(config_env_u64(env, "PLASMA_MAX_TURNS")?, or_opt(project.max_turns, global.max_turns))) ?? config_default_max_turns()
     let context_window: u64 = or_opt(config_env_u64(env, "PLASMA_CONTEXT_WINDOW")?, or_opt(project.context_window, global.context_window)) ?? 128_000
 
     let fmt_s: str = cli.output_format ?? "text"
@@ -334,7 +341,7 @@ priv fn config_interactive_defaults(env: std.sys.EnvMap, cwd: str) -> Settings {
         model: ep.model.clone(),
         auto_model: ep.auto_model,
         permission_mode: .Ask,
-        max_turns: 40,
+        max_turns: config_default_max_turns(),
         context_window: 128_000,
         output_format: .Text,
         cwd: cwd.clone(),

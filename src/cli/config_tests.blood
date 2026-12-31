@@ -245,3 +245,12 @@ test "thinking mode resolves from flag, env and config with off default" {
         .Ok(_) => assert false,
     }
 }
+test "max turns default to 200 and PLASMA_MAX_TURNS overrides it (#149)" {
+    let env = test_env([("OPENAI_API_KEY", "sk-test-12345678"), ("PLASMA_MODEL", "gpt-x")])?
+    let s = config_resolve(no_cli(), env, .None, .None, "C:/ws")?
+    assert config_default_max_turns() == 200
+    assert s.max_turns == 200
+    let env2 = test_env([("OPENAI_API_KEY", "sk-test-12345678"), ("PLASMA_MODEL", "gpt-x"), ("PLASMA_MAX_TURNS", "500")])?
+    let s2 = config_resolve(no_cli(), env2, .None, .None, "C:/ws")?
+    assert s2.max_turns == 500
+}

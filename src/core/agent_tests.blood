@@ -91,7 +91,13 @@ test "agent stops at max turns" {
         }
         match move res {
             .Ok(_) => assert false,
-            .Err(e) => assert e.message.contains("maximum of 1 model turns"),
+            .Err(e) => {
+                assert e.message.contains("maximum of 1 model turns")
+                // the error tells the user how to raise the budget (#149)
+                assert e.message.contains("/max-turns")
+                assert e.message.contains("--max-turns")
+                assert e.message.contains("PLASMA_MAX_TURNS")
+            },
         }
         assert fake.requests.len() == 1
         assert state.messages.len() == 3

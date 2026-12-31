@@ -318,7 +318,8 @@ test "tui esc dismisses the command list first, then clears the input" {
     let state = tui_state_new()
     let _ = tui_key_step(mut state, tui_key('/'))
     let _ = tui_key_step(mut state, tui_key('m'))
-    assert state.suggest.len() == 4
+    // /mode, /model, /mcp, /memory, /max-turns
+    assert state.suggest.len() == 5
     let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
     assert state.input == "/m"
     assert state.suggest.len() == 0
@@ -1760,5 +1761,40 @@ test "edit diff context lines keep their indentation" {
             },
             .None => assert false,
         }
+    }
+}
+
+test "tui /max-turns echoes the limit, sets and persists it and rejects bad values (#149)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Ask)
+        let state = tui_state_new()
+        // without an argument the current budget is echoed (fake_runtime starts at 10)
+        tui_command(mut state, mut rt, "/max-turns".clone())
+        let echoed: str = ""
+        for l in state.lines {
+            echoed.push(l.clone())
+            echoed.push("\n")
+        }
+        assert echoed.contains("max turns: 10")
+        // set and persisted to the project config
+        tui_command(mut state, mut rt, "/max-turns 400".clone())
+        assert rt.settings.max_turns == 400
+        let cfg_path = join_path(join_path(ws.clone(), ".plasma".clone()), "config.toml".clone())
+        let cfg = fs_read_text_opt(cfg_path.clone()) ?? ""
+        assert cfg.contains("max_turns = 400")
+        // invalid values leave the budget unchanged
+        tui_command(mut state, mut rt, "/max-turns many".clone())
+        assert rt.settings.max_turns == 400
+        tui_command(mut state, mut rt, "/max-turns 0".clone())
+        assert rt.settings.max_turns == 400
+        // the slash command catalogue lists /max-turns
+        let names: Vec<str> = []
+        for c in tui_commands() {
+            names.push(c.name.clone())
+        }
+        assert names.contains("/max-turns")
     }
 }

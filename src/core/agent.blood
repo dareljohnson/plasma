@@ -109,7 +109,7 @@ priv fn agent_run_turn(
     let stop: StopReason = .Other
     loop {
         if turns >= cfg.max_turns {
-            fail AgentError { message: "reached the maximum of ${cfg.max_turns} model turns without finishing" }
+            fail AgentError { message: "reached the maximum of ${cfg.max_turns} model turns without finishing — raise it with /max-turns N in the TUI, --max-turns N or PLASMA_MAX_TURNS" }
         }
         let req = ChatRequest {
             model: cfg.model.clone(),
