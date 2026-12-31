@@ -420,15 +420,44 @@ pub fn tui_activity_advance(mut s: TuiState, now_ms: u64) {
     s.activity_frame = (elapsed_ms / 120) % frames
 }
 
-/// End the activity line: `done in 12s`, `cancelled after 3s` or `error after 2s`.
+/// Whimsical verbs cycled while the model is thinking, one every 4 seconds.
+pub fn tui_thinking_verbs() -> Vec<str> {
+    [
+        "Pondering".clone(), "Brewing".clone(), "Marinating".clone(), "Conjuring".clone(), "Forging".clone(),
+        "Tinkering".clone(), "Scheming".clone(), "Percolating".clone(), "Ruminating".clone(), "Simmering".clone(),
+        "Crafting".clone(), "Churning".clone(), "Mulling".clone(), "Spelunking".clone(), "Wrangling".clone(),
+        "Germinating".clone(), "Transmuting".clone(), "Noodling".clone(), "Cogitating".clone(), "Hatching".clone(),
+    ]
+}
+
+/// The verb shown for an activity phase at `elapsed_s`: the "Thinking" phase rotates through the
+/// whimsical pool every 4 seconds; other phases (`Writing`, `Running <tool>`) are shown as they are.
+pub fn tui_activity_verb_for(phase_verb: str, elapsed_s: u64) -> str {
+    if phase_verb == "Thinking" {
+        let pool = tui_thinking_verbs()
+        return pool[(elapsed_s / 4) % pool.len()].clone()
+    }
+    phase_verb.clone()
+}
+
+/// End the activity line, mirroring the verb that was showing: `Conjuring for 12s · done`,
+/// `Pondering for 3s · cancelled`, `Pondering for 2s · error`.
 pub fn tui_activity_finish(mut s: TuiState, label: str, now_ms: u64) {
     let elapsed_ms: u64 = if now_ms > s.activity_started_ms { now_ms - s.activity_started_ms } else { 0 }
     let secs = elapsed_ms / 1000
-    let out: str = label.clone()
-    let joiner: str = if label == "done" { " in " } else { " after " }
-    out.push(joiner)
-    std.text.push_u64(mut out, secs)
-    out.push("s")
+    let verb = tui_activity_verb_for(s.activity_verb.clone(), secs)
+    let out: str = verb.clone()
+    if verb.len() > 0 {
+        out.push(" for ")
+        std.text.push_u64(mut out, secs)
+        out.push("s · ")
+        out.push(label.clone())
+    } else {
+        out.push(label.clone())
+        out.push(" in ")
+        std.text.push_u64(mut out, secs)
+        out.push("s")
+    }
     s.activity_verb = "".clone()
     s.activity_elapsed_s = secs
     s.activity_done = out
@@ -468,7 +497,7 @@ pub fn tui_activity_line(s: TuiState) -> str {
     if s.activity_verb.len() > 0 {
         let out: str = frames[s.activity_frame % frames.len()].clone()
         out.push(" ")
-        out.push(s.activity_verb.clone())
+        out.push(tui_activity_verb_for(s.activity_verb.clone(), s.activity_elapsed_s))
         out.push("… ")
         std.text.push_u64(mut out, s.activity_elapsed_s)
         out.push("s")
@@ -532,7 +561,25 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
         let act = tui_activity_line(s)
         if act.len() > 0 {
             if s.activity_verb.len() > 0 {
-                v.text(act, .{ foreground: th.title.foreground })
+                let frames = tui_activity_frames()
+                let glyph = frames[s.activity_frame % frames.len()].clone()
+                let verb = tui_activity_verb_for(s.activity_verb.clone(), s.activity_elapsed_s)
+                v.rich(tui.TextOptions {}) { mut v =>
+                    v.span(glyph, tui.Style { foreground: th.accent.foreground, bold: true })
+                    v.span(" ".clone(), tui.Style {})
+                    v.span(verb, tui.Style { foreground: th.title.foreground, bold: true })
+                    v.span("… ".clone(), tui.Style { foreground: th.quiet.foreground })
+                    let el: str = ""
+                    std.text.push_u64(mut el, s.activity_elapsed_s)
+                    el.push("s")
+                    v.span(el, tui.Style { foreground: th.quiet.foreground })
+                    if s.activity_tokens > 0 {
+                        v.span(" · ".clone(), tui.Style { foreground: th.faint.foreground })
+                        let tok: str = tui_format_tokens(s.activity_tokens)
+                        tok.push(" tokens")
+                        v.span(tok, tui.Style { foreground: th.quiet.foreground })
+                    }
+                }
             } else {
                 v.text(act, .{ foreground: th.quiet.foreground })
             }
