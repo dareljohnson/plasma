@@ -1081,6 +1081,39 @@ test "activity follows turn events: verbs, tokens and the drawn line" {
     assert app.contains("recap: read 1 file")
 }
 
+test "activity line has a blank row above and below it" {
+    let state = tui_state_new()
+    state.lines.push("the last output line".clone())
+    tui_activity_start(mut state, "Thinking".clone(), 0)
+    // 24 rows: 7 chrome + activity line + 2 blank spacer rows -> 14 transcript rows
+    assert tui_visible_rows(state.clone(), 24) == 14
+    let app = tui.TestApp.new<TuiMsg>(90, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let found: i64 = -1
+    for r in 0..24 {
+        if app.row(r).contains("Pondering") {
+            found = r.to_i64()
+        }
+    }
+    assert found > 0
+    assert app.row((found - 1).to_u64()).trim().len() == 0
+    assert app.row((found + 1).to_u64()).trim().len() == 0
+    assert app.contains("the last output line")
+    // the finished line keeps the same spacing around the recap line below it
+    tui_activity_finish(mut state, "done".clone(), 2000, "3:33 PM".clone())
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let done_row: i64 = -1
+    for r in 0..24 {
+        if app.row(r).contains("done") && app.row(r).contains("Pondering") {
+            done_row = r.to_i64()
+        }
+    }
+    assert done_row > 0
+    assert app.row((done_row - 1).to_u64()).trim().len() == 0
+    assert app.row((done_row + 1).to_u64()).contains("recap:")
+    assert app.row((done_row + 2).to_u64()).trim().len() == 0
+}
+
 test "tui paste sanitizes text into the prompt and refreshes suggestions" {
     let state = tui_state_new()
     tui_apply_paste(mut state, "hello\nworld".clone())
