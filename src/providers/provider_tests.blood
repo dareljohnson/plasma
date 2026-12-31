@@ -700,7 +700,7 @@ test "thinking modes: parse, names, cycle, effort and budget" {
     let max: ThinkingMode = .Max
     assert max.cycle() is .Off
     assert max.name() == "max"
-    assert max.effort() == "max"
+    assert max.effort() == "xhigh"
     assert max.budget() == 32768
     assert high.effort() == "high"
     assert off.effort() == ""

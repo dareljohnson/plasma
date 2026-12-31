@@ -82,7 +82,7 @@ pub fn ThinkingMode.effort(m: ThinkingMode) -> str {
         .Low => "low",
         .Medium => "medium",
         .High => "high",
-        .Max => "max",
+        .Max => "xhigh",
     }
 }
 
