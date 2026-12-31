@@ -31,6 +31,7 @@ param(
     [switch]$NoPath,
     [switch]$Force,
     [switch]$AcceptPolicies,
+    [switch]$NoShortcut,
     [string]$StartMenuDir = ""
 )
 
@@ -192,15 +193,17 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     }
 
     # --- Start Menu shortcut with the Plasma icon (per-user; replaced on every install).
-    $smDir = if ($StartMenuDir) { $StartMenuDir } else { [Environment]::GetFolderPath("Programs") }
-    if (-not $smDir) { $smDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs" }
-    $iconForLnk = if (Test-Path -LiteralPath $iconPath) { $iconPath } else { $shim }
-    try {
-        New-Item -ItemType Directory -Force -Path $smDir | Out-Null
-        $lnkPath = New-PlasmaShortcut -Dir $smDir -Target $shim -Icon $iconForLnk -WorkingDir $env:USERPROFILE
-        Write-Host "Start Menu shortcut: $lnkPath"
-    } catch {
-        Write-Warning "could not create the Start Menu shortcut: $($_.Exception.Message)"
+    if (-not $NoShortcut) {
+        $smDir = if ($StartMenuDir) { $StartMenuDir } else { [Environment]::GetFolderPath("Programs") }
+        if (-not $smDir) { $smDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs" }
+        $iconForLnk = if (Test-Path -LiteralPath $iconPath) { $iconPath } else { $shim }
+        try {
+            New-Item -ItemType Directory -Force -Path $smDir | Out-Null
+            $lnkPath = New-PlasmaShortcut -Dir $smDir -Target $shim -Icon $iconForLnk -WorkingDir $env:USERPROFILE
+            Write-Host "Start Menu shortcut: $lnkPath"
+        } catch {
+            Write-Warning "could not create the Start Menu shortcut: $($_.Exception.Message)"
+        }
     }
 
     Write-Host "plasma $ver installed: $target (command: $shim)"
