@@ -272,12 +272,95 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
     }
 }
 
+/// Text options for one transcript line, keyed off its role prefix (banner, user, tool, errors, hints).
+pub fn tui_line_options(line: str, th: tui.Theme) -> tui.TextOptions {
+    if line.starts_with("█") || line.starts_with("╚") {
+        return tui.TextOptions { foreground: th.accent.foreground, bold: true }
+    }
+    if line.starts_with("  Plasma v") {
+        return tui.TextOptions { foreground: th.quiet.foreground }
+    }
+    if line.starts_with("you> ") {
+        return tui.TextOptions { foreground: th.title.foreground, attributes: th.title.attributes, bold: true }
+    }
+    if line.starts_with("> /") {
+        return tui.TextOptions { foreground: th.accent.foreground, bold: true }
+    }
+    if line.starts_with("ok ") {
+        return tui.TextOptions { foreground: th.ok.foreground }
+    }
+    if line.starts_with("x ") {
+        return tui.TextOptions { foreground: th.danger.foreground }
+    }
+    if line.starts_with("error: ") {
+        return tui.TextOptions { foreground: th.danger.foreground, bold: true }
+    }
+    if line.starts_with("warning: ") || line.starts_with("No model configured") {
+        return tui.TextOptions { foreground: th.warn.foreground }
+    }
+    if line.starts_with("> ") {
+        return tui.TextOptions { foreground: th.link.foreground, bold: true }
+    }
+    if line.starts_with("Type a message below") {
+        return tui.TextOptions { foreground: th.quiet.foreground }
+    }
+    tui.TextOptions {}
+}
+
+/// Text options for a line inside a configuration, models or approval panel: the selected `> ` row is accent.
+pub fn tui_panel_line_options(line: str, th: tui.Theme) -> tui.TextOptions {
+    if line.starts_with("> ") {
+        return tui.TextOptions { foreground: th.accent.foreground, bold: true }
+    }
+    tui.TextOptions { foreground: th.text.foreground }
+}
+
+/// Accent colour for the status dot: ok when ready, danger on error, warn while busy or cancelled.
+pub fn tui_status_color(status: str, th: tui.Theme) -> ui.tokens.PackedColor {
+    if status == "ready" {
+        return th.ok.foreground
+    }
+    if status == "error" {
+        return th.danger.foreground
+    }
+    th.warn.foreground
+}
+
+/// Accent colour for the agent-mode segment: manual amber, auto-edits blue, auto green, plan accent.
+pub fn tui_mode_color(mode: str, th: tui.Theme) -> ui.tokens.PackedColor {
+    if mode == "manual" || mode == "ask" {
+        return th.warn.foreground
+    }
+    if mode == "auto-edits" || mode == "accept-edits" {
+        return th.link.foreground
+    }
+    if mode == "auto" || mode == "yolo" {
+        return th.ok.foreground
+    }
+    if mode == "plan" {
+        return th.accent.foreground
+    }
+    th.quiet.foreground
+}
+
+/// Strip escape sequences and control/BiDi hazards before text goes into a styled span (spans are not sanitised).
+pub fn tui_sanitize(s: str) -> str {
+    if !terminal.has_term_hazard(s) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut out, s, false)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Draw the whole screen from the UI state.
 pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let prompt_border: ui.tokens.PackedColor = if s.busy { th.warn.foreground } else { th.border_focus }
     v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1) }) { mut v =>
         v.scroll("transcript", tui.Scroll { width: .Fill, height: .Fill }) { mut v =>
             for line in s.lines {
-                v.text_untrusted(line)
+                v.text_untrusted(line, tui_line_options(line, th))
             }
         }
         if s.suggest.len() > 0 {
@@ -298,43 +381,53 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 }
                 row.push(s.suggest[i].desc.clone())
                 if i == s.suggest_index {
-                    v.text(row, .{ bold: true })
+                    v.text(row, .{ foreground: th.accent.foreground, bold: true })
                 } else {
-                    v.text(row)
+                    v.text(row, .{ foreground: th.quiet.foreground })
                 }
             }
         }
-        v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0) }) { mut v =>
+        v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0), border_color: prompt_border, background: th.raised }) { mut v =>
             if s.input.len() > 0 {
-                v.text("> ${s.input}", .{ bold: true })
+                v.text("> ${s.input}", .{ foreground: th.title.foreground, bold: true })
             } else {
-                v.text("> Type a message, or / for slash commands", .{ dim: true })
+                v.text("> Type a message, or / for slash commands", .{ foreground: th.quiet.foreground })
             }
         }
-        v.text("${s.endpoint} | ${s.model} | ${s.mode} | ${s.status}", .{ dim: true })
-        v.text("Enter send | Tab complete | Shift+Tab mode | /help | /quit | Ctrl-C quits", .{ dim: true })
+        v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+            v.span(" ● ".clone(), tui.Style { foreground: tui_status_color(s.status.clone(), th), bold: true })
+            v.span(tui_sanitize(s.endpoint.clone()), tui.Style { foreground: th.accent.foreground, bold: true })
+            v.span(" · ".clone(), tui.Style { foreground: th.faint.foreground })
+            let model_text: str = if s.model.len() > 0 { s.model.clone() } else { "(no model)".clone() }
+            v.span(tui_sanitize(model_text), tui.Style { foreground: th.title.foreground })
+            v.span(" · ".clone(), tui.Style { foreground: th.faint.foreground })
+            v.span(tui_sanitize(s.mode.clone()), tui.Style { foreground: tui_mode_color(s.mode.clone(), th), bold: true })
+            v.span(" · ".clone(), tui.Style { foreground: th.faint.foreground })
+            v.span(tui_sanitize(s.status.clone()), tui.Style { foreground: tui_status_color(s.status.clone(), th) })
+        }
+        v.text("Enter send · Tab complete · Shift+Tab mode · /help · /quit · Ctrl-C quits", .{ foreground: th.quiet.foreground })
     }
     if s.modal == 4 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
-            v.text("Models — ${s.endpoint}".clone(), .{ bold: true })
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+            v.text("Models — ${s.endpoint}".clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_models_lines(s) {
-                v.text_untrusted(line)
+                v.text_untrusted(line, tui_panel_line_options(line, th))
             }
-            v.text("Pick a model from the list or type a name; an API key typed here is kept for this session only.".clone(), .{ dim: true })
+            v.text("Pick a model from the list or type a name; an API key typed here is kept for this session only.".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal == 3 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
-            v.text("Configuration".clone(), .{ bold: true })
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+            v.text("Configuration".clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_settings_lines(s) {
-                v.text_untrusted(line)
+                v.text_untrusted(line, tui_panel_line_options(line, th))
             }
-            v.text("Changes apply immediately; Model, Endpoint and API key are saved (.plasma/config.toml), a session API key is never written.".clone(), .{ dim: true })
+            v.text("Changes apply immediately; Model, Endpoint and API key are saved (.plasma/config.toml), a session API key is never written.".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal != 0 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78 }) { mut v =>
-            v.text(s.modal_title.clone(), .{ bold: true })
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+            v.text(s.modal_title.clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in s.modal_body {
-                v.text_untrusted(line)
+                v.text_untrusted(line, tui_panel_line_options(line, th))
             }
         }
     }
