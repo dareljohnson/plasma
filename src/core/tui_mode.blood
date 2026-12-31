@@ -175,6 +175,8 @@ pub struct TuiState {
     pub thinking_open: bool
     /// Rows scrolled up from the transcript tail (0 = follow the tail as new output arrives).
     pub scroll_back: u64
+    /// True while the pointer is dragging the transcript scrollbar (press on the bar column).
+    pub scroll_drag: bool
     pub modal: u8
     pub modal_title: str
     pub modal_body: Vec<str>
@@ -250,6 +252,7 @@ pub fn tui_state_new() -> TuiState {
         streaming: false,
         thinking_open: false,
         scroll_back: 0,
+        scroll_drag: false,
         modal: 0,
         modal_title: "",
         modal_body: [],
@@ -825,11 +828,9 @@ priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) needs { st
         tui_paint(mut u)
     } })
 }
-/// Draw the whole screen from the UI state.
-pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
-    let th = v.theme()
-    let prompt_border: ui.tokens.PackedColor = if s.busy { th.warn.foreground } else { th.border_focus }
-    let rows_total = v.height().to_u64()
+/// Visible transcript rows: screen rows minus the chrome (root padding 2, prompt box 3,
+/// status 1, hint 1) and the suggestion list / activity line when they are shown.
+pub fn tui_visible_rows(s: TuiState, rows_total: u64) -> u64 {
     let sugg_rows: u64 = if s.suggest.len() > 0 {
         let sn = s.suggest.len()
         let sst: u64 = if s.suggest_index >= 8 { s.suggest_index - 7 } else { 0 }
@@ -843,10 +844,19 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     } else {
         0
     }
-    // Chrome rows: root padding (2) + prompt box (3) + status (1) + hint (1) = 7. The transcript
-    // shows its tail and advances as new thinking, tool lines and replies arrive; PageUp/PageDown
-    // scroll back (scroll_back rows above the tail).
-    let visible = rows_total.saturating_sub(7 + sugg_rows + act_rows)
+    rows_total.saturating_sub(7 + sugg_rows + act_rows)
+}
+
+/// Draw the whole screen from the UI state.
+pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let prompt_border: ui.tokens.PackedColor = if s.busy { th.warn.foreground } else { th.border_focus }
+    let rows_total = v.height().to_u64()
+    // Chrome rows: root padding (2) + prompt box (3) + status (1) + hint (1) = 7, plus the
+    // suggestion list and the activity line when shown. The transcript shows its tail and
+    // advances as new thinking, tool lines and replies arrive; the mouse wheel, the scrollbar
+    // and PageUp/PageDown scroll back (scroll_back rows above the tail).
+    let visible = tui_visible_rows(s, rows_total)
     let tail_lines = s.lines.len().saturating_sub(visible)
     let offset_lines = tail_lines.saturating_sub(s.scroll_back)
     let tail_offset: u32 = if offset_lines > 4_294_967_295 {
@@ -955,6 +965,103 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             }
         }
     }
+}
+
+/// Clamp `scroll_back` to what the transcript can actually scroll: the viewport height depends
+/// on the terminal rows and the panels currently shown, so the bound moves as they open/close.
+pub fn tui_scroll_clamp(mut s: TuiState, rows_total: u64) {
+    let visible = tui_visible_rows(s, rows_total)
+    let max_back = s.lines.len().saturating_sub(visible)
+    if s.scroll_back > max_back {
+        s.scroll_back = max_back
+    }
+}
+
+/// Move the view so the scrollbar thumb centres on `local_row` (0-based inside the visible
+/// transcript rows). Same thumb geometry as `tui.engine.paint_scrollbar`, so clicking or
+/// dragging the bar lands where the thumb is drawn.
+priv fn tui_scroll_to_thumb(mut s: TuiState, local_row: u64, visible: u64, total: u64) {
+    if visible == 0 || total <= visible {
+        return
+    }
+    let max_back = total - visible
+    let raw_thumb = (visible * visible) / total
+    let thumb_h: u64 = if raw_thumb < 1 {
+        1
+    } else if raw_thumb > visible {
+        visible
+    } else {
+        raw_thumb
+    }
+    let span = visible - thumb_h
+    if span == 0 {
+        s.scroll_back = 0
+        return
+    }
+    let half = thumb_h / 2
+    let top_raw = if local_row > half { local_row - half } else { 0 }
+    let top = if top_raw > span { span } else { top_raw }
+    let offset = (top * max_back) / span
+    s.scroll_back = max_back - offset
+}
+
+/// Apply a mouse event to the transcript scrolling state. The wheel scrolls three rows; a press
+/// or drag on the scrollbar column (the last column of the transcript viewport, `cols - 2`
+/// inside the root padding) jumps along the transcript and keeps dragging until release.
+/// `cols` and `rows_total` are the terminal size in cells. Returns true when the event was used.
+pub fn tui_mouse_apply(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32, cols: u64, rows_total: u64) -> bool {
+    if s.modal != 0 {
+        s.scroll_drag = false
+        return false
+    }
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        tui_scroll_clamp(mut s, rows_total)
+        if kind == terminal.MOUSE_SCROLL_UP {
+            let visible = tui_visible_rows(s, rows_total)
+            let max_back = s.lines.len().saturating_sub(visible)
+            s.scroll_back += 3
+            if s.scroll_back > max_back {
+                s.scroll_back = max_back
+            }
+        } else {
+            s.scroll_back = s.scroll_back.saturating_sub(3)
+        }
+        return true
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        let was = s.scroll_drag
+        s.scroll_drag = false
+        return was
+    }
+    if kind != terminal.MOUSE_PRESS && kind != terminal.MOUSE_DRAG {
+        return false
+    }
+    let visible = tui_visible_rows(s, rows_total)
+    let total = s.lines.len()
+    if kind == terminal.MOUSE_PRESS {
+        // The transcript viewport sits inside the root padding: rows 1..=visible, columns
+        // 1..=cols-2, and the scrollbar is drawn on its last column (cols - 2).
+        let on_bar_col = cols >= 3 && col.to_u64() + 2 == cols
+        let in_rows = row >= 1 && row.to_u64() < 1 + visible
+        if button == 0 && on_bar_col && in_rows && total > visible {
+            s.scroll_drag = true
+            tui_scroll_to_thumb(mut s, row.to_u64() - 1, visible, total)
+            return true
+        }
+        s.scroll_drag = false
+        return false
+    }
+    // MOUSE_DRAG while the scrollbar is held: follow the pointer, clamped to the viewport.
+    if !s.scroll_drag {
+        return false
+    }
+    if visible == 0 || total <= visible {
+        return true
+    }
+    let top_row: u64 = if row > 1 { row.to_u64() - 1 } else { 0 }
+    let local = if top_row >= visible { visible - 1 } else { top_row }
+    tui_scroll_to_thumb(mut s, local, visible, total)
+    true
 }
 
 /// Handle one key at the prompt (editing and submit).
@@ -1319,6 +1426,11 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
                 tui_poll_paste(mut u, span)
                 continue
             },
+            terminal.Event.Mouse { kind, button, col, row, .. } => {
+                let ws = u.h.size()
+                let _ = tui_mouse_apply(mut u.state, kind, button, col, row, ws.ws_col.to_u64(), ws.ws_row.to_u64())
+                continue
+            },
             _ => (),
         }
         let step = tui_key_step(mut u.state, ev)
@@ -1334,6 +1446,9 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .PasteClipboard => return .Some(.PasteClipboard),
         }
     }
+    // PageUp/PageDown add rows above the tail without knowing the viewport height; clamp here.
+    let ws2 = u.h.size()
+    tui_scroll_clamp(mut u.state, ws2.ws_row.to_u64())
     .Some(.Idle)
 }
 
