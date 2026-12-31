@@ -1242,6 +1242,39 @@ test "tui prompt draws a blinking cursor block at the cursor position" {
     assert app2.text().contains("Type a message, or / for slash commands")
 }
 
+test "tui mouse drag selects transcript text and returns it on release" {
+    let state = tui_state_new()
+    state.lines.push("alpha".clone())
+    state.lines.push("beta".clone())
+    state.lines.push("gamma".clone())
+    assert tui_transcript_text(state.clone()) == "alpha\nbeta\ngamma"
+    // 80x24: visible 17 rows, content fits -> line 0 is screen row 1; col 1 is byte 0
+    let _ = tui_mouse_select(mut state, terminal.MOUSE_PRESS, 0, 3, 1, 80, 24)
+    assert state.sel_dragging
+    let _ = tui_mouse_select(mut state, terminal.MOUSE_DRAG, 0, 3, 2, 80, 24)
+    let picked = tui_mouse_select(mut state, terminal.MOUSE_RELEASE, 0, 3, 2, 80, 24)
+    let got: str = ""
+    match picked {
+        .Some(v) => got = v,
+        .None => (),
+    }
+    assert got == "pha\nbe"
+    assert !state.sel_dragging
+    assert tui_selection_text(state.clone()) == "pha\nbe"
+    // the selected lines are drawn as reversed spans and still show their text
+    let app = tui.TestApp.new<TuiMsg>(90, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.contains("alpha")
+    assert app.contains("beta")
+    // Esc clears the selection
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert tui_selection_text(state.clone()) == ""
+    // a press in the left padding (column 0) does not start a selection
+    let _ = tui_mouse_select(mut state, terminal.MOUSE_PRESS, 0, 0, 1, 80, 24)
+    assert !state.sel_dragging
+    assert tui_selection_text(state.clone()) == ""
+}
+
 test "tui paste sanitizes text into the prompt and refreshes suggestions" {
     let state = tui_state_new()
     tui_apply_paste(mut state, "hello\nworld".clone())

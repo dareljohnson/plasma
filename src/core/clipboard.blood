@@ -108,6 +108,44 @@ pub fn clipboard_read_text() -> Option<str> needs { std.sys.Process } {
     }
 }
 
+/// Put `text` on the OS clipboard as plain text; false on failure. The text is capped at 16000
+/// bytes so the Windows PowerShell command line stays under its limit.
+pub fn clipboard_write_text(text: str) -> bool needs { std.sys.Process } {
+    let body: str = if text.len() > 16_000 {
+        let end = text.floor_char_boundary(16_000)
+        text[0..end].clone()
+    } else {
+        text.clone()
+    }
+    let os = clipboard_os()
+    if os == 0 {
+        let script: str = "Set-Clipboard -Value "
+        script.push(clipboard_ps_quote(body.clone()))
+        match clipboard_run(["powershell.exe".clone(), "-NoProfile".clone(), "-STA".clone(), "-Command".clone(), script], 8_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    } else if os == 1 {
+        let script: str = "printf '%s' "
+        script.push(clipboard_sh_quote(body.clone()))
+        script.push(" | pbcopy")
+        match clipboard_run(["sh".clone(), "-c".clone(), script], 5_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    } else {
+        let script: str = "printf '%s' "
+        script.push(clipboard_sh_quote(body.clone()))
+        script.push(" | wl-copy 2>/dev/null || printf '%s' ")
+        script.push(clipboard_sh_quote(body.clone()))
+        script.push(" | xclip -selection clipboard")
+        match clipboard_run(["sh".clone(), "-c".clone(), script], 5_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+    }
+}
+
 /// Save the clipboard image as a PNG at `dest`; false when the clipboard holds no image or the
 /// platform tool fails.
 pub fn clipboard_save_image_png(dest: str) -> bool needs { std.sys.Process } {
