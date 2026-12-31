@@ -65,6 +65,10 @@ curl -fsSL https://raw.githubusercontent.com/dareljohnson/plasma/main/install.sh
 Options (Windows): `-Version`, `-Root`, `-Archive`, `-Checksums`, `-NoPath`, `-Force`, `-Repo`,
 `-AcceptPolicies`, `-NoShortcut` (skip the Start Menu shortcut), `-StartMenuDir <dir>` (override
 the shortcut folder).
+
+The Windows one-liner (`irm … | iex`) also updates the calling PowerShell session's `PATH` and
+`PLASMA_HOME`, so `plasma` runs in that same window right away; when the installer is run as a
+child process (`pwsh -File install.ps1`) open a new terminal to pick up the new `PATH`.
 ## Updating and releases
 
 - **Automatic delivery:** an installed copy (from `install.ps1` / `install.sh`) checks the latest

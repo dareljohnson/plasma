@@ -16,14 +16,36 @@ pub struct Runtime {
 }
 
 /// Build a runtime: resolve the model, system prompt, tools, gate, checkpoints and session
-/// (resuming a saved session when `--resume` is set).
+/// (resuming a saved session when `--resume` is set). Strict: an unresolvable model fails.
 priv fn runtime_new(settings: Settings) -> Runtime
+    needs { std.sys.Fs, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process, std.sys.Env } fails { ProviderError } {
+    runtime_new_with(settings, false)?
+}
+
+/// Interactive variant of `runtime_new`: when the model cannot be resolved (no model configured,
+/// or an auto-model endpoint that is not reachable) keep `settings.model` (possibly empty) so the
+/// TUI still starts and shows its configuration hints instead of exiting before the UI opens.
+priv fn runtime_new_lenient(settings: Settings) -> Runtime
+    needs { std.sys.Fs, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process, std.sys.Env } fails { ProviderError } {
+    runtime_new_with(settings, true)?
+}
+
+priv fn runtime_new_with(settings: Settings, lenient: bool) -> Runtime
     needs { std.sys.Fs, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process, std.sys.Env } fails { ProviderError } {
     let workspace = match try { std.sys.Fs.resolve(settings.cwd.clone())? } {
         .Ok(r) => r,
         .Err(_) => settings.cwd.clone(),
     }
-    let model = provider_resolve_model(settings.clone())?
+    let model: str = match try { provider_resolve_model(settings.clone())? } {
+        .Ok(m) => m,
+        .Err(e) => {
+            if lenient {
+                settings.model.clone()
+            } else {
+                fail e
+            }
+        },
+    }
     let system_prompt = context_system_prompt(workspace.clone())
     // MCP servers (scn-17): connect each configured server; failures are isolated per server.
     let mcp = mcp_manager_new()

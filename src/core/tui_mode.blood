@@ -424,6 +424,15 @@ priv fn tui_turn_with(
     } })
 }
 
+/// Block a prompt while no model is configured: append the hint line and return true.
+pub fn tui_guard_model(mut s: TuiState, model: str) -> bool {
+    if model.len() > 0 {
+        return false
+    }
+    s.lines.push("No model configured: use /model <name> first (e.g. /endpoint openai then /model gpt-5); /key <value> if the API key is missing.".clone())
+    true
+}
+
 /// Rebuild `rt.tools`: built-in tools plus the specs of the currently connected MCP servers.
 priv fn tui_rebuild_tools(mut rt: Runtime) {
     let base: Vec<ToolSpec> = []
@@ -712,13 +721,16 @@ pub fn tui_run(mut rt: Runtime) -> u8
                 if text.starts_with("/") {
                     std.sync.Shared.with_mutex(ui, { mut u => tui_command(mut u.state, mut rt, text.clone()) })
                 } else {
-                    std.sync.Shared.with_mutex(ui, { mut u => {
-                        let l: str = "you> "
-                        l.push(text.clone())
-                        u.state.lines.push(l)
-                    } })
-                    let settings = rt.settings.clone()
-                    tui_turn_with(ui, mut rt, text.clone(), { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } })
+                    let blocked = std.sync.Shared.with_mutex(ui, { mut u => tui_guard_model(mut u.state, rt.model.clone()) })
+                    if !blocked {
+                        std.sync.Shared.with_mutex(ui, { mut u => {
+                            let l: str = "you> "
+                            l.push(text.clone())
+                            u.state.lines.push(l)
+                        } })
+                        let settings = rt.settings.clone()
+                        tui_turn_with(ui, mut rt, text.clone(), { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream(settings, req.clone(), on_text, cancel)? } } })
+                    }
                 }
             },
         }
