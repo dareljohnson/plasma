@@ -217,6 +217,10 @@ pub struct TuiState {
     pub activity_stream_chars: u64
     pub activity_started_ms: u64
     pub activity_done: str
+    /// Names of the tools the current turn called (for the recap shown after the done line).
+    pub turn_tools: Vec<str>
+    /// One-line recap of the finished turn ("recap: read 2 files · edited 1 file").
+    pub activity_recap: str
 }
 
 /// Terminal-bound UI context behind a mutex so turn callbacks can repaint during a turn.
@@ -298,6 +302,8 @@ pub fn tui_state_new() -> TuiState {
         activity_stream_chars: 0,
         activity_started_ms: 0,
         activity_done: "",
+        turn_tools: [],
+        activity_recap: "",
     }
 }
 
@@ -512,6 +518,7 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
             let l: str = "> "
             l.push(tui_tool_title(call.clone()))
             s.lines.push(l)
+            s.turn_tools.push(call.name.clone())
             let v: str = "Running "
             v.push(call.name.clone())
             s.activity_verb = v
@@ -690,6 +697,8 @@ pub fn tui_activity_start(mut s: TuiState, verb: str, now_ms: u64) {
     s.activity_stream_chars = 0
     s.activity_started_ms = now_ms
     s.activity_done = "".clone()
+    s.turn_tools = []
+    s.activity_recap = "".clone()
 }
 
 /// Advance the spinner frame and elapsed seconds to `now_ms` (called on every quiet-slice tick).
@@ -723,9 +732,11 @@ pub fn tui_activity_verb_for(phase_verb: str, elapsed_s: u64) -> str {
     phase_verb.clone()
 }
 
-/// End the activity line, mirroring the verb that was showing: `Conjuring for 12s · done`,
-/// `Pondering for 3s · cancelled`, `Pondering for 2s · error`.
-pub fn tui_activity_finish(mut s: TuiState, label: str, now_ms: u64) {
+/// End the activity line, mirroring the verb that was showing: `Conjuring for 12s  done 3:33 PM`
+/// (`at` is the local clock time, e.g. from `tui_now_hhmm`), `Pondering for 3s  cancelled 3:33 PM`,
+/// `Pondering for 2s  error 3:33 PM`. The finished line keeps the verb but drops the spinner
+/// glyph; the recap of the turn's tool actions is stored for the line below it.
+pub fn tui_activity_finish(mut s: TuiState, label: str, now_ms: u64, at: str) {
     let elapsed_ms: u64 = if now_ms > s.activity_started_ms { now_ms - s.activity_started_ms } else { 0 }
     let secs = elapsed_ms / 1000
     let verb = tui_activity_verb_for(s.activity_verb.clone(), secs)
@@ -733,16 +744,143 @@ pub fn tui_activity_finish(mut s: TuiState, label: str, now_ms: u64) {
     if verb.len() > 0 {
         out.push(" for ")
         out.push(tui_format_duration(secs))
-        out.push(" · ")
+        out.push("  ")
         out.push(label.clone())
+        if at.len() > 0 {
+            out.push(" ")
+            out.push(at.clone())
+        }
     } else {
         out.push(label.clone())
         out.push(" in ")
         out.push(tui_format_duration(secs))
+        if at.len() > 0 {
+            out.push(" ")
+            out.push(at.clone())
+        }
     }
     s.activity_verb = "".clone()
     s.activity_elapsed_s = secs
     s.activity_done = out
+    s.activity_recap = tui_turn_recap(s.turn_tools.clone())
+}
+
+/// Append "verb N noun(s)" to a recap, separated by " · " from the previous part.
+priv fn tui_recap_count(mut out: str, mut first: bool, verb: str, n: u64, one: str, many: str) {
+    if !first {
+        out.push(" · ")
+    }
+    first = false
+    out.push(verb.clone())
+    std.text.push_u64(mut out, n)
+    if n == 1 {
+        out.push(one.clone())
+    } else {
+        out.push(many.clone())
+    }
+}
+
+/// One-line recap of what a finished turn did, built from the tools it called:
+/// `recap: read 2 files · edited 1 file · ran 1 command`, or `recap: no tool calls`.
+pub fn tui_turn_recap(tools: Vec<str>) -> str {
+    let reads: u64 = 0
+    let edits: u64 = 0
+    let shells: u64 = 0
+    let searches: u64 = 0
+    let fetches: u64 = 0
+    let others: u64 = 0
+    for t in tools {
+        if t == "read_file" {
+            reads += 1
+        } else if t == "edit_file" || t == "write_file" {
+            edits += 1
+        } else if t == "run_shell" {
+            shells += 1
+        } else if t == "glob" || t == "grep" {
+            searches += 1
+        } else if t == "web_fetch" {
+            fetches += 1
+        } else {
+            others += 1
+        }
+    }
+    let out: str = "recap: "
+    let first: bool = true
+    if reads > 0 {
+        tui_recap_count(mut out, mut first, "read ", reads, " file", " files")
+    }
+    if edits > 0 {
+        tui_recap_count(mut out, mut first, "edited ", edits, " file", " files")
+    }
+    if shells > 0 {
+        tui_recap_count(mut out, mut first, "ran ", shells, " command", " commands")
+    }
+    if searches > 0 {
+        tui_recap_count(mut out, mut first, "searched ", searches, " time", " times")
+    }
+    if fetches > 0 {
+        tui_recap_count(mut out, mut first, "fetched ", fetches, " page", " pages")
+    }
+    if others > 0 {
+        tui_recap_count(mut out, mut first, "called ", others, " other tool", " other tools")
+    }
+    if first {
+        out.push("no tool calls")
+    }
+    out
+}
+
+/// The recap line shown under the finished done line; empty while a turn is active.
+pub fn tui_activity_recap(s: TuiState) -> str {
+    if s.activity_verb.len() == 0 && s.activity_done.len() > 0 {
+        return s.activity_recap.clone()
+    }
+    "".clone()
+}
+
+/// Rows the activity area takes above the prompt: the activity line (1 when shown) plus the
+/// recap line (1 when the turn is finished).
+pub fn tui_activity_rows(s: TuiState) -> u64 {
+    let rows: u64 = 0
+    if tui_activity_line(s).len() > 0 {
+        rows += 1
+    }
+    if tui_activity_recap(s).len() > 0 {
+        rows += 1
+    }
+    rows
+}
+
+/// 12-hour clock time with AM/PM from a 24-hour "HH:MM" string: "15:33" -> "3:33 PM",
+/// "00:05" -> "12:05 AM", "12:00" -> "12:00 PM".
+pub fn tui_hhmm_12(hhmm: str) -> str {
+    let b0 = hhmm.byte(0)
+    let b1 = hhmm.byte(1)
+    let hour: u64 = ((b0 - 48).to_u64()) * 10 + (b1 - 48).to_u64()
+    let h12: u64 = hour % 12
+    let h12v: u64 = if h12 == 0 { 12 } else { h12 }
+    let out: str = ""
+    std.text.push_u64(mut out, h12v)
+    out.push(hhmm[2..hhmm.len()].clone())
+    if hour < 12 {
+        out.push(" AM")
+    } else {
+        out.push(" PM")
+    }
+    out
+}
+
+/// 12-hour clock time with AM/PM from a civil date-time: "3:33 PM", "12:05 AM".
+pub fn tui_format_hhmm(dt: std.time.DateTime) -> str {
+    tui_hhmm_12(std.time.format_civil(dt, "%H:%M"))
+}
+
+/// Local wall-clock time as "3:33 PM" for the done line; empty when the zone cannot answer.
+pub fn tui_now_hhmm() -> str needs { std.sys.Clock } {
+    match try { std.time.local(std.sys.Clock.wall())? } {
+        .Ok(dt) => tui_format_hhmm(dt),
+        .Err(_) => "".clone(),
+    }
 }
 
 /// Compact token count for the activity line: 950, 1.2k, 12.3k, 1.2M.
@@ -827,10 +965,8 @@ pub fn tui_activity_line(s: TuiState) -> str {
         return out
     }
     if s.activity_done.len() > 0 {
-        let out: str = frames[0].clone()
-        out.push(" ")
-        out.push(s.activity_done.clone())
-        return out
+        // Finished: no spinner glyph next to the done text (it is not spinning any more).
+        return s.activity_done.clone()
     }
     "".clone()
 }
@@ -853,11 +989,7 @@ pub fn tui_visible_rows(s: TuiState, rows_total: u64) -> u64 {
     } else {
         0
     }
-    let act_rows: u64 = if tui_activity_line(s).len() > 0 {
-        1
-    } else {
-        0
-    }
+    let act_rows: u64 = tui_activity_rows(s)
     rows_total.saturating_sub(7 + sugg_rows + act_rows)
 }
 
@@ -935,6 +1067,11 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 // Done / cancelled / error: the finished activity line keeps the logo colour.
                 v.text(act, .{ foreground: th.accent.foreground })
             }
+        }
+        let recap = tui_activity_recap(s)
+        if recap.len() > 0 {
+            // Recap of the finished turn's tool actions, shown under the done line.
+            v.text(recap, .{ foreground: th.quiet.foreground })
         }
         v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0), border_color: prompt_border, background: th.raised }) { mut v =>
             if s.input.len() > 0 {
@@ -1643,7 +1780,7 @@ priv fn tui_turn_with(
         } else {
             "error".clone()
         }
-        tui_activity_finish(mut u.state, label, std.sys.Clock.now() / 1_000_000)
+        tui_activity_finish(mut u.state, label, std.sys.Clock.now() / 1_000_000, tui_now_hhmm())
         tui_paint(mut u)
     } })
 }
