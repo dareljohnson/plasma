@@ -25,6 +25,8 @@ pub enum TuiStep {
     PickValue { kind: u8, value: str }
     /// Ctrl+V: attach a clipboard image, else insert clipboard text into the prompt.
     PasteClipboard
+    /// Mouse text selection released: copy `text` to the OS clipboard.
+    CopyText { text: str }
 }
 
 /// Apply the next agent mode (Shift+Tab, the configuration view's Agent mode row): the status bar
@@ -84,6 +86,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
         TuiCommand { name: "/paste-image".clone(), args: "".clone(), desc: "attach an image from the clipboard to the next prompt".clone() },
         TuiCommand { name: "/copy-image".clone(), args: "[n]".clone(), desc: "copy an attached image back to the clipboard".clone() },
+        TuiCommand { name: "/copy".clone(), args: "".clone(), desc: "copy the transcript to the clipboard".clone() },
         TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
@@ -231,7 +234,28 @@ pub struct TuiState {
     pub cursor: u64
     /// Cursor blink phase (0 = cursor block shown, 1 = hidden), toggled every 500 ms while idle.
     pub blink_phase: u8
+    /// Transcript mouse selection: anchor and head as (line index, byte column), -1 = none.
+    pub sel_anchor_line: i64
+    pub sel_anchor_col: i64
+    pub sel_head_line: i64
+    pub sel_head_col: i64
+    pub sel_dragging: bool
 }
+
+/// Normalized transcript selection bounds: from (start) to (end), inclusive lines.
+@derive(Copy)
+pub struct TuiSelection {
+    pub start_line: i64
+    pub start_col: i64
+    pub end_line: i64
+    pub end_col: i64
+}
+
+/// Byte column range of the selected part of one transcript line.
+@derive(Copy)
+pub struct TuiCols {
+    pub start: u64
+    pub end: u64}
 
 /// Terminal-bound UI context behind a mutex so turn callbacks can repaint during a turn.
 pub struct TuiUi {
@@ -319,7 +343,11 @@ pub fn tui_state_new() -> TuiState {
         activity_recap: "",
         cursor: 0,
         blink_phase: 0,
-    }
+        sel_anchor_line: -1,
+        sel_anchor_col: 0,
+        sel_head_line: -1,
+        sel_head_col: 0,
+        sel_dragging: false,    }
 }
 
 /// Append streamed assistant text, splitting on newlines; consecutive deltas share one block.
@@ -1068,22 +1096,33 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             let li: u64 = 0
             while li < s.lines.len() {
                 let line = s.lines[li]
-                if tui_is_banner_line(line) {
-                    tui_draw_banner_line(mut v, line, th)
-                    li += 1
-                } else if tui_is_markdown_line(line) {
-                    if !md.in_code && tui_md_table_at(s.lines, li) {
-                        // GFM pipe table: parse the whole block so columns align.
-                        let rows = tui_md_table_count(s.lines, li)
-                        tui_draw_md_table(mut v, s.lines, li, rows, th)
-                        li += rows
-                    } else {
-                        tui_draw_markdown_line(mut v, line, th, mut md)
+                let sel = tui_sel_cols(s, li)
+                match sel {
+                    // Selected lines are drawn as plain text with the selected range reversed
+                    // so the selection is visible while dragging.
+                    .Some(sc) => {
+                        tui_draw_selected_line(mut v, line, th, sc.start, sc.end)
                         li += 1
-                    }
-                } else {
-                    v.text_untrusted(line, tui_line_options(line, th))
-                    li += 1
+                    },
+                    .None => {
+                        if tui_is_banner_line(line) {
+                            tui_draw_banner_line(mut v, line, th)
+                            li += 1
+                        } else if tui_is_markdown_line(line) {
+                            if !md.in_code && tui_md_table_at(s.lines, li) {
+                                // GFM pipe table: parse the whole block so columns align.
+                                let rows = tui_md_table_count(s.lines, li)
+                                tui_draw_md_table(mut v, s.lines, li, rows, th)
+                                li += rows
+                            } else {
+                                tui_draw_markdown_line(mut v, line, th, mut md)
+                                li += 1
+                            }
+                        } else {
+                            v.text_untrusted(line, tui_line_options(line, th))
+                            li += 1
+                        }
+                    },
                 }
             }
         }
@@ -1340,6 +1379,176 @@ pub fn tui_mouse_apply(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32
     true
 }
 
+/// Normalized selection bounds (start before end), or `.None` when nothing is selected.
+pub fn tui_sel_bounds(s: TuiState) -> Option<TuiSelection> {
+    if s.sel_anchor_line < 0 || s.sel_head_line < 0 {
+        return .None
+    }
+    let al = s.sel_anchor_line
+    let ac = s.sel_anchor_col
+    let hl = s.sel_head_line
+    let hc = s.sel_head_col
+    if hl < al || (hl == al && hc < ac) {
+        return .Some(TuiSelection { start_line: hl, start_col: hc, end_line: al, end_col: ac })
+    }
+    .Some(TuiSelection { start_line: al, start_col: ac, end_line: hl, end_col: hc })
+}
+
+/// Byte column range of the selected part of transcript line `li` (character-boundary clamped),
+/// or `.None` when the line is outside the selection.
+pub fn tui_sel_cols(s: TuiState, li: u64) -> Option<TuiCols> {
+    let b = match tui_sel_bounds(s) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let line_i = li.to_i64()
+    if line_i < b.start_line || line_i > b.end_line || li >= s.lines.len() {
+        return .None
+    }
+    let line = s.lines[li]
+    let len = line.len()
+    let raw0: u64 = if line_i == b.start_line && b.start_col > 0 { b.start_col.to_u64() } else { 0 }
+    let raw1: u64 = if line_i == b.end_line { b.end_col.to_u64() } else { len }
+    let c0: u64 = if raw0 > len { len } else { raw0 }
+    let c1: u64 = if raw1 > len { len } else { raw1 }
+    c0 = line.floor_char_boundary(c0)
+    c1 = line.floor_char_boundary(c1)
+    if c1 < c0 {
+        c1 = c0
+    }
+    if c1 == c0 && b.start_line == b.end_line {
+        return .None
+    }
+    .Some(TuiCols { start: c0, end: c1 })
+}
+
+/// The selected transcript text: lines start..=end joined with newlines, columns clamped.
+pub fn tui_selection_text(s: TuiState) -> str {
+    let out: str = ""
+    let b = match tui_sel_bounds(s) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let li: i64 = b.start_line
+    let first: bool = true
+    while li <= b.end_line {
+        if li >= 0 && li.to_u64() < s.lines.len() {
+            let line = s.lines[li.to_u64()]
+            let len = line.len()
+            let raw0: u64 = if li == b.start_line && b.start_col > 0 { b.start_col.to_u64() } else { 0 }
+            let raw1: u64 = if li == b.end_line { b.end_col.to_u64() } else { len }
+            let c0: u64 = if raw0 > len { len } else { raw0 }
+            let c1: u64 = if raw1 > len { len } else { raw1 }
+            c0 = line.floor_char_boundary(c0)
+            c1 = line.floor_char_boundary(c1)
+            if c1 < c0 {
+                c1 = c0
+            }
+            if !first {
+                out.push("\n")
+            }
+            first = false
+            out.push(line[c0..c1].clone())
+        }
+        li += 1
+    }
+    out
+}
+
+/// Handle a mouse event for transcript text selection (called after `tui_mouse_apply` did not
+/// consume it): press starts the selection at the pointer, drag moves the head, release ends
+/// the drag and returns the selected text so the caller can copy it. Screen cells: the
+/// transcript viewport is rows 1..=visible and columns 1..cols-2 (the scrollbar column belongs
+/// to scrolling).
+pub fn tui_mouse_select(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32, cols: u64, rows_total: u64) -> Option<str> {
+    if s.modal != 0 {
+        s.sel_dragging = false
+        return .None
+    }
+    let visible = tui_visible_rows(s, rows_total)
+    if visible == 0 {
+        return .None
+    }
+    let total = s.lines.len()
+    let tail_lines = total.saturating_sub(visible)
+    let offset = tail_lines.saturating_sub(s.scroll_back)
+    if kind == terminal.MOUSE_PRESS {
+        s.sel_dragging = false
+        let in_rows = row >= 1 && row.to_u64() < 1 + visible
+        let in_cols = col >= 1 && (cols < 3 || col.to_u64() + 2 < cols)
+        if button == 0 && in_rows && in_cols && total > 0 {
+            let li = offset + (row.to_u64() - 1)
+            let c: u64 = col.to_u64() - 1
+            s.sel_anchor_line = li.to_i64()
+            s.sel_anchor_col = c.to_i64()
+            s.sel_head_line = li.to_i64()
+            s.sel_head_col = c.to_i64()
+            s.sel_dragging = true
+        } else {
+            s.sel_anchor_line = -1
+            s.sel_head_line = -1
+        }
+        return .None
+    }
+    if kind == terminal.MOUSE_DRAG {
+        if !s.sel_dragging {
+            return .None
+        }
+        let top = if row > 1 { row.to_u64() - 1 } else { 0 }
+        let local = if top >= visible { visible - 1 } else { top }
+        let li = offset + local
+        let li_clamped = if li >= total && total > 0 { total - 1 } else { li }
+        let c: u64 = if col >= 1 { col.to_u64() - 1 } else { 0 }
+        s.sel_head_line = li_clamped.to_i64()
+        s.sel_head_col = c.to_i64()
+        return .None
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        if !s.sel_dragging {
+            return .None
+        }
+        s.sel_dragging = false
+        let text = tui_selection_text(s)
+        if text.len() == 0 {
+            s.sel_anchor_line = -1
+            s.sel_head_line = -1
+            return .None
+        }
+        return .Some(text)
+    }
+    .None
+}
+
+/// Draw one transcript line with the byte range start..end highlighted in reverse video
+/// (mouse text selection); the rest of the line is plain text.
+priv fn tui_draw_selected_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme, start: u64, end: u64) {
+    let _ = th
+    let a = line[0..start]
+    let b = line[start..end]
+    let c = line[end..line.len()]
+    v.rich(tui.TextOptions {}) { mut v =>
+        if a.len() > 0 {
+            v.span(tui_sanitize(a.clone()), tui.Style {})
+        }
+        v.span(tui_sanitize(b.clone()), tui.Style { reverse: true })
+        if c.len() > 0 {
+            v.span(tui_sanitize(c.clone()), tui.Style {})
+        }
+    }
+}
+
+/// The whole transcript as plain text, one line per row (for `/copy`).
+pub fn tui_transcript_text(s: TuiState) -> str {
+    let out: str = ""
+    for i in 0..s.lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(s.lines[i].clone())
+    }
+    out
+}
+
 /// Handle one key at the prompt (editing and submit).
 pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     let .Key { code, mods, kind, .. } = ev else {
@@ -1453,6 +1662,9 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             s.input = "".clone()
             s.cursor = 0
             s.hist_pos = -1
+            // Esc also clears a transcript text selection.
+            s.sel_anchor_line = -1
+            s.sel_head_line = -1
         }
         return .Idle
     }
@@ -1766,7 +1978,15 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             },
             terminal.Event.Mouse { kind, button, col, row, .. } => {
                 let ws = u.h.size()
-                let _ = tui_mouse_apply(mut u.state, kind, button, col, row, ws.ws_col.to_u64(), ws.ws_row.to_u64())
+                let cw = ws.ws_col.to_u64()
+                let rh = ws.ws_row.to_u64()
+                let consumed = tui_mouse_apply(mut u.state, kind, button, col, row, cw, rh)
+                if !consumed {
+                    match tui_mouse_select(mut u.state, kind, button, col, row, cw, rh) {
+                        .Some(text) => return .Some(.CopyText { text }),
+                        .None => (),
+                    }
+                }
                 continue
             },
             _ => (),
@@ -1783,6 +2003,7 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .CycleThinking => return .Some(.CycleThinking),
             .PickValue { kind, value } => return .Some(.PickValue { kind, value }),
             .PasteClipboard => return .Some(.PasteClipboard),
+            .CopyText { text } => return .Some(.CopyText { text }),
         }
     }
     // PageUp/PageDown add rows above the tail without knowing the viewport height; clamp here.
@@ -2700,6 +2921,19 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         }
         return
     }
+    if cmd == "/copy" {
+        // Copy the whole transcript (all visible rows) to the OS clipboard as plain text.
+        let text: str = tui_transcript_text(s)
+        if clipboard_write_text(text.clone()) {
+            let msg: str = "copied "
+            std.text.push_u64(mut msg, text.len())
+            msg.push(" characters to the clipboard")
+            s.lines.push(msg)
+        } else {
+            s.lines.push("could not copy to the clipboard".clone())
+        }
+        return
+    }
     if cmd == "/clear" {
         // Start a new session: empty conversation, a new session file, and a fresh screen
         // (banner + hints only, none of the previous session's output).
@@ -2943,6 +3177,23 @@ pub fn tui_run(mut rt: Runtime) -> u8
             },
             .Some(.PasteClipboard) => {
                 std.sync.Shared.with_mutex(ui, { mut u => tui_clipboard_paste(mut u.state, mut rt) })
+            },
+            .Some(.CopyText { text }) => {
+                // Mouse selection released: copy the selected text to the OS clipboard.
+                let n = text.len()
+                let ok = clipboard_write_text(text.clone())
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    u.state.sel_anchor_line = -1
+                    u.state.sel_head_line = -1
+                    if ok {
+                        let msg: str = "copied "
+                        std.text.push_u64(mut msg, n)
+                        msg.push(" characters to the clipboard")
+                        u.state.lines.push(msg)
+                    } else {
+                        u.state.lines.push("could not copy to the clipboard".clone())
+                    }
+                } })
             },
             .Some(.Submit { text }) => {
                 if text.starts_with("/") {
