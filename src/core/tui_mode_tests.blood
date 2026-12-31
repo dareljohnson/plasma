@@ -438,13 +438,19 @@ test "tui banner shows the Plasma wordmark and version" {
     }
     assert all.contains("Plasma v")
     assert all.contains(update_current_version())
+    assert all.contains("written in Blood")
+    assert tui_is_banner_line(b[0])
+    assert tui_is_banner_line(b[5])
+    assert !tui_is_banner_line(b[6])
     let state = tui_state_new()
     state.lines.push(b[0].clone())
+    state.lines.push(b[2].clone())
     state.lines.push(b[6].clone())
     let app = tui.TestApp.new<TuiMsg>(90, 24)
     app.draw { mut v => tui_draw(state, mut v) }
     assert app.contains("Plasma v")
     assert app.contains("██")
+    assert app.contains("written in Blood")
 }
 
 test "tui configuration view: rows, navigation and value changes" {
