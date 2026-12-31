@@ -172,6 +172,22 @@ pub struct TuiUi {
     wake: terminal.WakeChannel
 }
 
+/// Startup banner: the PLASMA wordmark and version line, shown at the top of the transcript.
+pub fn tui_banner_lines() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("██████╗ ██╗      █████╗ ███████╗███╗   ███╗ █████╗ ".clone())
+    out.push("██╔══██╗██║     ██╔══██╗██╔════╝████╗ ████║██╔══██╗".clone())
+    out.push("██████╔╝██║     ███████║███████╗██╔████╔██║███████║".clone())
+    out.push("██╔═══╝ ██║     ██╔══██║╚════██║██║╚██╔╝██║██╔══██║".clone())
+    out.push("██║     ███████╗██║  ██║███████║██║ ╚═╝ ██║██║  ██║".clone())
+    out.push("╚═╝     ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝     ╚═╝╚═╝  ╚═╝".clone())
+    let tag: str = "  Plasma v"
+    tag.push(update_current_version())
+    tag.push(" — an AI coding agent in your terminal")
+    out.push(tag)
+    out
+}
+
 pub fn tui_state_new() -> TuiState {
     TuiState {
         lines: [],
@@ -930,7 +946,10 @@ pub fn tui_run(mut rt: Runtime) -> u8
     state.endpoint = rt.settings.endpoint_name.clone()
     state.model = rt.model.clone()
     state.mode = tui_mode_label(rt.settings.permission_mode)
-    state.lines.push("Plasma - type a prompt, /help for commands, /quit to exit (Shift+Tab cycles the agent mode)".clone())
+    for bl in tui_banner_lines() {
+        state.lines.push(bl.clone())
+    }
+    state.lines.push("Type a message below, / for slash commands, /help for all commands, /quit to exit (Shift+Tab cycles the agent mode)".clone())
     if rt.model.len() == 0 {
         state.lines.push("No model configured yet: use /endpoint <name> and /model <name>, and /key <api key> when the key is not in the environment.".clone())
     }
