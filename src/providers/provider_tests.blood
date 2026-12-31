@@ -764,7 +764,7 @@ test "openai and responses bodies send reasoning effort for thinking modes" {
     assert !body2.contains("reasoning")
     let req3 = ChatRequest { model: "gpt-test", system: "sys", messages: [], tools: [], max_tokens: 0, thinking: .Low }
     let body3 = responses_request_body(move req3)
-    assert body3.contains(",\"reasoning\":{\"effort\":\"low\"}")
+    assert body3.contains(",\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}")
     let req4 = ChatRequest { model: "gpt-test", system: "sys", messages: [], tools: [], max_tokens: 0 }
     let body4 = responses_request_body(move req4)
     assert !body4.contains("reasoning")
@@ -774,16 +774,18 @@ test "anthropic stream accumulates thinking text and signature into the turn" {
     let acc = stream_acc_new()
     let emitted: bool = false
     let said: str = ""
-    let r1: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}".clone(), { t => said.push(t) }, mut emitted)? }
-    let r2: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me \"}}".clone(), { t => said.push(t) }, mut emitted)? }
-    let r3: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think\"}}".clone(), { t => said.push(t) }, mut emitted)? }
-    let r4: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-\"}}".clone(), { t => said.push(t) }, mut emitted)? }
-    let r5: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"xyz\"}}".clone(), { t => said.push(t) }, mut emitted)? }
-    let r6: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}".clone(), { t => said.push(t) }, mut emitted)? }
+    let thought: str = ""
+    let r1: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}".clone(), { t => said.push(t) }, { t => thought.push(t) }, mut emitted)? }
+    let r2: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me \"}}".clone(), { t => said.push(t) }, { t => thought.push(t) }, mut emitted)? }
+    let r3: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think\"}}".clone(), { t => said.push(t) }, { t => thought.push(t) }, mut emitted)? }
+    let r4: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-\"}}".clone(), { t => said.push(t) }, { t => thought.push(t) }, mut emitted)? }
+    let r5: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"xyz\"}}".clone(), { t => said.push(t) }, { t => thought.push(t) }, mut emitted)? }
+    let r6: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}".clone(), { t => said.push(t) }, { t => thought.push(t) }, mut emitted)? }
     assert r1.is_ok() && r2.is_ok() && r3.is_ok() && r4.is_ok() && r5.is_ok() && r6.is_ok()
     assert acc.thinking == "let me think"
     assert acc.thinking_signature == "sig-xyz"
     assert said == "answer"
+    assert thought == "let me think"
     assert emitted
     let turn = stream_finish(acc) catch { ProviderError { .. } => { assert false; return } }
     assert turn.thinking == "let me think"
@@ -841,7 +843,7 @@ test "thinking chat falls back to the Responses API when Chat Completions reject
         assert recorded[0].contains("POST /v1/chat/completions ")
         assert recorded[0].contains("\"reasoning_effort\":\"medium\"")
         assert recorded[1].contains("POST /v1/responses ")
-        assert recorded[1].contains("\"reasoning\":{\"effort\":\"medium\"}")
+        assert recorded[1].contains("\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"}")
     }
 }
 
@@ -903,7 +905,7 @@ test "activity stream: quiet slices call on_tick and the turn still completes" {
         let ticks: u64 = 0
         let (res, recorded): (Result<TurnResult, ProviderError>, Vec<str>) = scope {
             let srv = fork { test_serve(listener, replies) }
-            let r = try { provider_stream_activity(settings, test_request("gpt-test"), { t => seen.push(t) }, { => ticks += 1 })? }
+            let r = try { provider_stream_activity(settings, test_request("gpt-test"), { t => seen.push(t) }, { => ticks += 1 }, { _t => () })? }
             let rec = std.tasks.Task.join_ok(move srv)
             (r, rec)
         }
@@ -942,7 +944,7 @@ test "activity stream keeps the Responses fallback for the reasoning_effort conf
         let seen: str = ""
         let (res, recorded): (Result<TurnResult, ProviderError>, Vec<str>) = scope {
             let srv = fork { test_serve(listener, replies) }
-            let r = try { provider_stream_activity(settings, req, { t => seen.push(t) }, { => () })? }
+            let r = try { provider_stream_activity(settings, req, { t => seen.push(t) }, { => () }, { _t => () })? }
             let rec = std.tasks.Task.join_ok(move srv)
             (r, rec)
         }
@@ -987,4 +989,23 @@ test "user images are sent as image content on the three wire protocols" {
     assert ob2.contains("{\"role\":\"user\",\"content\":\"hi\"}")
     assert std.enc.base64_str(b"Man", std.enc.Base64.Standard) == "TWFu"
     assert std.enc.base64_str(b"M", std.enc.Base64.Standard) == "TQ=="
+}
+
+test "reasoning deltas reach the thinking callback on all three protocols" {
+    let emitted: bool = false
+    let acc = stream_acc_new()
+    let thought: str = ""
+    let r1: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}".clone(), { _t => () }, { t => thought.push(t) }, mut emitted)? }
+    assert r1.is_ok()
+    assert thought == "hmm"
+    let acc2 = stream_acc_new()
+    let thought2: str = ""
+    let r2: Result<Option<ProviderError>, std.json.Bad> = try { openai_apply_event(mut acc2, "{\"choices\":[{\"delta\":{\"reasoning_content\":\"pondering\"}}]}".clone(), { _t => () }, { t => thought2.push(t) }, mut emitted)? }
+    assert r2.is_ok()
+    assert thought2 == "pondering"
+    let acc3 = stream_acc_new()
+    let thought3: str = ""
+    let r3: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc3, "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}".clone(), { _t => () }, { t => thought3.push(t) }, mut emitted)? }
+    assert r3.is_ok()
+    assert thought3 == "plan"
 }
