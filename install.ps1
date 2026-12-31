@@ -14,7 +14,7 @@
 .EXAMPLE
     pwsh -NoProfile -File install.ps1
     pwsh -NoProfile -File install.ps1 -Version 0.2.0
-    pwsh -NoProfile -File install.ps1 -Archive .\plasma-0.2.29-windows-x64.zip -Checksums .\SHA256SUMS.txt -Root .\out -NoPath -AcceptPolicies
+    pwsh -NoProfile -File install.ps1 -Archive .\plasma-0.2.30-windows-x64.zip -Checksums .\SHA256SUMS.txt -Root .\out -NoPath -AcceptPolicies
 
 .NOTES
     The installer shows the Plasma Terms of Use, Privacy Policy (incl. GDPR) and Data Usage Policy
