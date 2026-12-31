@@ -920,14 +920,17 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 let verb = tui_activity_verb_for(s.activity_verb.clone(), s.activity_elapsed_s)
                 let detail = tui_activity_detail(s)
                 v.rich(tui.TextOptions {}) { mut v =>
+                    // The whole whimsical activity label (spinner glyph and verb) is in the
+                    // Plasma logo red (accent) while the turn is active; the stats stay quiet.
                     v.span(glyph, tui.Style { foreground: th.accent.foreground, bold: true })
                     v.span(" ".clone(), tui.Style {})
-                    v.span(verb, tui.Style { foreground: th.title.foreground, bold: true })
+                    v.span(verb, tui.Style { foreground: th.accent.foreground, bold: true })
                     v.span("… ".clone(), tui.Style { foreground: th.quiet.foreground })
                     v.span(detail, tui.Style { foreground: th.quiet.foreground })
                 }
             } else {
-                v.text(act, .{ foreground: th.quiet.foreground })
+                // Done / cancelled / error: the finished activity line keeps the logo colour.
+                v.text(act, .{ foreground: th.accent.foreground })
             }
         }
         v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0), border_color: prompt_border, background: th.raised }) { mut v =>
