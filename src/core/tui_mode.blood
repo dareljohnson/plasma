@@ -191,6 +191,12 @@ pub struct TuiState {
     pub model: str
     pub mode: str
     pub status: str
+    pub activity_verb: str
+    pub activity_frame: u64
+    pub activity_elapsed_s: u64
+    pub activity_tokens: u64
+    pub activity_started_ms: u64
+    pub activity_done: str
 }
 
 /// Terminal-bound UI context behind a mutex so turn callbacks can repaint during a turn.
@@ -246,6 +252,12 @@ pub fn tui_state_new() -> TuiState {
         model: "",
         mode: "",
         status: "ready".clone(),
+        activity_verb: "",
+        activity_frame: 0,
+        activity_elapsed_s: 0,
+        activity_tokens: 0,
+        activity_started_ms: 0,
+        activity_done: "",
     }
 }
 
@@ -269,18 +281,33 @@ priv fn tui_append_delta(mut s: TuiState, text: str) {
 /// Apply one engine event to the transcript state.
 pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
     match ev.clone() {
-        .TextDelta { text } => tui_append_delta(mut s, text),
+        .TextDelta { text } => {
+            tui_append_delta(mut s, text)
+            if s.activity_verb == "Thinking" {
+                s.activity_verb = "Writing".clone()
+            }
+        },
         .ToolStarted { call } => {
             s.streaming = false
             let l: str = "> "
-            l.push(call.name)
+            l.push(call.name.clone())
             s.lines.push(l)
+            let v: str = "Running "
+            v.push(call.name.clone())
+            s.activity_verb = v
         },
         .ToolFinished { call, is_error, .. } => {
             s.streaming = false
             let l: str = if is_error { "x ".clone() } else { "ok ".clone() }
             l.push(call.name)
             s.lines.push(l)
+            if s.activity_verb.len() > 0 {
+                s.activity_verb = "Thinking".clone()
+            }
+        },
+        .Usage { turn, total } => {
+            let _ = turn
+            s.activity_tokens = total.output_tokens
         },
         _ => (),
     }
@@ -367,6 +394,107 @@ pub fn tui_sanitize(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// Spinner frames for the live activity line (cycled while a turn runs).
+pub fn tui_activity_frames() -> Vec<str> {
+    ["✻".clone(), "✽".clone(), "✶".clone(), "✳".clone(), "✢".clone()]
+}
+
+/// Start the live activity line for a new turn at `now_ms` (monotonic milliseconds).
+pub fn tui_activity_start(mut s: TuiState, verb: str, now_ms: u64) {
+    s.activity_verb = verb.clone()
+    s.activity_frame = 0
+    s.activity_elapsed_s = 0
+    s.activity_tokens = 0
+    s.activity_started_ms = now_ms
+    s.activity_done = "".clone()
+}
+
+/// Advance the spinner frame and elapsed seconds to `now_ms` (called on every quiet-slice tick).
+pub fn tui_activity_advance(mut s: TuiState, now_ms: u64) {
+    if s.activity_verb.len() == 0 {
+        return
+    }
+    let elapsed_ms: u64 = if now_ms > s.activity_started_ms { now_ms - s.activity_started_ms } else { 0 }
+    s.activity_elapsed_s = elapsed_ms / 1000
+    let frames = tui_activity_frames().len()
+    s.activity_frame = (elapsed_ms / 120) % frames
+}
+
+/// End the activity line: `done in 12s`, `cancelled after 3s` or `error after 2s`.
+pub fn tui_activity_finish(mut s: TuiState, label: str, now_ms: u64) {
+    let elapsed_ms: u64 = if now_ms > s.activity_started_ms { now_ms - s.activity_started_ms } else { 0 }
+    let secs = elapsed_ms / 1000
+    let out: str = label.clone()
+    let joiner: str = if label == "done" { " in " } else { " after " }
+    out.push(joiner)
+    std.text.push_u64(mut out, secs)
+    out.push("s")
+    s.activity_verb = "".clone()
+    s.activity_elapsed_s = secs
+    s.activity_done = out
+}
+
+/// Compact token count for the activity line: 950, 1.2k, 12.3k, 1.2M.
+pub fn tui_format_tokens(n: u64) -> str {
+    let out: str = ""
+    if n < 1000 {
+        std.text.push_u64(mut out, n)
+        return out
+    }
+    if n < 1_000_000 {
+        std.text.push_u64(mut out, n / 1000)
+        let tenths = (n % 1000) / 100
+        if tenths > 0 {
+            out.push(".")
+            std.text.push_u64(mut out, tenths)
+        }
+        out.push("k")
+        return out
+    }
+    std.text.push_u64(mut out, n / 1_000_000)
+    let tenths = (n % 1_000_000) / 100_000
+    if tenths > 0 {
+        out.push(".")
+        std.text.push_u64(mut out, tenths)
+    }
+    out.push("M")
+    out
+}
+
+/// The live activity line drawn above the prompt box: spinner + verb + elapsed + tokens while a
+/// turn runs, or the finished turn's text; empty when there is nothing to show.
+pub fn tui_activity_line(s: TuiState) -> str {
+    let frames = tui_activity_frames()
+    if s.activity_verb.len() > 0 {
+        let out: str = frames[s.activity_frame % frames.len()].clone()
+        out.push(" ")
+        out.push(s.activity_verb.clone())
+        out.push("… ")
+        std.text.push_u64(mut out, s.activity_elapsed_s)
+        out.push("s")
+        if s.activity_tokens > 0 {
+            out.push(" · ")
+            out.push(tui_format_tokens(s.activity_tokens))
+            out.push(" tokens")
+        }
+        return out
+    }
+    if s.activity_done.len() > 0 {
+        let out: str = frames[0].clone()
+        out.push(" ")
+        out.push(s.activity_done.clone())
+        return out
+    }
+    "".clone()
+}
+
+/// Quiet-slice tick during a streaming model call: advance the activity spinner and repaint.
+priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) needs { std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    std.sync.Shared.with_mutex(ui, { mut u => {
+        tui_activity_advance(mut u.state, std.sys.Clock.now() / 1_000_000)
+        tui_paint(mut u)
+    } })
+}
 /// Draw the whole screen from the UI state.
 pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
@@ -399,6 +527,14 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 } else {
                     v.text(row, .{ foreground: th.quiet.foreground })
                 }
+            }
+        }
+        let act = tui_activity_line(s)
+        if act.len() > 0 {
+            if s.activity_verb.len() > 0 {
+                v.text(act, .{ foreground: th.title.foreground })
+            } else {
+                v.text(act, .{ foreground: th.quiet.foreground })
             }
         }
         v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0), border_color: prompt_border, background: th.raised }) { mut v =>
@@ -791,6 +927,8 @@ priv fn tui_turn_with(
         u.state.busy = true
         u.state.streaming = false
         u.state.status = "thinking...".clone()
+        tui_activity_start(mut u.state, "Thinking".clone(), std.sys.Clock.now() / 1_000_000)
+        tui_paint(mut u)
     } })
     let res: Result<TurnOutcome, AgentError> = try {
         runtime_run_with(
@@ -831,6 +969,15 @@ priv fn tui_turn_with(
         if err_line.len() > 0 {
             u.state.lines.push(err_line.clone())
         }
+        let label: str = if status_text == "ready" {
+            "done".clone()
+        } else if status_text == "cancelled" {
+            "cancelled".clone()
+        } else {
+            "error".clone()
+        }
+        tui_activity_finish(mut u.state, label, std.sys.Clock.now() / 1_000_000)
+        tui_paint(mut u)
     } })
 }
 
@@ -1487,7 +1634,7 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
 
 /// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
 pub fn tui_run(mut rt: Runtime) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Stdio,
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let config = tui.RunConfig { title: "Plasma" }
     let h = tui.open_host(config)
@@ -1581,7 +1728,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
                             u.state.lines.push(l)
                         } })
                         let settings = rt.settings.clone()
-                        tui_turn_with(ui, mut rt, text.clone(), { req, on_text => scope { let cancel = std.tasks.scope_token(); try { provider_stream_for(settings, req.clone(), on_text, cancel)? } } })
+                        tui_turn_with(ui, mut rt, text.clone(), { req, on_text => try { provider_stream_for_activity(settings, req.clone(), on_text, { => tui_activity_tick(ui) })? } })
                     }
                 }
             },

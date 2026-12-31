@@ -54,9 +54,8 @@ priv fn fake_stream(mut provider: FakeProvider, req: ChatRequest, on_text: str -
 /// Scripted offline stream for `--provider fake` (demos and PTY smokes): after a user prompt the
 /// model streams text and calls `run_shell` (approval modal); after the tool result it calls
 /// `ask_user_question` (ask modal); after the answer it closes the turn with a summary.
-pub fn fake_demo_stream(settings: Settings, req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken) -> TurnResult {
+pub fn fake_demo_stream(settings: Settings, req: ChatRequest, on_text: str -> ()) -> TurnResult {
     let _ = settings
-    let _ = cancel
     let n = req.messages.len()
     let last: Option<Message> = if n > 0 { req.messages.get_cloned(n - 1) } else { .None }
     match last {

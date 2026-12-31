@@ -862,10 +862,175 @@ priv fn provider_stream(settings: Settings, move req: ChatRequest, on_text: str 
 pub fn provider_stream_for(settings: Settings, move req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken) -> TurnResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ProviderError } {
     if settings.kind is .Fake {
-        let fake_turn = fake_demo_stream(settings.clone(), req, on_text, cancel)
+        let fake_turn = fake_demo_stream(settings.clone(), req, on_text)
         return fake_turn
     }
     let real_turn = provider_stream(settings, move req, on_text, cancel)?
+    real_turn
+}
+/// True for a resumable idle-timeout slice of an SSE or chunk read: the stream and its parser
+/// stay open, so the caller can tick the UI and poll again.
+pub fn provider_is_idle_timeout(err: http.ClientError) -> bool {
+    err is http.ClientError.Request { kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Idle }, .. }
+}
+
+/// Read a non-2xx response body on an idle-sliced stream: idle slices tick and keep reading; any
+/// other error or 120 s without data ends the read with what was collected.
+priv fn provider_read_error_body(mut stream: http.HttpStream, on_tick: () -> ()) -> str
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let chunks = std.bytes.Bytes.new()
+    let last_ns: u64 = std.sys.Clock.now()
+    loop {
+        let got: Result<Option<Vec<u8>>, http.ClientError> = try { stream.next_chunk()? }
+        match move got {
+            .Ok(c) => {
+                let .Some(bytes) = c else { break }
+                last_ns = std.sys.Clock.now()
+                chunks.push_bytes(bytes)
+            },
+            .Err(err) => {
+                if provider_is_idle_timeout(err) {
+                    if std.sys.Clock.now() - last_ns >= 120_000_000_000 {
+                        break
+                    }
+                    on_tick()
+                    continue
+                }
+                break
+            },
+        }
+    }
+    match try { std.text.from_utf8(std.bytes.Bytes.into_vec(move chunks))? } {
+        .Ok(t) => t,
+        .Err(_) => "".clone(),
+    }
+}
+
+/// One streaming attempt for the TUI's activity-ticked path: like `provider_stream_attempt` but built
+/// on the non-cancel HTTP reads (no `std.tasks.Tasks`), so `on_tick` stays on the calling thread and
+/// may reach the terminal host. A 100 ms idle slice hands control back for a tick; the loop keeps
+/// its own 120 s no-data limit.
+priv fn provider_stream_attempt_activity(settings: Settings, body: str, on_text: str -> (), on_tick: () -> (), mut emitted: bool) -> TurnResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
+    let url = provider_messages_url(settings)
+    let cleartext = url.starts_with("http://")
+    let r0 = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 600_000, idle_ms: 100 })
+        .with_text_body(body)
+    let r1 = hdr(move r0, "content-type", "application/json")?
+    let r2 = hdr(move r1, "accept", "text/event-stream")?
+    let r3 = hdr(move r2, "user-agent", "plasma/0.2.17")?
+    let r = provider_auth_headers(move r3, settings)?
+    let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext }
+    let stream = try { http.HttpStream.open(r, cfg)? } catch {
+        err => fail ProviderError { message: "connection failed: $err", retryable: true },
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    if status < 200 || status >= 300 {
+        let err_body = provider_read_error_body(mut stream, on_tick)
+        let retryable = status == 408 || status == 425 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+        let ra = provider_retry_after_ms(stream.header("retry-after"))
+        fail ProviderError { message: provider_http_error(status, err_body), status, retryable, retry_after_ms: ra }
+    }
+    let acc = stream_acc_new()
+    let parser = http.SseParser.new()
+    let last_ns: u64 = std.sys.Clock.now()
+    loop {
+        let got: Result<Option<http.SseEvent>, http.ClientError> = try { stream.next_sse(mut parser)? }
+        match move got {
+            .Ok(next) => {
+                last_ns = std.sys.Clock.now()
+                let .Some(ev) = next else { break }
+                if settings.kind is .Anthropic {
+                    anthropic_handle_event(mut acc, ev, on_text, mut emitted)?
+                } else if settings.kind is .Responses {
+                    responses_handle_event(mut acc, ev, on_text, mut emitted)?
+                } else {
+                    openai_handle_event(mut acc, ev, on_text, mut emitted)?
+                }
+            },
+            .Err(err) => {
+                let any = emitted || acc.text.len() > 0 || acc.tool_calls.len() > 0
+                if provider_is_idle_timeout(err.clone()) {
+                    if std.sys.Clock.now() - last_ns >= 120_000_000_000 {
+                        fail ProviderError { message: "stream failed: $err", retryable: !any }
+                    }
+                    on_tick()
+                } else {
+                    fail ProviderError { message: "stream failed: $err", retryable: !any }
+                }
+            },
+        }
+    }
+    stream_finish(acc)?
+}
+
+/// Attempts + retries for one activity-ticked request body (no `std.tasks.Tasks`; the backoff uses
+/// `std.time.sleep`).
+priv fn provider_attempt_loop_activity(settings: Settings, req: ChatRequest, on_text: str -> (), on_tick: () -> (), with_tools: bool) -> TurnResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
+    let outgoing = req.clone()
+    if !with_tools {
+        outgoing.tools = []
+    }
+    let body = provider_request_body(settings, move outgoing)
+    let emitted: bool = false
+    loop (attempt: u64 = 1) {
+        let res = try { provider_stream_attempt_activity(settings, body, on_text, on_tick, mut emitted)? }
+        match move res {
+            .Ok(turn) => break turn,
+            .Err(err) => {
+                if err.retryable && attempt < 4 && !emitted {
+                    let wait_ms = if err.retry_after_ms > 0 { err.retry_after_ms } else { provider_backoff_ms(attempt) }
+                    std.time.sleep(std.time.millis(wait_ms.to_i64()))
+                    continue(attempt + 1)
+                }
+                fail err
+            },
+        }
+    }
+}
+
+/// Stream one model turn for the TUI's activity-ticked path: the same retries and fallbacks as
+/// `provider_stream` (retry without tools, Responses API on the reasoning_effort conflict), without
+/// the cancel-token plumbing so it needs no `std.tasks.Tasks` and `on_tick` runs on the calling thread.
+priv fn provider_stream_activity(settings: Settings, move req: ChatRequest, on_text: str -> (), on_tick: () -> ()) -> TurnResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
+    let first = try { provider_attempt_loop_activity(settings.clone(), req.clone(), on_text, on_tick, true)? }
+    match move first {
+        .Ok(turn) => turn,
+        .Err(err) => {
+            if err.status == 400 && err.message.contains("does not support tools") {
+                let retry = try { provider_attempt_loop_activity(settings, req, on_text, on_tick, false)? }
+                match move retry {
+                    .Ok(turn) => turn,
+                    .Err(e2) => fail e2,
+                }
+            } else if err.status == 400 && settings.kind is .OpenAi && !(req.thinking is .Off) && provider_needs_responses(err.message.clone()) {
+                let next = settings.clone()
+                next.kind = .Responses
+                let retry = try { provider_attempt_loop_activity(next, req, on_text, on_tick, true)? }
+                match move retry {
+                    .Ok(turn) => turn,
+                    .Err(e2) => fail e2,
+                }
+            } else {
+                fail err
+            }
+        },
+    }
+}
+
+/// The TUI's model stream: the scripted offline turns for `--provider fake`, else the activity-ticked
+/// HTTP stream (no `std.tasks.Tasks`, so `on_tick` may reach the terminal host).
+pub fn provider_stream_for_activity(settings: Settings, move req: ChatRequest, on_text: str -> (), on_tick: () -> ()) -> TurnResult
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ProviderError } {
+    if settings.kind is .Fake {
+        let fake_turn = fake_demo_stream(settings.clone(), req, on_text)
+        return fake_turn
+    }
+    let real_turn = provider_stream_activity(settings, move req, on_text, on_tick)?
     real_turn
 }
 /// Parse a `/models` response: the ids in `data[].id`.
