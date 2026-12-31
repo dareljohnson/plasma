@@ -7,7 +7,7 @@ priv fn rt_env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
 test "report_build fills title description machine user and timezone with secrets masked" {
     let env = rt_env([("USERNAME", "ada"), ("PROCESSOR_ARCHITECTURE", "AMD64"), ("SHELL", "/bin/bash")])?
     let info = report_build("plasma: HTTP 401: bad key sk-abc1234567890", "C:/proj", env, "America/New_York", "ada@example.com".clone(), "Ada Lovelace".clone())
-    assert info.title.starts_with("[auto] plasma 0.2.2: ")
+    assert info.title.starts_with("[auto] plasma 0.2.3: ")
     assert info.title.contains("HTTP 401")
     assert !info.title.contains("sk-abc1234567890")
     assert info.body.contains("[REDACTED:SECRET]")
@@ -25,7 +25,7 @@ test "report_build fills title description machine user and timezone with secret
 test "report_build handles an empty message and missing identity" {
     let env = rt_env([])?
     let info = report_build("", ".", env, "", "", "")
-    assert info.title == "[auto] plasma 0.2.2: CLI error"
+    assert info.title == "[auto] plasma 0.2.3: CLI error"
     assert info.body.contains("- username: (unknown)")
     assert info.body.contains("- email: (unknown)")
     assert info.body.contains("- (unknown)")
@@ -77,7 +77,7 @@ test "report_submit without a token saves locally and returns a prefilled link w
                 assert url.starts_with("https://github.com/dareljohnson/plasma/issues/new?")
                 assert saved_path.len() > 0
                 let text = fs_read_text_opt(saved_path) ?? ""
-                assert text.contains("# [auto] plasma 0.2.2:")
+                assert text.contains("# [auto] plasma 0.2.3:")
                 assert text.contains("## Error")
                 assert text.contains("HTTP 500: boom")
             },
@@ -150,7 +150,7 @@ test "report_submit with a token posts the issue to the GitHub API" {
                 assert recorded.len() == 1
                 assert recorded[0].contains("POST /repos/dareljohnson/plasma/issues ")
                 assert recorded[0].contains("authorization: Bearer test-token")
-                assert recorded[0].contains("[auto] plasma 0.2.2")
+                assert recorded[0].contains("[auto] plasma 0.2.3")
                 assert recorded[0].contains("ada@example.com")
             },
             _ => assert false,
