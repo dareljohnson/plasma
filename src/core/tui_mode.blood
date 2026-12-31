@@ -66,7 +66,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/config".clone(), args: "".clone(), desc: "open the configuration view (endpoint, model, API key, agent mode)".clone() },
         TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "list endpoints or switch to one".clone() },
         TuiCommand { name: "/mode".clone(), args: "[manual|auto-edits|auto|plan]".clone(), desc: "show or change the agent mode".clone() },
-        TuiCommand { name: "/think".clone(), args: "[off|low|medium|high]".clone(), desc: "reasoning effort for models that support thinking".clone() },
+        TuiCommand { name: "/think".clone(), args: "[off|low|medium|high|max]".clone(), desc: "reasoning effort for models that support thinking".clone() },
         TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "pick a model from the list or set one by name".clone() },
         TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
         TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
@@ -1324,12 +1324,12 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
                         s.lines.push("warning: could not write .plasma/config.toml".clone())
                     }
                 },
-                .None => s.lines.push("unknown thinking mode; use off, low, medium or high".clone()),
+                .None => s.lines.push("unknown thinking mode; use off, low, medium, high or max".clone()),
             }
         }
         let msg: str = "thinking: "
         msg.push(s.thinking.clone())
-        msg.push("  (off, low, medium, high; sent as reasoning effort to models that support thinking)")
+        msg.push("  (off, low, medium, high, max; sent as reasoning effort to models that support thinking)")
         s.lines.push(msg)
         return
     }
@@ -1512,7 +1512,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
                     u.state.thinking = next_thinking.name().clone()
                     let l: str = "thinking: "
                     l.push(next_thinking.name().clone())
-                    l.push("  (off, low, medium, high)".clone())
+                    l.push("  (off, low, medium, high, max)".clone())
                     if !saved {
                         l.push("  (warning: could not write .plasma/config.toml)")
                     }

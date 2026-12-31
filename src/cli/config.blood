@@ -271,7 +271,7 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
     let thinking_s: str = or_opt(cli.thinking, or_opt(config_env_str(env, "PLASMA_THINKING"), or_opt(project.thinking, global.thinking))) ?? "off"
     let thinking: ThinkingMode = match ThinkingMode.parse(thinking_s.trim()) {
         .Some(m) => m,
-        .None => fail ConfigError { message: "unknown thinking mode '$thinking_s'; use off, low, medium or high" },
+        .None => fail ConfigError { message: "unknown thinking mode '$thinking_s'; use off, low, medium, high or max" },
     }
 
     let max_turns: u64 = or_opt(cli.max_turns, or_opt(config_env_u64(env, "PLASMA_MAX_TURNS")?, or_opt(project.max_turns, global.max_turns))) ?? 40

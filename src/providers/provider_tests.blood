@@ -684,7 +684,8 @@ test "thinking modes: parse, names, cycle, effort and budget" {
     assert ThinkingMode.parse("think-hard".clone()) is .Some(.Medium)
     assert ThinkingMode.parse("high".clone()) is .Some(.High)
     assert ThinkingMode.parse("ultrathink".clone()) is .Some(.High)
-    assert ThinkingMode.parse("max".clone()) is .Some(.High)
+    assert ThinkingMode.parse("max".clone()) is .Some(.Max)
+    assert ThinkingMode.parse("xhigh".clone()) is .Some(.Max)
     assert ThinkingMode.parse("extreme".clone()) is .None
     let off: ThinkingMode = .Off
     let low: ThinkingMode = .Low
@@ -695,7 +696,12 @@ test "thinking modes: parse, names, cycle, effort and budget" {
     assert off.cycle() is .Low
     assert low.cycle() is .Medium
     assert medium.cycle() is .High
-    assert high.cycle() is .Off
+    assert high.cycle() is .Max
+    let max: ThinkingMode = .Max
+    assert max.cycle() is .Off
+    assert max.name() == "max"
+    assert max.effort() == "max"
+    assert max.budget() == 32768
     assert high.effort() == "high"
     assert off.effort() == ""
     assert off.budget() == 0
@@ -713,6 +719,10 @@ test "anthropic body sends a thinking budget and raises max_tokens" {
     let body2 = anthropic_request_body(move req2)
     assert body2.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096}")
     assert body2.contains("\"max_tokens\":8192")
+    let req_max = ChatRequest { model: "claude-test", system: "", messages: [Message.User { text: "hi" }], tools: [], max_tokens: 8192, thinking: .Max }
+    let body_max = anthropic_request_body(move req_max)
+    assert body_max.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":32768}")
+    assert body_max.contains("\"max_tokens\":36864")
     let req3 = ChatRequest { model: "claude-test", system: "", messages: [Message.User { text: "hi" }], tools: [], max_tokens: 8192 }
     let body3 = anthropic_request_body(move req3)
     assert !body3.contains("thinking")

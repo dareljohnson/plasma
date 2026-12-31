@@ -24,7 +24,7 @@ pub struct Cli {
     pub output_format: Option<str>,
     @cli.Command(long: "max-turns", value_name: "N", help: "Maximum model turns per prompt")
     pub max_turns: Option<u64>,
-    @cli.Command(long: "thinking", value_name: "LEVEL", help: "Thinking mode for models that support it: off, low, medium or high")
+    @cli.Command(long: "thinking", value_name: "LEVEL", help: "Thinking mode for models that support it: off, low, medium, high or max")
     pub thinking: Option<str>,
     @cli.Command(long: "check", help: "With 'update': only report the current and latest version")
     pub check: bool,
