@@ -640,10 +640,10 @@ test "fake demo stream: streamed text, run_shell call, ask_user_question call an
         let (t1, seen1, t2, asked2, t3, r4): (TurnResult, str, TurnResult, str, TurnResult, Result<TurnResult, ProviderError>) = scope {
             let cancel = std.tasks.scope_token()
             let seen: str = ""
-            let a = fake_demo_stream(settings.clone(), fake_req_with_last(Message.User { text: "hi".clone() }), { t => seen.push(t) }, cancel)
+            let a = fake_demo_stream(settings.clone(), fake_req_with_last(Message.User { text: "hi".clone() }), { t => seen.push(t) })
             let asked: str = ""
-            let b = fake_demo_stream(settings.clone(), fake_req_with_last(Message.Tool { call_id: "c1".clone(), name: "run_shell".clone(), content: "User denied this tool call.".clone(), is_error: true }), { t => asked.push(t) }, cancel)
-            let c = fake_demo_stream(settings.clone(), fake_req_with_last(Message.Tool { call_id: "c2".clone(), name: "ask_user_question".clone(), content: "User answered: Yes".clone(), is_error: false }), { t => seen.push(t) }, cancel)
+            let b = fake_demo_stream(settings.clone(), fake_req_with_last(Message.Tool { call_id: "c1".clone(), name: "run_shell".clone(), content: "User denied this tool call.".clone(), is_error: true }), { t => asked.push(t) })
+            let c = fake_demo_stream(settings.clone(), fake_req_with_last(Message.Tool { call_id: "c2".clone(), name: "ask_user_question".clone(), content: "User answered: Yes".clone(), is_error: false }), { t => seen.push(t) })
             // provider_stream_for routes the fake kind to the scripted turns (no network)
             let d = try { provider_stream_for(settings.clone(), fake_req_with_last(Message.User { text: "again".clone() }), { t => seen.push(t) }, cancel)? }
             (a, seen, b, asked, c, d)
@@ -870,5 +870,83 @@ test "a reasoning_effort conflict without thinking does not fall back to the Res
                 assert e.message.contains("reasoning_effort")
             },
         }
+    }
+}
+
+// ---------------------------------------------------------------- activity ticked stream
+
+test "activity stream: quiet slices call on_tick and the turn still completes" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let replies: Vec<TestReply> = [
+            TestReply { delay_ms: 350, parts: [
+                sse_data("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}"),
+                sse_data("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}"),
+                sse_data("[DONE]"),
+            ] },
+        ]
+        let settings = test_settings("http://127.0.0.1:$port/v1", .OpenAi, .Some("sk-test"), "gpt-test")
+        let seen: str = ""
+        let ticks: u64 = 0
+        let (res, recorded): (Result<TurnResult, ProviderError>, Vec<str>) = scope {
+            let srv = fork { test_serve(listener, replies) }
+            let r = try { provider_stream_activity(settings, test_request("gpt-test"), { t => seen.push(t) }, { => ticks += 1 })? }
+            let rec = std.tasks.Task.join_ok(move srv)
+            (r, rec)
+        }
+        let turn = match move res {
+            .Ok(t) => t,
+            .Err(e) => {
+                assert false
+                let _ = e
+                return
+            },
+        }
+        assert turn.text == "ok"
+        assert seen == "ok"
+        assert ticks >= 2
+        assert recorded.len() == 1
+    }
+}
+
+test "activity stream keeps the Responses fallback for the reasoning_effort conflict" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let conflict_body: str = "{\"error\":{\"message\":\"On this model, function tools conflict with the requested 'reasoning_effort' in Chat Completions. For reasoning across tool turns, check whether /v1/responses\"}}"
+        let replies: Vec<TestReply> = [
+            TestReply { status: 400, content_type: "application/json", chunked: false, parts: [conflict_body] },
+            TestReply { parts: [
+                sse_data("{\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}"),
+                sse_data("{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}"),
+            ] },
+        ]
+        let settings = test_settings("http://127.0.0.1:$port/v1", .OpenAi, .Some("sk-test"), "gpt-test")
+        settings.thinking = .Medium
+        let req = test_request("gpt-test")
+        req.thinking = .Medium
+        let seen: str = ""
+        let (res, recorded): (Result<TurnResult, ProviderError>, Vec<str>) = scope {
+            let srv = fork { test_serve(listener, replies) }
+            let r = try { provider_stream_activity(settings, req, { t => seen.push(t) }, { => () })? }
+            let rec = std.tasks.Task.join_ok(move srv)
+            (r, rec)
+        }
+        let turn = match move res {
+            .Ok(t) => t,
+            .Err(e) => {
+                assert false
+                let _ = e
+                return
+            },
+        }
+        assert turn.text == "Hi"
+        assert seen == "Hi"
+        assert recorded.len() == 2
+        assert recorded[0].contains("POST /v1/chat/completions ")
+        assert recorded[1].contains("POST /v1/responses ")
     }
 }

@@ -836,3 +836,51 @@ test "tui mode cycle updates the status bar label without echoing to the transcr
         assert !app.contains("mode: auto-edits")
     }
 }
+
+test "activity line: spinner frames, elapsed time, tokens and done text" {
+    let state = tui_state_new()
+    assert tui_activity_line(state.clone()) == ""
+    tui_activity_start(mut state, "Thinking".clone(), 1000)
+    assert tui_activity_line(state.clone()) == "✻ Thinking… 0s"
+    tui_activity_advance(mut state, 1240)
+    assert state.activity_frame == 2
+    assert tui_activity_line(state.clone()) == "✶ Thinking… 0s"
+    tui_activity_advance(mut state, 13_000)
+    assert state.activity_frame == 0
+    assert tui_activity_line(state.clone()) == "✻ Thinking… 12s"
+    state.activity_tokens = 1234
+    assert tui_activity_line(state.clone()) == "✻ Thinking… 12s · 1.2k tokens"
+    assert tui_format_tokens(950) == "950"
+    assert tui_format_tokens(1000) == "1k"
+    assert tui_format_tokens(1234) == "1.2k"
+    assert tui_format_tokens(12_300) == "12.3k"
+    assert tui_format_tokens(1_250_000) == "1.2M"
+    tui_activity_finish(mut state, "done".clone(), 13_400)
+    assert state.activity_verb == ""
+    assert state.activity_done == "done in 12s"
+    assert tui_activity_line(state.clone()) == "✻ done in 12s"
+    let state2 = tui_state_new()
+    tui_activity_start(mut state2, "Thinking".clone(), 0)
+    tui_activity_finish(mut state2, "error".clone(), 2000)
+    assert state2.activity_done == "error after 2s"
+}
+
+test "activity follows turn events: verbs, tokens and the drawn line" {
+    let state = tui_state_new()
+    tui_activity_start(mut state, "Thinking".clone(), 0)
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "hello".clone() })
+    assert state.activity_verb == "Writing"
+    tui_apply_event(mut state, AgentEvent.Usage { turn: Usage { input_tokens: 10, output_tokens: 40 }, total: Usage { input_tokens: 10, output_tokens: 40 } })
+    assert state.activity_tokens == 40
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t1".clone(), name: "read_file".clone(), arguments: "{}".clone() } })
+    assert state.activity_verb == "Running read_file"
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t1".clone(), name: "read_file".clone(), arguments: "{}".clone() }, content: "ok".clone(), is_error: false })
+    assert state.activity_verb == "Thinking"
+    tui_activity_advance(mut state, 5000)
+    let app = tui.TestApp.new<TuiMsg>(90, 30)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.contains("Thinking… 5s · 40 tokens")
+    tui_activity_finish(mut state, "done".clone(), 6000)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.contains("done in 6s")
+}
