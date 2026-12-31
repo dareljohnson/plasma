@@ -34,6 +34,7 @@ pub enum ThinkingMode {
     Low
     Medium
     High
+    Max
 }
 
 pub fn ThinkingMode.name(m: ThinkingMode) -> str {
@@ -42,10 +43,11 @@ pub fn ThinkingMode.name(m: ThinkingMode) -> str {
         .Low => "low",
         .Medium => "medium",
         .High => "high",
+        .Max => "max",
     }
 }
 
-/// Accepted names: off/none/disabled, low/think, medium/think-hard, high/ultrathink/max.
+/// Accepted names: off/none/disabled, low/think, medium/think-hard, high/ultrathink, max/xhigh.
 pub fn ThinkingMode.parse(s: str) -> Option<ThinkingMode> {
     if s == "off" || s == "none" || s == "disabled" {
         .Some(.Off)
@@ -53,20 +55,23 @@ pub fn ThinkingMode.parse(s: str) -> Option<ThinkingMode> {
         .Some(.Low)
     } else if s == "medium" || s == "think-hard" || s == "think_hard" {
         .Some(.Medium)
-    } else if s == "high" || s == "ultrathink" || s == "max" {
+    } else if s == "high" || s == "ultrathink" {
         .Some(.High)
+    } else if s == "max" || s == "xhigh" {
+        .Some(.Max)
     } else {
         .None
     }
 }
 
-/// Next mode in the cycle used by the configuration view: off -> low -> medium -> high -> off.
+/// Next mode in the cycle used by the configuration view: off -> low -> medium -> high -> max -> off.
 pub fn ThinkingMode.cycle(m: ThinkingMode) -> ThinkingMode {
     match m {
         .Off => .Low,
         .Low => .Medium,
         .Medium => .High,
-        .High => .Off,
+        .High => .Max,
+        .Max => .Off,
     }
 }
 
@@ -77,6 +82,7 @@ pub fn ThinkingMode.effort(m: ThinkingMode) -> str {
         .Low => "low",
         .Medium => "medium",
         .High => "high",
+        .Max => "max",
     }
 }
 
@@ -87,6 +93,7 @@ pub fn ThinkingMode.budget(m: ThinkingMode) -> u64 {
         .Low => 1024,
         .Medium => 4096,
         .High => 16384,
+        .Max => 32768,
     }
 }
 pub fn ProviderKind.name(k: ProviderKind) -> str {
