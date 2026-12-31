@@ -184,3 +184,47 @@ test "mcp servers parse from [[mcp]], project overrides global, empty manager is
         assert out2.content.contains("unknown tool")
     }
 }
+
+test "mcp initialize params are valid JSON with the clientInfo version" {
+    let sent: Vec<str> = []
+    let responses: Vec<str> = ["{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"]
+    let pos: u64 = 0
+    let hs = mcp_handshake({ line => try {
+        sent.push(line.clone())
+        let out: str = ""
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":") {
+            if pos >= responses.len() {
+                fail McpError { message: "script exhausted" }
+            }
+            out = responses[pos].clone()
+            pos += 1
+        }
+        out
+    } })
+    assert hs.is_ok()
+    assert sent.len() == 2
+    assert sent[0].contains("\"clientInfo\":{\"name\":\"plasma\",\"version\":\"")
+    let parsed: Result<bool, std.json.Bad> = try {
+        let c = std.json.Cursor.new(sent[0].clone())
+        let p = c.opt_field("params")?
+        match p {
+            .Some(pc) => {
+                let ci = pc.opt_field("clientInfo")?
+                match ci {
+                    .Some(cic) => {
+                        let nm = cic.str_or("name", "")?
+                        let v = cic.str_or("version", "")?
+                        nm == "plasma" && v.len() > 0
+                    },
+                    .None => false,
+                }
+            },
+            .None => false,
+        }
+    }
+    let .Ok(valid) = parsed else {
+        assert false
+        return
+    }
+    assert valid
+}
