@@ -77,6 +77,9 @@ test "print mode streams text to stdout, tool status to stderr and persists the 
         let err = r.stderr.clone()
         assert out.contains("Reading.Done.")
         assert err.contains("read_file")
+        // #146: the stderr activity log uses the Claude-Code style heading and result preview
+        assert err.contains("● Read(a.txt)\n")
+        assert err.contains("ok read_file · ")
         let sess = pr_session_text(rt)
         assert sess.contains("\"role\":\"user\"")
         assert sess.contains("\"role\":\"assistant\"")
@@ -143,5 +146,47 @@ test "print mode reports provider errors with exit 1 and cancellation with exit 
         let rt2 = fake_runtime(ws, .Yolo)
         let r2 = print_execute(mut rt2, "hi", { _req, _on_text => Result.Err(ProviderError { message: "request cancelled", retryable: false }) }, .Text)
         assert r2.code == 130
+    }
+}
+
+test "print mode logs shell activity as ● description, L $ command and ok with a preview (#146)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_print")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Yolo)
+        let args = "{\"command\":\"echo hi\",\"description\":\"Say hi\"}"
+        let fake = fake_provider([
+            fake_tool_turn("Running.", [ToolCall { id: "t1", name: "run_shell", arguments: args.clone() }]),
+            fake_text_turn("Done."),
+        ])
+        let r = print_execute(mut rt, "say hi", { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, .Text)
+        assert r.code == 0
+        assert r.stdout.contains("Running.Done.")
+        let err = r.stderr.clone()
+        assert err.contains("● Say hi\n")
+        assert err.contains("  L $ echo hi\n")
+        assert err.contains("ok run_shell · ")
+        assert err.contains("[exit 0]")
+    }
+}
+
+test "print mode logs a shell call without a description as ● Bash(command) plus the command line (#146)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_print")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Yolo)
+        let args = "{\"command\":\"echo plain\"}"
+        let fake = fake_provider([
+            fake_tool_turn("", [ToolCall { id: "t1", name: "run_shell", arguments: args.clone() }]),
+            fake_text_turn("Done."),
+        ])
+        let r = print_execute(mut rt, "plain", { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, .Text)
+        assert r.code == 0
+        let err = r.stderr.clone()
+        assert err.contains("● Bash(echo plain)\n")
+        assert err.contains("  L $ echo plain\n")
+        assert err.contains("ok run_shell · ")
     }
 }

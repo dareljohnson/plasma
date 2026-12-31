@@ -428,8 +428,19 @@ pub fn tui_tool_main_arg(name: str, args: str) -> str {
 
 /// Claude-Code-style tool heading: `● Update(path)`, `● Write(path)`, `● Bash(command)`,
 /// `● Read(path)`, `● Grep(pattern)`, `● Glob(pattern)`, `● Fetch(url)`, else `● name(arg)`.
+/// A `run_shell` call that carries a `description` shows it as the heading (`● List the
+/// project files`); the command is then printed on the `  L $ command` line below it (see
+/// `tui_tool_command_lines`).
 pub fn tui_tool_heading(call: ToolCall) -> str {
     let name = call.name.clone()
+    if name == "run_shell" {
+        let desc = tui_tool_arg(call.arguments.clone(), "description")
+        if desc.len() > 0 {
+            let out: str = "● "
+            out.push(tui_truncate_one_line(desc, 80))
+            return out
+        }
+    }
     let label: str = if name == "edit_file" {
         "Update".clone()
     } else if name == "write_file" {
@@ -454,6 +465,33 @@ pub fn tui_tool_heading(call: ToolCall) -> str {
         out.push("(")
         out.push(tui_truncate_one_line(main, 80))
         out.push(")")
+    }
+    out
+}
+
+/// Activity lines a tool call prints under its `●` heading (#146): for `run_shell` the command
+/// as `  L $ command`, wrapped at the code width with continuation rows aligned under the
+/// command text (`  L   …`). Empty for the other tools.
+pub fn tui_tool_command_lines(call: ToolCall) -> Vec<str> {
+    let out: Vec<str> = []
+    if call.name != "run_shell" {
+        return out
+    }
+    let command = tui_tool_arg(call.arguments.clone(), "command")
+    if command.len() == 0 {
+        return out
+    }
+    let chunks = tui_wrap_code(command.clone(), tui_code_width())
+    for k in 0..chunks.len() {
+        if k == 0 {
+            let l: str = "  L $ ".clone()
+            l.push(chunks[k].clone())
+            out.push(l)
+        } else {
+            let l: str = "  L   ".clone()
+            l.push(chunks[k].clone())
+            out.push(l)
+        }
     }
     out
 }
@@ -893,6 +931,10 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
             s.thinking_open = false
             let l: str = tui_tool_heading(call.clone())
             s.lines.push(l)
+            // run_shell prints its command as `  L $ command` under the heading (#146)
+            for extra in tui_tool_command_lines(call.clone()) {
+                s.lines.push(extra.clone())
+            }
             s.turn_tools.push(call.name.clone())
             let v: str = "Running "
             v.push(call.name.clone())

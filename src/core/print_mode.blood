@@ -66,15 +66,26 @@ priv fn print_execute(
                         }
                     },
                     .ToolStarted { call } => {
-                        let line: str = "> "
-                        line.push(call.name)
+                        // Claude-Code-style activity log (#146): the ● heading and, for
+                        // run_shell, the command as `  L $ command` wrapped under it.
+                        let line: str = tui_tool_heading(call.clone())
                         line.push("\n")
                         err.push(line)
+                        for extra in tui_tool_command_lines(call.clone()) {
+                            let l: str = extra.clone()
+                            l.push("\n")
+                            err.push(l)
+                        }
                     },
-                    .ToolFinished { call, is_error, .. } => {
+                    .ToolFinished { call, content, is_error } => {
                         calls.push(call.name.clone())
-                        let line: str = if is_error { "x " } else { "ok " }
-                        line.push(call.name)
+                        let line: str = if is_error { "x ".clone() } else { "ok ".clone() }
+                        line.push(call.name.clone())
+                        let prev = tui_tool_result_preview(call.clone(), content.clone(), is_error)
+                        if prev.len() > 0 {
+                            line.push(" · ")
+                            line.push(prev)
+                        }
                         line.push("\n")
                         err.push(line)
                     },
