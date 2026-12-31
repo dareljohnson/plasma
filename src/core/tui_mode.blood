@@ -21,6 +21,8 @@ pub enum TuiStep {
     SetKey { value: str }
     /// Configuration view: cycle the thinking mode (off -> low -> medium -> high -> off).
     CycleThinking
+    /// Ctrl+V: attach a clipboard image, else insert clipboard text into the prompt.
+    PasteClipboard
 }
 
 /// Apply the next agent mode (Shift+Tab, the configuration view's Agent mode row): the status bar
@@ -78,6 +80,8 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/think".clone(), args: "[off|low|medium|high|max]".clone(), desc: "reasoning effort for models that support thinking".clone() },
         TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "pick a model from the list or set one by name".clone() },
         TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
+        TuiCommand { name: "/paste-image".clone(), args: "".clone(), desc: "attach an image from the clipboard to the next prompt".clone() },
+        TuiCommand { name: "/copy-image".clone(), args: "[n]".clone(), desc: "copy an attached image back to the clipboard".clone() },
         TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
@@ -182,6 +186,7 @@ pub struct TuiState {
     pub settings_edit: u8
     pub settings_buf: str
     pub thinking: str
+    pub images: Vec<str>
     pub models: Vec<str>
     pub models_index: u64
     pub models_note: str
@@ -243,6 +248,7 @@ pub fn tui_state_new() -> TuiState {
         settings_edit: 0,
         settings_buf: "",
         thinking: "off".clone(),
+        images: [],
         models: [],
         models_index: 0,
         models_note: "",
@@ -647,6 +653,9 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         if code == 'c' || code == 'C' || code == 3 {
             return .Quit
         }
+        if code == 'v' || code == 'V' || code == 22 {
+            return .PasteClipboard
+        }
         return .Idle
     }
     if s.modal == 3 {
@@ -855,6 +864,79 @@ priv fn tui_wait_events(mut u: TuiUi) -> Option<Vec<terminal.Event>>
 }
 
 /// One poll step: paint, wait, and apply the keys that arrived.
+/// Parse a small decimal number for `/copy-image [n]`; `.None` on anything else.
+priv fn tui_parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0 {
+        return .None
+    }
+    let out: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        out = out * 10 + (b - 48).to_u64()
+    }
+    .Some(out)
+}
+
+/// Path for the next attached image: `<project_dir>/paste/image-<n>.png`, the first free number.
+priv fn tui_next_image_path(project_dir: str) -> str needs { std.sys.Fs } {
+    let dir = join_path(project_dir.clone(), "paste".clone())
+    let n: u64 = 1
+    loop {
+        let name: str = "image-"
+        std.text.push_u64(mut name, n)
+        name.push(".png")
+        let path = join_path(dir, name)
+        if !(std.sys.Fs.exists(path.clone()) ?? false) {
+            return path
+        }
+        n += 1
+    }
+}
+
+/// Save the clipboard image into `<project_dir>/paste/`, attach it to the next prompt and echo its
+/// `[image #n] <path>` label. False when the clipboard has no image.
+priv fn tui_attach_clipboard_image(mut s: TuiState, mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = join_path(rt.settings.project_dir.clone(), "paste".clone())
+    match try { std.sys.Fs.make_dir_all(dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let dest = tui_next_image_path(rt.settings.project_dir.clone())
+    if !clipboard_save_image_png(dest.clone()) {
+        return false
+    }
+    let bytes: Vec<u8> = match try { std.sys.Fs.read(dest.clone())? } {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    let part = ImagePart { media_type: "image/png".clone(), data_b64: std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard) }
+    rt.pending_images.push(part)
+    s.images.push(dest.clone())
+    let label: str = "[image #"
+    std.text.push_u64(mut label, s.images.len())
+    label.push("] ")
+    label.push(dest.clone())
+    s.lines.push(label)
+    true
+}
+
+/// Ctrl+V: attach a clipboard image when there is one, else insert clipboard text into the prompt.
+priv fn tui_clipboard_paste(mut s: TuiState, mut rt: Runtime) needs { std.sys.Fs, std.sys.Process } {
+    if s.modal != 0 {
+        return
+    }
+    if tui_attach_clipboard_image(mut s, mut rt) {
+        return
+    }
+    match clipboard_read_text() {
+        .Some(t) => tui_apply_paste(mut s, t),
+        .None => (),
+    }
+}
 /// Longest text accepted from one paste into the prompt (bytes; cut on a character boundary).
 pub fn tui_paste_max() -> u64 {
     4096
@@ -925,6 +1007,7 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .SetModel { value } => return .Some(.SetModel { value }),
             .SetKey { value } => return .Some(.SetKey { value }),
             .CycleThinking => return .Some(.CycleThinking),
+            .PasteClipboard => return .Some(.PasteClipboard),
         }
     }
     .Some(.Idle)
@@ -1566,6 +1649,48 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         }
         return
     }
+    if cmd == "/paste-image" {
+        if !tui_attach_clipboard_image(mut s, mut rt) {
+            s.lines.push("no image in the clipboard".clone())
+        }
+        return
+    }
+    if cmd == "/copy-image" {
+        if s.images.len() == 0 {
+            s.lines.push("no images attached in this session".clone())
+            return
+        }
+        let want: u64 = s.images.len()
+        if parts.len() >= 2 {
+            match tui_parse_u64(parts[1].clone()) {
+                .Some(v) => want = v,
+                .None => {
+                    s.lines.push("usage: /copy-image [n]".clone())
+                    return
+                },
+            }
+        }
+        if want < 1 || want > s.images.len() {
+            let m: str = "no image #"
+            std.text.push_u64(mut m, want)
+            m.push(" in this session (have ")
+            std.text.push_u64(mut m, s.images.len())
+            m.push(")")
+            s.lines.push(m)
+            return
+        }
+        let path = s.images[want - 1].clone()
+        if clipboard_copy_image_png(path.clone()) {
+            let m: str = "copied image #"
+            std.text.push_u64(mut m, want)
+            m.push(" to the clipboard: ")
+            m.push(path.clone())
+            s.lines.push(m)
+        } else {
+            s.lines.push("could not copy the image to the clipboard".clone())
+        }
+        return
+    }
     if cmd == "/clear" {
         // Start a new session: empty conversation, a new session file, and a fresh screen
         // (banner + hints only, none of the previous session's output).
@@ -1813,6 +1938,9 @@ pub fn tui_run(mut rt: Runtime) -> u8
                     }
                 } })
             },
+            .Some(.PasteClipboard) => {
+                std.sync.Shared.with_mutex(ui, { mut u => tui_clipboard_paste(mut u.state, mut rt) })
+            },
             .Some(.Submit { text }) => {
                 if text.starts_with("/") {
                     std.sync.Shared.with_mutex(ui, { mut u => {
@@ -1825,8 +1953,19 @@ pub fn tui_run(mut rt: Runtime) -> u8
                 } else {
                     let blocked = std.sync.Shared.with_mutex(ui, { mut u => tui_guard_model(mut u.state, rt.model.clone()) })
                     if !blocked {
+                        let attached = rt.pending_images.len()
                         std.sync.Shared.with_mutex(ui, { mut u => {
-                            let l: str = "you> "
+                            let l: str = ""
+                            if attached > 0 {
+                                l.push("[")
+                                std.text.push_u64(mut l, attached)
+                                l.push(" image")
+                                if attached > 1 {
+                                    l.push("s")
+                                }
+                                l.push("] ")
+                            }
+                            l.push("you> ")
                             l.push(text.clone())
                             u.state.lines.push(l)
                         } })

@@ -13,6 +13,8 @@ pub struct Runtime {
     pub model: str
     pub turn_seq: u64
     pub mcp: McpManager
+    /// Images attached to the next user prompt (set by the TUI's /paste-image); cleared when the turn starts.
+    pub pending_images: Vec<ImagePart> = []
 }
 
 /// Build a runtime: resolve the model, system prompt, tools, gate, checkpoints and session
@@ -113,6 +115,7 @@ priv fn runtime_run_with(
         max_tokens: 8192,
         max_turns: rt.settings.max_turns,
         thinking: rt.settings.thinking,
+        user_images: std.mem.take(mut rt.pending_images),
     }
     rt.turn_seq += 1
     let turn = rt.turn_seq

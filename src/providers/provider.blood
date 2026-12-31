@@ -69,8 +69,16 @@ priv fn anthropic_request_body(move req: ChatRequest) -> str {
         }
         first = false
         match m {
-            .User { text } => {
-                out.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+            .User { text, images } => {
+                out.push("{\"role\":\"user\",\"content\":[")
+                for img in images {
+                    out.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                    out.push(json_quote(img.media_type.clone()))
+                    out.push(",\"data\":")
+                    out.push(json_quote(img.data_b64.clone()))
+                    out.push("}},")
+                }
+                out.push("{\"type\":\"text\",\"text\":")
                 out.push(json_quote(text))
                 out.push("}]}")
             },
@@ -179,9 +187,23 @@ priv fn openai_request_body(move req: ChatRequest) -> str {
         }
         first = false
         match m {
-            .User { text } => {
+            .User { text, images } => {
                 out.push("{\"role\":\"user\",\"content\":")
-                out.push(json_quote(text))
+                if images.len() == 0 {
+                    out.push(json_quote(text))
+                } else {
+                    out.push("[{\"type\":\"text\",\"text\":")
+                    out.push(json_quote(text))
+                    out.push("}")
+                    for img in images {
+                        out.push(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:")
+                        out.push(img.media_type.clone())
+                        out.push(";base64,")
+                        out.push(img.data_b64.clone())
+                        out.push("\"}}")
+                    }
+                    out.push("]")
+                }
                 out.push("}")
             },
             .Assistant { text, tool_calls, .. } => {
@@ -260,14 +282,28 @@ priv fn responses_request_body(move req: ChatRequest) -> str {
     let first = true
     for m in move messages {
         match m {
-            .User { text } => {
+            .User { text, images } => {
                 if !first {
                     out.push(",")
                 }
                 first = false
-                out.push("{\"role\":\"user\",\"content\":")
-                out.push(json_quote(text))
-                out.push("}")
+                if images.len() == 0 {
+                    out.push("{\"role\":\"user\",\"content\":")
+                    out.push(json_quote(text))
+                    out.push("}")
+                } else {
+                    out.push("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":")
+                    out.push(json_quote(text))
+                    out.push("}")
+                    for img in images {
+                        out.push(",{\"type\":\"input_image\",\"image_url\":\"data:")
+                        out.push(img.media_type.clone())
+                        out.push(";base64,")
+                        out.push(img.data_b64.clone())
+                        out.push("\"}")
+                    }
+                    out.push("]}")
+                }
             },
             .Assistant { text, tool_calls, .. } => {
                 if text.len() > 0 {
@@ -827,8 +863,8 @@ pub fn provider_needs_responses(message: str) -> bool {
 
 /// Stream one model turn: retries retryable failures (up to 4 attempts) before any text was emitted,
 /// retries once without tools when an OpenAI-compatible server answers HTTP 400 "does not support tools",
-/// and retries through the Responses API when thinking is on and Chat Completions rejects
-/// `reasoning_effort` alongside function tools (the endpoint's error points at /v1/responses).
+/// and retries through the Responses API when Chat Completions rejects
+/// `reasoning_effort` (requested or the model's default) alongside function tools (the endpoint points at /v1/responses).
 priv fn provider_stream(settings: Settings, move req: ChatRequest, on_text: str -> (), cancel: std.tasks.CancelToken) -> TurnResult
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ProviderError } {
     let first = try { provider_attempt_loop(settings.clone(), req.clone(), on_text, cancel, true)? }
@@ -841,7 +877,7 @@ priv fn provider_stream(settings: Settings, move req: ChatRequest, on_text: str 
                     .Ok(turn) => turn,
                     .Err(e2) => fail e2,
                 }
-            } else if err.status == 400 && settings.kind is .OpenAi && !(req.thinking is .Off) && provider_needs_responses(err.message.clone()) {
+            } else if err.status == 400 && settings.kind is .OpenAi && provider_needs_responses(err.message.clone()) {
                 // Chat Completions on this model does not allow reasoning_effort with function tools; the
                 // Responses API supports reasoning across tool turns.
                 let next = settings.clone()
@@ -1007,7 +1043,7 @@ priv fn provider_stream_activity(settings: Settings, move req: ChatRequest, on_t
                     .Ok(turn) => turn,
                     .Err(e2) => fail e2,
                 }
-            } else if err.status == 400 && settings.kind is .OpenAi && !(req.thinking is .Off) && provider_needs_responses(err.message.clone()) {
+            } else if err.status == 400 && settings.kind is .OpenAi && provider_needs_responses(err.message.clone()) {
                 let next = settings.clone()
                 next.kind = .Responses
                 let retry = try { provider_attempt_loop_activity(next, req, on_text, on_tick, true)? }
