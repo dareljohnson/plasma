@@ -290,37 +290,98 @@ priv fn update_sha256_hex(path: str) -> Option<str> needs { std.sys.Process } {
     .None
 }
 
-/// Download `url` to `dest`; `.None` on success, or the error message.
+/// Resolve a redirect `Location` against the URL that answered: absolute https (or http when the
+/// request was cleartext) and root-relative paths are accepted; downgrades and other schemes are not.
+pub fn update_redirect_target(current: str, location: str) -> Option<str> {
+    let loc: str = location.trim().clone()
+    if loc.len() == 0 {
+        return .None
+    }
+    let cur_http = current.starts_with("http://")
+    if loc.starts_with("https://") {
+        return .Some(loc.clone())
+    }
+    if loc.starts_with("http://") {
+        if cur_http {
+            return .Some(loc.clone())
+        }
+        return .None
+    }
+    if loc.starts_with("/") {
+        let scheme_len: u64 = if cur_http {
+            7
+        } else if current.starts_with("https://") {
+            8
+        } else {
+            return .None
+        }
+        if current.len() <= scheme_len {
+            return .None
+        }
+        let rest: view str = current[scheme_len..current.len()]
+        let slash = rest.find("/") ?? rest.len()
+        let origin_end = scheme_len + slash
+        let out: str = current[0..origin_end].clone()
+        out.push(loc)
+        return .Some(out)
+    }
+    .None
+}
+
+/// Download `url` to `dest`; `.None` on success, or the error message. Follows up to 5 redirects
+/// (GitHub release assets answer 302 with a `Location` on the release-assets host).
 priv fn update_download(url: str, dest: str) -> Option<str>
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
-    let cleartext = url.starts_with("http://")
-    let req0 = http.ClientRequest.get(url.clone())
-        .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 30_000 })
-    let req = match try { req0.with_header("user-agent", "plasma/0.2.14")? } {
-        .Ok(r) => r,
-        .Err(_) => return .Some("could not build the download request"),
-    }
-    let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext, max_body_bytes: .Some(67_108_864) }
-    let resp = match try { http.HttpStream.open(req, cfg)? } {
-        .Ok(r) => r,
-        .Err(_) => return .Some("could not reach $url"),
-    }
-    defer http.HttpStream.close(move resp)
-    if resp.status() != 200 {
-        return .Some(provider_http_error(resp.status(), ""))
-    }
-    let data = std.bytes.Bytes.new()
+    let current: str = url.clone()
+    let hops: u64 = 0
     loop {
-        let chunk = match try { resp.next_chunk()? } {
-            .Ok(c) => c,
-            .Err(_) => return .Some("download interrupted"),
+        let cleartext = current.starts_with("http://")
+        if !cleartext && !current.starts_with("https://") {
+            return .Some("download failed: unsupported URL")
         }
-        let .Some(bytes) = chunk else { break }
-        data.push_bytes(bytes)
-    }
-    match try { std.sys.Fs.write(dest, std.bytes.Bytes.into_vec(move data))? } {
-        .Ok(_) => .None,
-        .Err(_) => .Some("could not save the download to $dest"),
+        let req0 = http.ClientRequest.get(current.clone())
+            .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 30_000 })
+        let req = match try { req0.with_header("user-agent", "plasma/0.2.14")? } {
+            .Ok(r) => r,
+            .Err(_) => return .Some("could not build the download request"),
+        }
+        let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext, max_body_bytes: .Some(67_108_864) }
+        let resp = match try { http.HttpStream.open(req, cfg)? } {
+            .Ok(r) => r,
+            .Err(_) => return .Some("could not reach $current"),
+        }
+        let status = resp.status()
+        if status != 200 {
+            let redirected = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+            let location: Option<str> = if redirected { resp.header("location") } else { .None }
+            http.HttpStream.close(move resp)
+            let .Some(raw_loc) = location else {
+                return .Some(provider_http_error(status, ""))
+            }
+            if hops >= 5 {
+                return .Some("download failed: too many redirects")
+            }
+            let .Some(next) = update_redirect_target(current.clone(), raw_loc.clone()) else {
+                return .Some("download failed: invalid redirect location")
+            }
+            current = next
+            hops += 1
+            continue
+        }
+        defer http.HttpStream.close(move resp)
+        let data = std.bytes.Bytes.new()
+        loop {
+            let chunk = match try { resp.next_chunk()? } {
+                .Ok(c) => c,
+                .Err(_) => return .Some("download interrupted"),
+            }
+            let .Some(bytes) = chunk else { break }
+            data.push_bytes(bytes)
+        }
+        match try { std.sys.Fs.write(dest, std.bytes.Bytes.into_vec(move data))? } {
+            .Ok(_) => return .None,
+            .Err(_) => return .Some("could not save the download to $dest"),
+        }
     }
 }
 
