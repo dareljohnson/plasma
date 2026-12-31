@@ -59,7 +59,9 @@ priv fn runtime_new_with(settings: Settings, lenient: bool) -> Runtime
     for spec in mcp_manager_specs(mcp) {
         tools.push(spec.clone())
     }
-    let gate = permission_gate(settings.permission_mode)
+    // The session allowlist starts with the "always allow" choices remembered in the global
+    // profile (~/.config/plasma or %APPDATA%\plasma permissions.txt) from earlier sessions.
+    let gate = permission_gate_global(settings.permission_mode, settings.global_dir.clone())
     let checkpoints = checkpoint_store(settings.project_dir.clone())
     let state = agent_state_new()
     let session_id: str = ""
@@ -134,6 +136,7 @@ priv fn runtime_run_with(
     let workspace = rt.workspace.clone()
     let gate = rt.gate.clone()
     let gate_for_sub = rt.gate.clone()
+    let global_dir = rt.settings.global_dir.clone()
     let model_name = rt.model.clone()
     let sub_usage = usage_zero()
     // Move the MCP manager beside the closures so tool calls can reach the servers.
@@ -153,6 +156,8 @@ priv fn runtime_run_with(
                         let decision = approve(req)
                         if decision is .AllowSession {
                             permission_remember(mut gate, call.clone())
+                            // "Always allow" is remembered across sessions in the global profile.
+                            let _ = permission_allowed_add(global_dir.clone(), permission_key(call.clone()))
                         }
                         decision
                     },
