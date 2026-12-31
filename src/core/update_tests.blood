@@ -104,6 +104,7 @@ test "installed-copy detection skips dev builds" {
 priv struct UpReply {
     pub status: u16 = 200,
     pub body: str = "",
+    pub location: str = "",
 }
 
 priv fn up_serve(listener: std.os.Fd, replies: Vec<UpReply>) -> Vec<str> needs { std.sys.Net } {
@@ -131,7 +132,13 @@ priv fn up_serve(listener: std.os.Fd, replies: Vec<UpReply>) -> Vec<str> needs {
         let r = replies[i].clone()
         let head: str = "HTTP/1.1 "
         std.text.push_u64(mut head, r.status.to_u64())
-        head.push(" X\r\ncontent-type: application/json\r\ncontent-length: ")
+        head.push(" X\r\n")
+        if r.location.len() > 0 {
+            head.push("location: ")
+            head.push(r.location.clone())
+            head.push("\r\n")
+        }
+        head.push("content-type: application/json\r\ncontent-length: ")
         std.text.push_u64(mut head, r.body.len())
         head.push("\r\nconnection: close\r\n\r\n")
         let _ = try { std.sys.Net.send(conn, head)? }
@@ -171,5 +178,103 @@ test "update --check reports up to date and update available" {
         }
         assert code_new == 10
         assert code_same == 0
+    }
+}
+
+test "redirect targets: absolute, root-relative, downgrade refused" {
+    let https = "https://github.com/dareljohnson/plasma/releases/download/v1/a.zip"
+    match update_redirect_target(https.clone(), "https://release-assets.githubusercontent.com/x".clone()) {
+        .Some(t) => assert t == "https://release-assets.githubusercontent.com/x",
+        .None => assert false,
+    }
+    assert update_redirect_target(https.clone(), "http://insecure.example/x".clone()) is .None
+    match update_redirect_target("http://127.0.0.1:9/a".clone(), "http://127.0.0.1:9/b".clone()) {
+        .Some(t) => assert t == "http://127.0.0.1:9/b",
+        .None => assert false,
+    }
+    match update_redirect_target(https.clone(), "/next/path".clone()) {
+        .Some(t) => assert t == "https://github.com/next/path",
+        .None => assert false,
+    }
+    match update_redirect_target("http://127.0.0.1:8080/a".clone(), "/b".clone()) {
+        .Some(t) => assert t == "http://127.0.0.1:8080/b",
+        .None => assert false,
+    }
+    assert update_redirect_target(https.clone(), "".clone()) is .None
+    assert update_redirect_target(https.clone(), "ftp://x/y".clone()) is .None
+    assert update_redirect_target("file:///c:/x".clone(), "/y".clone()) is .None
+}
+
+test "update download follows a 302 redirect to the asset and writes it" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:$port"
+        let asset_body: str = "zip-bytes-here"
+        let replies: Vec<UpReply> = [
+            UpReply { status: 302, location: "$base/objects/asset.bin".clone() },
+            UpReply { status: 200, body: asset_body.clone() },
+        ]
+        let t = std.r#test.TempDir.with_prefix("plasma_upd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dest = join_path(std.r#test.TempDir.path(t), "asset.bin".clone())
+        let (err, recorded): (Option<str>, Vec<str>) = scope {
+            let srv = fork { up_serve(listener, replies) }
+            let e = update_download("$base/asset.bin".clone(), dest.clone())
+            let rec = std.tasks.Task.join_ok(move srv)
+            (e, rec)
+        }
+        assert err is .None
+        assert recorded.len() == 2
+        assert recorded[0].starts_with("GET /asset.bin ")
+        assert recorded[1].starts_with("GET /objects/asset.bin ")
+        assert (fs_read_text_opt(dest.clone()) ?? "") == asset_body
+    }
+}
+
+test "update download stops after five redirects and reports plain HTTP errors" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:$port"
+        let loop_replies: Vec<UpReply> = [
+            UpReply { status: 302, location: "$base/loop".clone() },
+            UpReply { status: 302, location: "$base/loop".clone() },
+            UpReply { status: 302, location: "$base/loop".clone() },
+            UpReply { status: 302, location: "$base/loop".clone() },
+            UpReply { status: 302, location: "$base/loop".clone() },
+            UpReply { status: 302, location: "$base/loop".clone() },
+        ]
+        let t = std.r#test.TempDir.with_prefix("plasma_upd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dest = join_path(std.r#test.TempDir.path(t), "loop.bin".clone())
+        let (err, recorded): (Option<str>, Vec<str>) = scope {
+            let srv = fork { up_serve(listener, loop_replies) }
+            let e = update_download("$base/loop".clone(), dest.clone())
+            let rec = std.tasks.Task.join_ok(move srv)
+            (e, rec)
+        }
+        assert recorded.len() == 6
+        match err {
+            .Some(m) => assert m.contains("too many redirects"),
+            .None => assert false,
+        }
+        let listener2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener2)
+        let port2: u16 = std.sys.Net.local_port(listener2)?
+        let base2: str = "http://127.0.0.1:$port2"
+        let plain: Vec<UpReply> = [UpReply { status: 404, body: "nope".clone() }]
+        let (err2, _rec2): (Option<str>, Vec<str>) = scope {
+            let srv2 = fork { up_serve(listener2, plain) }
+            let e2 = update_download("$base2/missing".clone(), dest.clone())
+            let rec2 = std.tasks.Task.join_ok(move srv2)
+            (e2, rec2)
+        }
+        match err2 {
+            .Some(m) => assert m.contains("404"),
+            .None => assert false,
+        }
     }
 }
