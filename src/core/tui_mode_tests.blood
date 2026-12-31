@@ -265,10 +265,12 @@ test "tui slash list navigates with arrows, tab completes, enter runs the highli
     let _ = tui_key_step(mut state, tui_key(terminal.KEY_BACKSPACE))
     assert state.input == "/"
     assert state.suggest.len() == tui_commands().len()
-    // Esc clears the input and the list
+    // Esc dismisses the list first, a second Esc clears the input
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert state.input == "/"
+    assert state.suggest.len() == 0
     let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
     assert state.input == ""
-    assert state.suggest.len() == 0
 }
 
 test "tui draws the slash command list with the highlighted row" {
@@ -282,4 +284,92 @@ test "tui draws the slash command list with the highlighted row" {
     let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
     app.draw { mut v => tui_draw(state, mut v) }
     assert app.contains("> /model")
+}
+
+test "tui slash list and help show command usage hints" {
+    let lines = tui_help_lines()
+    assert lines.len() == tui_commands().len() + 1
+    let all: str = ""
+    for l in lines {
+        all.push(l.clone())
+        all.push("\n")
+    }
+    assert all.contains("/mode [ask|accept-edits|yolo|plan]")
+    assert all.contains("/model [name]")
+    assert all.contains("/mcp add <name> <command> [args...] | remove <name>")
+    let mo = tui_suggest("/mo".clone())
+    assert mo[0].args == "[ask|accept-edits|yolo|plan]"
+    assert mo[1].args == "[name]"
+    let state = tui_state_new()
+    state.input = "/mo".clone()
+    tui_refresh_suggest(mut state)
+    let app = tui.TestApp.new<TuiMsg>(90, 24)
+    app.draw { mut v => tui_draw(state, mut v) }
+    assert app.contains("> /mode [ask|accept-edits|yolo|plan]")
+    assert app.contains("/model [name]")
+}
+
+test "tui esc dismisses the command list first, then clears the input" {
+    let state = tui_state_new()
+    let _ = tui_key_step(mut state, tui_key('/'))
+    let _ = tui_key_step(mut state, tui_key('m'))
+    assert state.suggest.len() == 4
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert state.input == "/m"
+    assert state.suggest.len() == 0
+    let _ = tui_key_step(mut state, tui_key('o'))
+    assert state.input == "/mo"
+    assert state.suggest.len() == 2
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert state.input == "/mo"
+    assert state.suggest.len() == 0
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert state.input == ""
+}
+
+test "tui history recalls submitted inputs with up and down" {
+    let state = tui_state_new()
+    for ch in "hello".chars() {
+        let _ = tui_key_step(mut state, tui_key(ch))
+    }
+    let p1 = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+    let .Submit { text: s1 } = p1 else {
+        assert false
+        return
+    }
+    assert s1 == "hello"
+    assert state.history.len() == 1
+    assert state.history[0] == "hello"
+    for ch in "/cost".chars() {
+        let _ = tui_key_step(mut state, tui_key(ch))
+    }
+    let p2 = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+    let .Submit { text: s2 } = p2 else {
+        assert false
+        return
+    }
+    assert s2 == "/cost"
+    assert state.history.len() == 2
+    assert state.history[1] == "/cost"
+    for ch in "dra".chars() {
+        let _ = tui_key_step(mut state, tui_key(ch))
+    }
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+    assert state.input == "/cost"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+    assert state.input == "hello"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert state.input == "/cost"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert state.input == "dra"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+    assert state.input == "dra"
+    // resubmitting the same input keeps one history entry
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+    assert state.input == "dra"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+    assert state.input == "dra"
+    assert state.history.len() == 3
 }
