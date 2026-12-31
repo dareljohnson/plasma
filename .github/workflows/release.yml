@@ -199,8 +199,9 @@ jobs:
           # Release number: 1 + the published releases created before this one (stable when an
           # existing release is re-uploaded). The version is the tag (vX.Y.Z); the release number
           # is the sequential count shown in the title, notes and manifest.
-          release_number=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate \
-            --jq --arg tag "$TAG" '[.[] | select(.draft == false)] | sort_by(.created_at) | (map(.tag_name) | index($tag)) as $i | if $i == null then length + 1 else $i + 1 end')
+          # `gh api --jq` takes no jq flags like --arg; fetch pages and let jq merge them (`add`).
+          release_number=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate --slurp \
+            | jq --arg tag "$TAG" 'add | [.[] | select(.draft == false)] | sort_by(.created_at) | (map(.tag_name) | index($tag)) as $i | if $i == null then length + 1 else $i + 1 end')
           echo "release number: ${release_number}"
           echo "$release_number" > RELEASE_NUMBER
 
