@@ -10,6 +10,27 @@ name: close-on-release
 on:
   release:
     types: [published]
+  # release.yml calls this workflow after publishing: a release created with the default
+  # GITHUB_TOKEN does not emit a `release: published` workflow run (GitHub's recursion guard),
+  # so the caller passes the tag/release URL explicitly.
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      release_url:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (vX.Y.Z)"
+        required: true
+        type: string
+      release_url:
+        description: "Release page URL used in the closing comments"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -25,8 +46,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
-          RELEASE_URL: ${{ github.event.release.html_url }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          RELEASE_URL: ${{ inputs.release_url || github.event.release.html_url }}
         run: |
           set -euo pipefail
           closed=""
