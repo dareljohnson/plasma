@@ -24,6 +24,8 @@ not affected.
 | `Esc` | while a turn is running: interrupt it (the turn ends as `cancelled`, the prompt stays editable — with the command list open the first `Esc` only dismisses the list); otherwise dismiss the command list, or clear the prompt and any transcript selection |
 | `Shift+Tab` | cycle the agent mode: manual → auto-edits → auto → plan |
 | `PageUp` / `PageDown` | scroll the transcript one window up / down |
+| `End` / `Ctrl+End` | after scrolling up: jump straight to the end of the transcript and follow the tail again; at the tail it moves the prompt cursor to the end of the input (the status bar shows `↑ scrolled` while scrolled up) |
+| `Home` / `Ctrl+Home` | after scrolling up: jump to the top of the transcript; at the tail it moves the prompt cursor to the start of the input |
 | mouse wheel | scroll the transcript; the view follows the tail again at the bottom |
 | drag on the transcript | select text — copied to the OS clipboard on release; drag the scrollbar to jump |
 | `Ctrl+C` | copy the selected transcript text; with no selection the first press only asks to press again — a second `Ctrl+C` in a row quits (any other key cancels) |
@@ -234,7 +236,9 @@ whitespace. Chat turns and tool steps are
 separated by one blank line: a `you> …` turn, an assistant text block, a thinking block, a
 `● …` tool heading and the result of a tool that never ran (denied) each start a new block after a
 blank line. The transcript keeps following the tail as new output arrives; scrolling up with the
-wheel, PageUp or the scrollbar stops the follow until you return to the bottom.
+wheel, PageUp or the scrollbar stops the follow until you return to the bottom — `End` (or
+`Ctrl+End`) jumps straight back to the end, `Home` (or `Ctrl+Home`) to the top, and the status
+bar shows `↑ scrolled · End jumps to end` while you are scrolled up.
 
 ## Cost
 
