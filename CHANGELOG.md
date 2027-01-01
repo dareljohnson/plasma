@@ -13,6 +13,16 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.32] - 2027-01-01
+
+### Changed
+
+- add CHANGELOG.md (all 32 releases backfilled) with a CI guard and PrepareRelease automation (#158)
+
+### Fixed
+
+- calculate the estimated model cost in /cost with built-in prices and PLASMA_PRICE_* overrides (#157)
+
 ## [v0.2.31] - 2027-01-01
 
 ### Added
