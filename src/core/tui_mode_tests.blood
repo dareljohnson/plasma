@@ -2319,3 +2319,25 @@ test "tui slash command catalogue offers /update (#177)" {
     }
     assert names.contains("/update".clone())
 }
+
+test "tui /feedback without a message shows usage; the catalogue lists /feedback (#175)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_fb_ui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        tui_command(mut state, mut rt, "/feedback".clone())
+        let text: str = ""
+        for l in state.lines {
+            text.push(l.clone())
+            text.push("\n")
+        }
+        assert text.contains("usage: /feedback <message>")
+        let names: Vec<str> = []
+        for c in tui_commands() {
+            names.push(c.name.clone())
+        }
+        assert names.contains("/feedback".clone())
+    }
+}

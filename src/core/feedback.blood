@@ -1,0 +1,62 @@
+namespace plasma
+
+// User feedback (#175): `/feedback <message>` sends a GitHub issue to the Plasma developer
+// (dareljohnson/plasma) through the same path as error reports — created when GITHUB_TOKEN or
+// PLASMA_GITHUB_TOKEN is set, else saved under `.plasma/feedback/` and returned with a
+// prefilled github.com issues/new link. Secrets and PII patterns in the message are masked.
+
+/// Build the feedback issue: title `Feedback: <first line>`, body with the redacted message and
+/// the app/machine info.
+priv fn feedback_build(message: str, workspace: str, env: std.sys.EnvMap, model: str) -> ReportInfo {
+    let clean = redact_text(message.trim().clone())
+    let first = report_first_line(clean.clone(), 80)
+    let title: str = "Feedback: "
+    if first.len() > 0 {
+        title.push(first)
+    } else {
+        title.push("(no text)")
+    }
+    let body: str = "## Feedback\n\n"
+    body.push(clean.clone())
+    body.push("\n\n## App\n\n- plasma: ")
+    body.push(update_current_version())
+    body.push("\n- model: ")
+    if model.len() > 0 {
+        body.push(model.clone())
+    } else {
+        body.push("(none)")
+    }
+    body.push("\n- os: ")
+    body.push(report_os_name())
+    body.push("\n- arch: ")
+    body.push(report_arch(env))
+    body.push("\n- cwd: ")
+    body.push(workspace.clone())
+    body.push("\n\n---\nSent from Plasma's /feedback command. Secrets and PII patterns in the message were masked (`[REDACTED:*]`).\n")
+    ReportInfo { title, body }
+}
+
+/// One feedback message for the developer (#175).
+pub struct FeedbackRequest {
+    pub project_dir: str
+    pub workspace: str
+    pub model: str
+    pub message: str
+}
+
+/// Submit feedback for the workspace: a GitHub issue labelled `feedback` on the Plasma repo
+/// (created when a token is configured) or a saved copy with a prefilled issues/new link.
+priv fn feedback_submit(req: FeedbackRequest, env: std.sys.EnvMap) -> ReportOutcome
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+    let info = feedback_build(req.message.clone(), req.workspace.clone(), env.clone(), req.model.clone())
+    let api = report_env(env.clone(), "PLASMA_GITHUB_API")
+    let api_base = if api.len() > 0 { api } else { "https://api.github.com".clone() }
+    let target = ReportTarget {
+        project_dir: req.project_dir.clone(),
+        dir_name: "feedback".clone(),
+        label: "feedback".clone(),
+        api_base,
+        repo: report_repo(env.clone()),
+    }
+    report_submit(target, report_token(env), info)
+}

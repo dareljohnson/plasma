@@ -97,6 +97,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/cd".clone(), args: "[path]".clone(), desc: "change the workspace directory (a dialog of similar directories opens without a path or when it is not found)".clone() },
         TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
         TuiCommand { name: "/update".clone(), args: "".clone(), desc: "check for a newer release and update Plasma now (restart to use it)".clone() },
+        TuiCommand { name: "/feedback".clone(), args: "<message>".clone(), desc: "send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a link)".clone() },
         TuiCommand { name: "/quit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
         TuiCommand { name: "/exit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
     ]
@@ -3975,6 +3976,62 @@ priv fn tui_run_update(mut s: TuiState)
     }
 }
 
+/// Open `url` in the user's default browser, best effort (#175): rundll32 on Windows, `open`
+/// on macOS, `xdg-open` elsewhere. Returns false when the launcher could not be started.
+priv fn tui_open_url(url: str) -> bool needs { std.sys.Process } {
+    if std.os.windows() {
+        match clipboard_run(["rundll32".clone(), "url.dll,FileProtocolHandler".clone(), url.clone()], 5_000) {
+            .Some(o) => return clipboard_ok(o),
+            .None => return false,
+        }
+    }
+    let opener: str = if clipboard_os() == 1 { "open".clone() } else { "xdg-open".clone() }
+    match clipboard_run([opener, url.clone()], 5_000) {
+        .Some(o) => clipboard_ok(o),
+        .None => false,
+    }
+}
+
+/// `/feedback <message>` (#175): submit the message to the Plasma developer as a GitHub issue
+/// (when a token is configured) or save it and open/show the prefilled issues/new link.
+priv fn tui_send_feedback(mut s: TuiState, mut rt: Runtime, message: str)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let env = std.sys.Env.snapshot()
+    let req = FeedbackRequest {
+        project_dir: rt.settings.project_dir.clone(),
+        workspace: rt.workspace.clone(),
+        model: rt.model.clone(),
+        message: message.clone(),
+    }
+    let outcome = feedback_submit(req, env)
+    match outcome {
+        .Created { url } => {
+            let l: str = "feedback sent: "
+            l.push(url.clone())
+            s.lines.push(l)
+        },
+        .NeedsUser { url, saved_path } => {
+            let l: str = "feedback saved to "
+            l.push(saved_path.clone())
+            l.push(" (nothing was sent); file it at ")
+            l.push(url.clone())
+            s.lines.push(l)
+            // No GitHub token is configured: open the prefilled issue page in the browser so
+            // the user only has to press "Submit new issue" (#175).
+            if tui_open_url(url.clone()) {
+                s.lines.push("opened the prefilled feedback page in your browser — press 'Submit new issue' there".clone())
+            } else {
+                s.lines.push("open the link above in a browser to submit it (set GITHUB_TOKEN or PLASMA_GITHUB_TOKEN to send feedback automatically)".clone())
+            }
+        },
+        .Failed { message: fail_msg } => {
+            let l: str = "could not send feedback: "
+            l.push(fail_msg.clone())
+            s.lines.push(l)
+        },
+    }
+}
+
 /// Handle one slash command in the TUI (configuration commands persist to `.plasma/config.toml`).
 /// Banner, usage hint and configuration hints: shown at startup and after `/clear`.
 priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) {
@@ -4200,6 +4257,18 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         // Self-update now (#177): the same check/download/verify/replace as `plasma update`,
         // its messages echoed in the transcript.
         tui_run_update(mut s)
+        return
+    }
+    if cmd == "/feedback" {
+        // Send feedback to the developer (#175): a GitHub issue on the repo — created with a
+        // token, else saved with a prefilled issues/new link shown in the transcript.
+        let trimmed = line.trim()
+        let message: str = if trimmed.len() > 9 { trimmed[9..trimmed.len()].clone().trim().clone() } else { "".clone() }
+        if message.len() == 0 {
+            s.lines.push("usage: /feedback <message> — sends your message to the Plasma developer as a GitHub issue".clone())
+            return
+        }
+        tui_send_feedback(mut s, mut rt, message.clone())
         return
     }
     if cmd == "/mcp" {

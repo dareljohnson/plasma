@@ -33,12 +33,12 @@ test "report_build handles an empty message and missing identity" {
 
 test "issue url and payload are filled and encoded" {
     let info = ReportInfo { title: "[auto] a&b c".clone(), body: "line1\nline2".clone() }
-    let u = report_issue_url("dareljohnson/plasma", info.clone())
+    let u = report_issue_url("dareljohnson/plasma", "auto-report".clone(), info.clone())
     assert u.starts_with("https://github.com/dareljohnson/plasma/issues/new?")
     assert u.contains("title=%5Bauto%5D%20a%26b%20c")
     assert u.contains("line1%0Aline2")
     assert u.contains("labels=auto-report")
-    let payload = report_issue_payload(info)
+    let payload = report_issue_payload(info, "auto-report".clone())
     assert payload.contains("\"title\":\"[auto] a&b c\"")
     assert payload.contains("\"labels\":[\"auto-report\"]")
     assert payload.contains("\"body\":\"line1\\nline2\"")
@@ -71,7 +71,8 @@ test "report_submit without a token saves locally and returns a prefilled link w
         defer std.r#test.TempDir.close_quiet(move t)
         let ws = std.r#test.TempDir.path(t)
         let info = report_build("HTTP 500: boom", ws.clone(), rt_env([])?, "UTC", "", "")
-        let out = report_submit(join_path(ws, ".plasma"), "https://api.github.com".clone(), "dareljohnson/plasma", .None, info)
+        let target = ReportTarget { project_dir: join_path(ws, ".plasma"), dir_name: "error-reports".clone(), label: "auto-report".clone(), api_base: "https://api.github.com".clone(), repo: "dareljohnson/plasma".clone() }
+        let out = report_submit(target, .None, info)
         match out {
             .NeedsUser { url, saved_path } => {
                 assert url.starts_with("https://github.com/dareljohnson/plasma/issues/new?")
@@ -140,7 +141,8 @@ test "report_submit with a token posts the issue to the GitHub API" {
         let info = report_build("HTTP 500: boom", ws.clone(), rt_env([])?, "UTC", "ada@example.com".clone(), "Ada".clone())
         let (out, recorded): (ReportOutcome, Vec<str>) = scope {
             let srv = fork { report_serve_one(listener, ReportReply { body: "{\"html_url\":\"https://github.com/dareljohnson/plasma/issues/42\"}" }) }
-            let r = report_submit(join_path(ws, ".plasma"), "http://127.0.0.1:$port", "dareljohnson/plasma", .Some("test-token"), info)
+            let target = ReportTarget { project_dir: join_path(ws, ".plasma"), dir_name: "error-reports".clone(), label: "auto-report".clone(), api_base: "http://127.0.0.1:$port", repo: "dareljohnson/plasma".clone() }
+            let r = report_submit(target, .Some("test-token".clone()), info)
             let rec = std.tasks.Task.join_ok(move srv)
             (r, rec)
         }

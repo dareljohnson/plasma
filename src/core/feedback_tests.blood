@@ -1,0 +1,47 @@
+namespace plasma
+
+priv fn fb_env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs)?
+}
+
+test "feedback builds a GitHub issue with the message and app info, redacting secrets (#175)" {
+    let env = fb_env([("USERNAME", "tester")])?
+    let info = feedback_build("Great tool! The /cd command is handy, my key is sk-abc1234567890".clone(), "C:/ws".clone(), env, "gpt-6.3-astra".clone())
+    assert info.title.starts_with("Feedback: ")
+    assert info.title.contains("Great tool!")
+    assert info.body.contains("## Feedback")
+    assert info.body.contains("The /cd command is handy")
+    assert info.body.contains("plasma: ")
+    assert info.body.contains("- model: gpt-6.3-astra")
+    assert info.body.contains("- cwd: C:/ws")
+    assert !info.body.contains("sk-abc1234567890")
+    assert info.body.contains("[REDACTED:SECRET]")
+}
+
+test "feedback without a token is saved under .plasma/feedback with a prefilled link (#175)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_feedback")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let env = fb_env([])?
+        let req = FeedbackRequest {
+            project_dir: join_path(ws.clone(), ".plasma".clone()),
+            workspace: ws.clone(),
+            model: "gpt-6.3-astra".clone(),
+            message: "Please add a /theme command".clone(),
+        }
+        let out = feedback_submit(req, env)
+        match out {
+            .NeedsUser { url, saved_path } => {
+                assert url.starts_with("https://github.com/dareljohnson/plasma/issues/new?")
+                assert url.contains("labels=feedback")
+                assert saved_path.len() > 0
+                assert saved_path.contains("feedback")
+                let saved = fs_read_text_opt(saved_path.clone()) ?? ""
+                assert saved.contains("Please add a /theme command")
+                assert saved.contains("Feedback: ")
+            },
+            _ => assert false,
+        }
+    }
+}
