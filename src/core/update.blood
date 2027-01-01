@@ -520,8 +520,11 @@ priv fn update_is_installed(path: str) -> bool {
 }
 
 /// Core of `plasma update [--check]` and of the startup auto-update. Returns the exit code.
-priv fn update_run_with(env: std.sys.EnvMap, check_only: bool, current_path: str, current_version: str) -> u8
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Runs the update (check, download, verify, replace) and collects its messages in `out`
+/// instead of writing them to Stdio (#177): `plasma update` prints the lines, the TUI `/update`
+/// command shows them in the transcript.
+priv fn update_run_lines(env: std.sys.EnvMap, check_only: bool, current_path: str, current_version: str, mut out: Vec<str>) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process } {
     let api = match env.get("PLASMA_GITHUB_API") {
         .Some(v) => v.trim().clone(),
         .None => "https://api.github.com".clone(),
@@ -532,41 +535,38 @@ priv fn update_run_with(env: std.sys.EnvMap, check_only: bool, current_path: str
     }
     let target = update_target(env.clone())
     let .Some(cur_v) = update_parse_version(current_version) else {
-        std.sys.Stdio.eprintln("plasma: invalid current version '$current_version'")
+        out.push("plasma: invalid current version '$current_version'")
         return 1
     }
     let release = match update_fetch_release(api, repo, target) {
         .Ok(r) => r,
         .Err(e) => {
-            std.sys.Stdio.eprintln("plasma: update check failed: ${e.message}")
+            out.push("plasma: update check failed: ${e.message}")
             return 1
         },
     }
     let .Some(info) = release else {
         let msg: str = "plasma $current_version: no releases have been published yet"
-        std.sys.Stdio.write_out(msg) ?? ()
-        std.sys.Stdio.write_out("\n") ?? ()
+        out.push(msg)
         return 0
     }
     let .Some(latest_v) = update_parse_version(info.tag) else {
-        std.sys.Stdio.eprintln("plasma: latest release tag '${info.tag}' is not a version")
+        out.push("plasma: latest release tag '${info.tag}' is not a version")
         return 1
     }
     let newer = update_newer(latest_v, cur_v)
     if check_only {
         let msg: str = "plasma $current_version; latest release ${info.tag}"
-        std.sys.Stdio.write_out(msg) ?? ()
-        std.sys.Stdio.write_out("\n") ?? ()
+        out.push(msg)
         return if newer { 10 } else { 0 }
     }
     if !newer {
         let msg: str = "plasma $current_version is already up to date"
-        std.sys.Stdio.write_out(msg) ?? ()
-        std.sys.Stdio.write_out("\n") ?? ()
+        out.push(msg)
         return 0
     }
     if info.checksums_url.len() == 0 {
-        std.sys.Stdio.eprintln("plasma: release ${info.tag} has no SHA256SUMS.txt; refusing to update")
+        out.push("plasma: release ${info.tag} has no SHA256SUMS.txt; refusing to update")
         return 1
     }
     let tmp_base = match env.get("TEMP") {
@@ -582,58 +582,69 @@ priv fn update_run_with(env: std.sys.EnvMap, check_only: bool, current_path: str
     match try { std.sys.Fs.make_dir_all(work_dir.clone())? } {
         .Ok(_) => (),
         .Err(_) => {
-            std.sys.Stdio.eprintln("plasma: could not create the update directory $work_dir")
+            out.push("plasma: could not create the update directory $work_dir")
             return 1
         },
     }
     let archive_path = join_path(work_dir.clone(), info.asset_name.clone())
     let sums_path = join_path(work_dir.clone(), "SHA256SUMS.txt")
     if update_download(info.asset_url.clone(), archive_path.clone()) is .Some(err) {
-        std.sys.Stdio.eprintln("plasma: download failed: $err")
+        out.push("plasma: download failed: $err")
         return 1
     }
     if update_download(info.checksums_url.clone(), sums_path.clone()) is .Some(err) {
-        std.sys.Stdio.eprintln("plasma: could not download SHA256SUMS.txt: $err")
+        out.push("plasma: could not download SHA256SUMS.txt: $err")
         return 1
     }
     let sums = fs_read_text_opt(sums_path) ?? ""
     let .Some(expected) = update_checksum_for(sums, info.asset_name.clone()) else {
-        std.sys.Stdio.eprintln("plasma: SHA256SUMS.txt has no entry for ${info.asset_name}; refusing to update")
+        out.push("plasma: SHA256SUMS.txt has no entry for ${info.asset_name}; refusing to update")
         return 1
     }
     let .Some(actual) = update_sha256_hex(archive_path.clone()) else {
-        std.sys.Stdio.eprintln("plasma: could not compute the SHA-256 of the download")
+        out.push("plasma: could not compute the SHA-256 of the download")
         return 1
     }
     if actual != expected {
         let msg: str = "plasma: checksum mismatch for ${info.asset_name} (expected $expected, got $actual); the installed binary was not changed"
-        std.sys.Stdio.eprintln(msg)
+        out.push(msg)
         return 1
     }
     let exe_dir = join_path(work_dir.clone(), "x")
     match try { std.sys.Fs.make_dir_all(exe_dir.clone())? } {
         .Ok(_) => (),
         .Err(_) => {
-            std.sys.Stdio.eprintln("plasma: could not create $exe_dir")
+            out.push("plasma: could not create $exe_dir")
             return 1
         },
     }
     let .Some(new_bin) = update_extract(archive_path.clone(), exe_dir) else {
-        std.sys.Stdio.eprintln("plasma: could not extract ${info.asset_name}")
+        out.push("plasma: could not extract ${info.asset_name}")
         return 1
     }
     if !update_replace_binary(current_path.clone(), new_bin) {
-        std.sys.Stdio.eprintln("plasma: could not replace $current_path")
+        out.push("plasma: could not replace $current_path")
         return 1
     }
     let done: str = "plasma: updated to ${info.tag} (restart to use it)"
-    std.sys.Stdio.write_out(done) ?? ()
-    std.sys.Stdio.write_out("\n") ?? ()
+    out.push(done)
     match try { std.sys.Fs.remove_tree(work_dir)? } {
         .Ok(_) => (),
         .Err(_) => (),
     }
     0
+}
+
+/// CLI `plasma update`: runs update_run_lines and prints its messages to stdout.
+priv fn update_run_with(env: std.sys.EnvMap, check_only: bool, current_path: str, current_version: str) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let lines: Vec<str> = []
+    let code = update_run_lines(env, check_only, current_path, current_version, mut lines)
+    for l in lines {
+        std.sys.Stdio.write_out(l.clone()) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+    }
+    code
 }
 
 /// `plasma update [--check]` against the running binary.

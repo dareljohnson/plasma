@@ -96,6 +96,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/resume".clone(), args: "[id|latest]".clone(), desc: "resume a saved session by id or latest (opens the sessions list without an argument)".clone() },
         TuiCommand { name: "/cd".clone(), args: "[path]".clone(), desc: "change the workspace directory (a dialog of similar directories opens without a path or when it is not found)".clone() },
         TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
+        TuiCommand { name: "/update".clone(), args: "".clone(), desc: "check for a newer release and update Plasma now (restart to use it)".clone() },
         TuiCommand { name: "/quit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
         TuiCommand { name: "/exit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
     ]
@@ -3951,6 +3952,29 @@ priv fn tui_rebuild_tools(mut rt: Runtime) {
     rt.tools = base
 }
 
+/// `/update` (#177): run the self-update (check, download, verify, replace) and echo its
+/// messages in the transcript; a replaced binary takes effect on the next start.
+priv fn tui_run_update(mut s: TuiState)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    let self_path: str = match update_self_path() {
+        .Some(p) => p.clone(),
+        .None => "".clone(),
+    }
+    if self_path.len() == 0 {
+        s.lines.push("update: could not locate the running plasma binary".clone())
+        return
+    }
+    let out: Vec<str> = []
+    let code = update_run_lines(env, false, self_path, update_current_version(), mut out)
+    for l in out {
+        s.lines.push(l.clone())
+    }
+    if code == 0 && out.len() == 0 {
+        s.lines.push("update: finished".clone())
+    }
+}
+
 /// Handle one slash command in the TUI (configuration commands persist to `.plasma/config.toml`).
 /// Banner, usage hint and configuration hints: shown at startup and after `/clear`.
 priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) {
@@ -4170,6 +4194,12 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         let env = std.sys.Env.snapshot()
         let lines: Vec<str> = cost_report_lines(rt.state.usage, rt.model.clone(), env)
         tui_info_open(mut s, "Cost".clone(), lines)
+        return
+    }
+    if cmd == "/update" {
+        // Self-update now (#177): the same check/download/verify/replace as `plasma update`,
+        // its messages echoed in the transcript.
+        tui_run_update(mut s)
         return
     }
     if cmd == "/mcp" {
