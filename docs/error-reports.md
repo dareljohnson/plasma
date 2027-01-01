@@ -10,3 +10,16 @@ timezone, username and git email; secrets/PII in the error text are masked with 
   environment) or `PLASMA_GITHUB_TOKEN` set (a token that may open issues on the repo) Plasma
   creates the issue automatically. `PLASMA_GITHUB_REPO` overrides the target repo and `PLASMA_GITHUB_API` the
   API base. `PLASMA_REPORT_ERRORS=0` turns reporting off.
+
+## Feedback
+
+`/feedback <message>` in the TUI goes through the same path and posts to the Plasma repo as a
+GitHub issue labelled `feedback`:
+
+- with `GITHUB_TOKEN` / `PLASMA_GITHUB_TOKEN` set the issue is created (`feedback sent: <url>`);
+- without a token the report is saved under `.plasma/feedback/` and the prefilled issue page is
+  opened in the browser — press “Submit new issue” there (`feedback saved to <path> (nothing was
+  sent); file it at <url>`).
+
+The issue title is `Feedback: <first line of the message>`; the body carries the redacted message
+plus the Plasma version, model, OS and workspace. See [Interactive TUI](tui.md).

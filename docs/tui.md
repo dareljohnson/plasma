@@ -1,0 +1,159 @@
+# Interactive TUI
+
+Running `plasma` with no arguments starts the full-screen terminal UI; use print mode
+(`plasma -p "..."`) for scripts and pipes. The TUI opens even when nothing is configured yet — the
+startup banner (the Plasma wordmark with “written in Blood”, the alpha notice and usage hints)
+points at `/config`, where endpoint, API endpoint URL, model, API key, agent mode and thinking
+level can all be set from inside the app.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `Enter` | submit the prompt (or run the highlighted slash command) |
+| `Tab` | complete the slash command in the prompt |
+| `Up` / `Down` | move through the slash-command list while it is shown, otherwise through the prompt history |
+| `Left` / `Right` | move the cursor in the prompt |
+| `Esc` | dismiss the command list; otherwise clear the prompt and any transcript selection |
+| `Shift+Tab` | cycle the agent mode: manual → auto-edits → auto → plan |
+| `PageUp` / `PageDown` | scroll the transcript one window up / down |
+| mouse wheel | scroll the transcript; the view follows the tail again at the bottom |
+| drag on the transcript | select text — copied to the OS clipboard on release; drag the scrollbar to jump |
+| `Ctrl+C` | copy the selected transcript text; with no selection it quits |
+| `Ctrl+V` | attach a clipboard image to the next prompt, else insert clipboard text |
+| bracketed paste | insert pasted text into the prompt or the focused dialog edit field |
+
+The bordered prompt box shows the blinking input cursor; long input hard-wraps and the box grows
+up to 3 lines. Typing `/` opens the command list above the prompt (Up/Down to move, Tab to
+complete, Enter to run the highlighted command).
+
+## Slash commands
+
+`/help` opens the full list in a scrollable dialog (the same catalogue the `/` list shows).
+
+| Command | Arguments | What it does |
+|---|---|---|
+| `/help` | | this list |
+| `/config` | | the configuration view: Endpoint, API endpoint, Model, API key, Agent mode, Thinking, Close |
+| `/endpoint` | `[name]` | pick an endpoint (dialog) or switch to one by name: `openai`, `openrouter`, `kindi`, `ollama`, `anthropic` or a custom endpoint |
+| `/mode` | `[manual\|auto-edits\|auto\|plan]` | pick or change the agent mode (`ask`, `accept-edits`, `yolo` are accepted too); saved to `.plasma/config.toml` |
+| `/think` | `[off\|low\|medium\|high\|max]` | reasoning effort for models that support thinking; saved to `.plasma/config.toml` |
+| `/max-turns` | `[N]` | model turns allowed per prompt (default 200); saved to `.plasma/config.toml` |
+| `/model` | `[name]` | pick a model from the endpoint's `/models` list or set one by name; saved to `.plasma/config.toml` |
+| `/key` | `[value\|clear]` | set the API key for this session only (kept in memory); `/key clear` removes the key saved in the profile for the endpoint and the session key |
+| `/paste-image` | | attach an image from the clipboard to the next prompt |
+| `/copy-image` | `[n]` | copy an attached image back to the clipboard |
+| `/copy` | | copy the transcript to the clipboard |
+| `/mcp` | `add <name> <command> [args...]` · `remove <name>` | MCP servers: status dialog, add or remove (saved to `.plasma/config.toml`) |
+| `/memory` | | remembered rules (dialog) |
+| `/skills` | | discovered skills (dialog) |
+| `/clear` | | clear the transcript and start a new session |
+| `/sessions` | | saved sessions — Up/Down select, Enter resumes the highlighted one |
+| `/resume` | `[id\|latest]` | resume a saved session by id or latest (opens the sessions list without an argument) |
+| `/cd` | `[path]` | change the workspace directory (a dialog of similar directories opens without a path or when it is not found) |
+| `/cost` | | token usage and estimated cost so far (dialog) |
+| `/update` | | check for a newer release and update Plasma now (then `/restart` to use it) |
+| `/restart` | | restart Plasma — close the TUI, relaunch the app with the same arguments and resume this session |
+| `/feedback` | `<message>` | send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a prefilled issue page opened in the browser) |
+| `/quit`, `/exit` | | leave Plasma |
+
+## Dialogs
+
+- **`/config`** — the configuration view (see the next section).
+- **`/model`** — the models reported by the endpoint's `GET /models` (the current one marked
+  `(current)`), a `type another model name` row and an `API key` row (session only). Up/Down pick,
+  Enter applies, Esc closes.
+- **Pickers** (`/endpoint`, `/think`, `/mode` without an argument; `/sessions`; the `/cd`
+  navigator) — Up/Down moves the highlighted `> ` row, Enter applies, Esc closes.
+- **`/key` dialog** — type or paste the key; Enter sets it for the session only. The dialog shows
+  the endpoint's key environment variable.
+- **Read-only dialogs** (`/help`, `/mcp`, `/memory`, `/skills`, `/cost`) — Up/Down scroll one row,
+  PageUp/PageDown a window, Esc closes.
+- **Approval modal** — when a tool needs permission: `y` allow once, `a` always allow (remembered
+  across sessions in the global profile's `permissions.txt`), `n` or `Esc` deny.
+- **Ask modal** — the `ask_user_question` tool: press the number of an option, `Esc` / `0`
+  cancels.
+
+## The `/config` view
+
+| Row | Enter |
+|---|---|
+| Endpoint | cycle to the next endpoint preset (openai → openrouter → kindi → ollama → anthropic → openai); saved to `.plasma/config.toml` |
+| API endpoint | edit the base URL of the current endpoint — e.g. a kindi or ollama server on another port; saved in the profile (`[endpoint_urls]`), an empty value resets to the endpoint's own URL |
+| Model | type a model name; saved to `.plasma/config.toml` |
+| API key | type or paste a key; Enter saves it in the profile (`[api_keys]`) for the endpoint. The row shows `set (saved)`, `set (session only)`, `set (environment)` or `not set` |
+| Agent mode | cycle the mode (same as Shift+Tab; the status bar changes, `/mode <name>` persists it) |
+| Thinking | cycle the thinking level off → low → medium → high → max → off; saved to `.plasma/config.toml` |
+| Close | close the view |
+
+The **API endpoint** row validates the value: it must start with `http://` or `https://`. A URL
+equal to the endpoint's built-in default (or an empty value) removes the saved override and
+returns the endpoint to its default URL. A paste into any edit line (Ctrl+V, terminal paste) fills
+that line.
+
+## Where settings are saved
+
+| Setting | Persisted in |
+|---|---|
+| Endpoint, model, permission mode (via `/mode`), thinking, max turns | `<workspace>/.plasma/config.toml` |
+| API key entered on the `/config` → API key row | `[api_keys]` in the global profile `config.toml` — `%APPDATA%\plasma\config.toml` (Windows), `$XDG_CONFIG_HOME/plasma/config.toml` or `~/.config/plasma/config.toml` (macOS, Linux) |
+| `/key <value>` and the `/model` view's API key row | session memory only — never written to disk |
+| API endpoint (base URL) set on the `/config` → API endpoint row | `[endpoint_urls]` in the global profile `config.toml` |
+| “Always allow” tool permissions | `<global dir>/permissions.txt` |
+| MCP servers added with `/mcp add` | `[[mcp]]` in `<workspace>/.plasma/config.toml` |
+| Sessions | `<workspace>/.plasma/sessions/<id>.jsonl` |
+| Project memory / global memory | `<workspace>/.plasma/memory.md` / `<global dir>/memory.md` |
+
+An API key or API endpoint URL saved in the profile is used on the next start and on endpoint
+switches; the endpoint's environment variable (or `--base-url`, `PLASMA_BASE_URL`, `base_url` in a
+config file, `OPENAI_BASE_URL` / `OLLAMA_HOST` / `ANTHROPIC_BASE_URL`) still takes precedence. See
+[Configuration](configuration.md) for the full precedence rules.
+
+## Sessions
+
+Every turn is saved to a session file. `/sessions` (and `/resume` without an argument) opens the
+sessions picker: the live session is marked `(current)`, Up/Down moves the highlight and Enter
+resumes the highlighted session, replaying its messages into the transcript and restoring its
+token usage. `/resume <id>` and `/resume latest` resume by id or the newest other saved session.
+`/clear` clears the transcript and starts a new session. `plasma --resume <id|latest>` resumes one
+at startup.
+
+## Images
+
+`/paste-image` or Ctrl+V attaches an image from the clipboard to the next prompt (the prompt line
+shows `[N image]` / `[N images]`); images are sent to vision-capable models as image parts.
+`/copy-image [n]` copies an attached image back to the clipboard; `/copy` copies the whole
+transcript as text.
+
+## Activity line and transcript
+
+While a turn runs the activity line above the prompt shows a spinner glyph, a rotating verb, and
+the stats — elapsed time, live token count (`↓ N tokens`) and, while the model is thinking with
+thinking on, the effort level — updating as the model streams. A finished turn shows a done line
+with the finish time and a recap of the tools it used. Tool
+calls appear as `● description` headings with their arguments, `run_shell` shows the command line
+under them, and `edit_file` / `write_file` results are shown as coloured numbered diffs.
+Streamed reasoning is shown as a thinking block when the model sends it. Assistant markdown
+(inline styles, headings, lists, aligned GFM tables and syntax-coloured code blocks) is rendered
+in the transcript, and long lines wrap at the terminal width. The transcript keeps following the
+tail as new output arrives; scrolling up with the wheel, PageUp or the scrollbar stops the follow
+until you return to the bottom.
+
+## Cost
+
+`/cost` shows the session's token usage and the estimated model cost, priced from a built-in
+list-price table (Anthropic Claude, OpenAI GPT-4o/4.1/5, o3/o4-mini families) or the
+`PLASMA_PRICE_INPUT` / `PLASMA_PRICE_OUTPUT` overrides (USD per 1M tokens).
+
+## `/update`, `/restart` and `/feedback`
+
+- **`/update`** runs the same check/download/SHA-256-verified replace as `plasma update` and
+  echoes the result in the transcript (`already up to date` or `plasma: updated to vX.Y.Z (restart
+  to use it)`). See [Updating and releases](updating-and-releases.md).
+- **`/restart`** closes the TUI, relaunches this binary with the same arguments — replacing
+  `--cwd` and `--resume` with the current workspace and session — and resumes the conversation, so
+  after `/update` replaced the binary the new release is the one that runs.
+- **`/feedback <message>`** files a GitHub issue on the Plasma repo labelled `feedback`: with
+  `GITHUB_TOKEN` / `PLASMA_GITHUB_TOKEN` set it is created automatically; without a token the
+  report is saved under `.plasma/feedback/` and a prefilled issue page is opened in the browser.
+  Secrets and PII patterns in the message are masked. See [Error reports](error-reports.md).
