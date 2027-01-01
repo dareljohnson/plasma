@@ -1587,7 +1587,7 @@ test "mouse wheel and scrollbar drag scroll the transcript" {
     // PageUp can overshoot the top; the poll clamp (same as tui_scroll_clamp) pins it back.
     state.modal = 0
     state.scroll_back = 50
-    tui_scroll_clamp(mut state, 24)
+    tui_scroll_clamp(mut state, 80, 24)
     assert state.scroll_back == 43
 }
 
@@ -1797,4 +1797,113 @@ test "tui /max-turns echoes the limit, sets and persists it and rejects bad valu
         }
         assert names.contains("/max-turns")
     }
+}
+
+test "long transcript text wraps at the terminal width instead of overflowing the margin (#153)" {
+    // wrap width: terminal columns minus the root padding and the scrollbar column
+    assert tui_wrap_width(120) == 117
+    assert tui_wrap_width(80) == 77
+    let state = tui_state_new()
+    let words: str = ""
+    for i in 0..12 {
+        if i > 0 {
+            words.push(" ")
+        }
+        words.push("word")
+        std.text.push_u64(mut words, i)
+    }
+    let think: str = "  │ "
+    think.push(words.clone())
+    state.lines.push(think.clone())
+    let cols: u64 = 40
+    let w = tui_wrap_width(cols)
+    assert tui_md_width(think.clone()) > w
+    let chunks = tui_wrap_code(think.clone(), w)
+    assert chunks.len() > 1
+    for c in chunks {
+        assert tui_md_width(c.clone()) <= w
+    }
+    assert tui_display_rows(state.clone(), cols) == chunks.len()
+    let app = tui.TestApp.new<TuiMsg>(40, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let text = app.text()
+    assert text.contains("word0")
+    assert text.contains("word11")
+    let last = chunks[chunks.len() - 1]
+    assert text.contains(last.trim().clone())
+}
+
+test "a long markdown paragraph wraps into several rows (#153)" {
+    let state = tui_state_new()
+    let para: str = "This is a long assistant paragraph that will not fit on one row of a narrow terminal window and must wrap onto the next row instead of being cut off at the margin."
+    state.lines.push(para.clone())
+    let cols: u64 = 50
+    assert tui_md_width(para.clone()) > tui_wrap_width(cols)
+    assert tui_display_rows(state.clone(), cols) > 1
+    let app = tui.TestApp.new<TuiMsg>(50, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let text = app.text()
+    assert text.contains("This is a long")
+    assert text.contains("margin.")
+}
+
+test "wrapped rows drive the tail offset, the scroll clamp and the row-to-line map (#153)" {
+    let state = tui_state_new()
+    let long: str = ""
+    for i in 0..30 {
+        if i > 0 {
+            long.push(" ")
+        }
+        long.push("item")
+        std.text.push_u64(mut long, i)
+    }
+    for k in 0..10 {
+        let l: str = "para"
+        std.text.push_u64(mut l, k)
+        l.push(" ")
+        l.push(long.clone())
+        state.lines.push(l)
+    }
+    let cols: u64 = 80
+    let rows = tui_display_rows(state.clone(), cols)
+    assert rows > state.lines.len()
+    assert tui_visible_rows(state.clone(), 24) == 17
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    // the tail of the last paragraph is on screen at the bottom (display rows drive the offset)
+    assert app.text().contains("item29")
+    // the clamp stops scroll_back at display rows - visible
+    state.scroll_back = 1000
+    tui_scroll_clamp(mut state, cols, 24)
+    assert state.scroll_back == rows - 17
+    // display rows map back to their source lines
+    let s2 = tui_state_new()
+    let words: str = ""
+    for i in 0..20 {
+        if i > 0 {
+            words.push(" ")
+        }
+        words.push("word")
+        std.text.push_u64(mut words, i)
+    }
+    s2.lines.push("first".clone())
+    s2.lines.push(words.clone())
+    s2.lines.push("last".clone())
+    let c2: u64 = 40
+    let chunks = tui_wrap_code(words.clone(), tui_wrap_width(c2))
+    assert chunks.len() > 1
+    assert tui_display_rows(s2.clone(), c2) == chunks.len() + 2
+    assert tui_line_at_row(s2.clone(), c2, 0) is .Some(0)
+    assert tui_line_at_row(s2.clone(), c2, 1) is .Some(1)
+    assert tui_line_at_row(s2.clone(), c2, chunks.len()) is .Some(1)
+    assert tui_line_at_row(s2.clone(), c2, chunks.len() + 1) is .Some(2)
+    assert tui_line_at_row(s2.clone(), c2, chunks.len() + 2) is .None
+}
+
+test "a table block counts its borders and rule in display rows (#153)" {
+    let state = tui_state_new()
+    state.lines.push("| A | B |".clone())
+    state.lines.push("|---|---|".clone())
+    state.lines.push("| 1 | 2 |".clone())
+    assert tui_display_rows(state.clone(), 80) == 5
 }
