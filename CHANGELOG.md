@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.44] - 2027-01-01
+
+### Fixed
+
+- survive a locked stale plasma.exe.old, retry transient downloads and report the cause (#210)
+
 ## [v0.2.43] - 2027-01-01
 
 ### Added
