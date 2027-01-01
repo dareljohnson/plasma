@@ -232,7 +232,7 @@ priv fn mcp_parse_call(raw: str) -> (str, bool) fails { std.json.Bad } {
 /// `send` delivers one line: an id-bearing request returns the server's response line,
 /// a notification line is delivered and returns an empty string.
 pub fn mcp_handshake(send: (str) -> Result<str, McpError>) -> Result<(), McpError> {
-    let params: str = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"plasma\",\"version\":\"0.2.43\"}}"
+    let params: str = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"plasma\",\"version\":\"0.2.44\"}}"
     let resp = send(mcp_request_line(1, "initialize", params))?
     let _ = mcp_response_line(resp)?
     let _ = send(mcp_notification_line("notifications/initialized"))?
