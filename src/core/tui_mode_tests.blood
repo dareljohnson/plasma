@@ -227,16 +227,16 @@ test "tui blocks a prompt until a model is configured" {
 }
 
 test "tui slash suggestions filter commands by prefix" {
-    assert tui_suggest("".clone()).len() == 0
-    assert tui_suggest("hello".clone()).len() == 0
-    let all = tui_suggest("/".clone())
+    assert tui_suggest("".clone(), []).len() == 0
+    assert tui_suggest("hello".clone(), []).len() == 0
+    let all = tui_suggest("/".clone(), [])
     assert all.len() == tui_commands().len()
     assert all.len() >= 10
-    let mo = tui_suggest("/mo".clone())
+    let mo = tui_suggest("/mo".clone(), [])
     assert mo.len() == 2
     assert mo[0].name == "/mode"
     assert mo[1].name == "/model"
-    assert tui_suggest("/model gpt".clone()).len() == 0
+    assert tui_suggest("/model gpt".clone(), []).len() == 0
 }
 
 test "tui slash list navigates with arrows, tab completes, enter runs the highlighted command" {
@@ -316,7 +316,7 @@ test "tui draws the slash command list with the highlighted row" {
 }
 
 test "tui slash list and help show command usage hints" {
-    let lines = tui_help_lines()
+    let lines = tui_help_lines([])
     assert lines.len() == tui_commands().len() + 1
     let all: str = ""
     for l in lines {
@@ -326,7 +326,7 @@ test "tui slash list and help show command usage hints" {
     assert all.contains("/mode [manual|auto-edits|auto|plan]")
     assert all.contains("/model [name]")
     assert all.contains("/mcp add <name> <command> [args...] | remove <name>")
-    let mo = tui_suggest("/mo".clone())
+    let mo = tui_suggest("/mo".clone(), [])
     assert mo[0].args == "[manual|auto-edits|auto|plan]"
     assert mo[1].args == "[name]"
     let state = tui_state_new()
@@ -1360,7 +1360,7 @@ test "tui image commands: /copy-image reports attached images and the picker lis
         assert state.lines[state.lines.len() - 1] == "no image #5 in this session (have 1)"
         tui_command(mut state, mut rt, "/copy-image nope".clone())
         assert state.lines[state.lines.len() - 1] == "usage: /copy-image [n]"
-        let all = tui_suggest("/".clone())
+        let all = tui_suggest("/".clone(), [])
         let names: str = ""
         for c in all {
             names.push(c.name.clone())
@@ -2567,7 +2567,7 @@ test "tui slash command catalogue offers /restart (#187)" {
         names.push(c.name.clone())
     }
     assert names.contains("/restart".clone())
-    let help = tui_help_lines()
+    let help = tui_help_lines([])
     let text: str = ""
     for l in help {
         text.push(l.clone())
@@ -2991,6 +2991,21 @@ test "tui /skills install installs a local skill directory and reports usage err
             all.push("\n")
         }
         assert all.contains("installed skill ui-skill")
+        state.input = "/ui-ski".clone()
+        tui_refresh_suggest(mut state)
+        assert state.suggest.len() == 1
+        assert state.suggest[0].desc == "UI skill"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_TAB))
+        assert state.input == "/ui-skill "
+        let line: str = "/ui-skill  \"two words\" --base dev"
+        assert tui_skill_name(state.skill_commands, line) == .Some("ui-skill".clone())
+        assert tui_skill_name(state.skill_commands, "/ui-skill-extra".clone()) is .None
+        let .Some(skill) = skills_find(skills_discover(ws.clone(), "".clone()), "ui-skill".clone()) else {
+            assert false
+            return
+        }
+        let prompt = tui_skill_prompt(skill, line)
+        assert prompt.contains("Body U") && prompt.ends_with(line)
         let installed = join_path(join_path(skills_project_root(ws.clone()), "ui-skill".clone()), "SKILL.md".clone())
         assert (fs_read_text_opt(installed) ?? "").contains("UI skill")
         // /skills lists the installed skill in its dialog
@@ -3342,4 +3357,24 @@ test "API keys entered in the TUI can be saved to the profile from the dialog, t
         }
         assert state3.models_edit == 0
     }
+}
+
+
+test "skill slash commands reserve builtins and aliases and accept bare invocations" {
+    let skills: Vec<SkillInfo> = []
+    for name in ["help".clone(), "settings".clone(), "bad name".clone(), "debug-and-fix".clone(), "debug-and-fix".clone()] {
+        skills.push(SkillInfo { name: name.clone(), description: "Debug".clone(), body: "".clone(), dir: "".clone(), source: "workspace".clone(), allowed_tools: [] })
+    }
+    let commands = tui_skill_commands(skills)
+    assert commands.len() == 1
+    assert tui_skill_name(commands, "/debug-and-fix".clone()) == .Some("debug-and-fix".clone())
+    // typing "/" lists the skill above the built-ins, so the eight-row menu window shows it
+    let sug = tui_suggest("/".clone(), commands.clone())
+    assert sug.len() == tui_commands().len() + 1
+    assert sug[0].name == "/debug-and-fix"
+    assert sug[1].name == "/help"
+    // a narrower prefix keeps the skill when it matches and drops it when it does not
+    assert tui_suggest("/hel".clone(), commands.clone())[0].name == "/help"
+    assert tui_suggest("/deb".clone(), commands.clone())[0].name == "/debug-and-fix"
+    assert tui_help_lines(commands).len() == tui_help_lines([]).len() + 1
 }

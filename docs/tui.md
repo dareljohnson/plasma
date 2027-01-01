@@ -36,6 +36,14 @@ complete, Enter to run the highlighted command).
 
 ## Slash commands
 
+Discovered skills appear alongside built-ins — listed first, so typing `/` shows them above
+the built-ins (the menu window shows eight rows; Up/Down scrolls through the rest). Narrow by
+prefix, and use Tab to complete or Enter to submit. For example, `/debug-and-fix "login fails" --base develop --env dev`
+loads the skill and sends its instructions and the invocation as a normal agent turn, not a shell command.
+Built-ins and aliases take precedence over skills of the same name. Skill commands use letters (ASCII),
+digits, dots, underscores and hyphens. The list refreshes at startup, on workspace changes and after
+`/skills install`. Run `/skills` to refresh after external changes.
+
 `/help` opens the full list in a scrollable dialog (the same catalogue the `/` list shows).
 
 | Command | Arguments | What it does |

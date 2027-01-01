@@ -114,11 +114,48 @@ pub fn tui_commands() -> Vec<TuiCommand> {
     ]
 }
 
+// Cache only menu metadata, never skill bodies. Built-ins and aliases take priority.
+priv fn tui_skill_commands(skills: Vec<SkillInfo>) -> Vec<TuiCommand> {
+    let names: Set<str> = Set.new()
+    let _ = names.insert("/settings".clone())
+    for c in tui_commands() {
+        let _ = names.insert(c.name.clone())
+    }
+    let out: Vec<TuiCommand> = []
+    for skill in skills {
+        let name: str = "/${skill.name}"
+        if skills_repo_name_ok(skill.name.clone()) && names.insert(name.clone()) {
+            out.push(TuiCommand { name, args: "[args...]".clone(), desc: skill.description.clone() })
+        }
+    }
+    out
+}
+
+priv fn tui_refresh_skills(mut s: TuiState, workspace: str) needs { std.sys.Fs, std.sys.Env } {
+    s.skill_commands = tui_skill_commands(skills_discover(workspace, skills_home(std.sys.Env.snapshot())))
+    tui_refresh_suggest(mut s)
+}
+
+// Resolve an exact command and preserve the original invocation (quotes, flags and spacing).
+priv fn tui_skill_name(commands: Vec<TuiCommand>, line: str) -> Option<str> {
+    for c in commands {
+        let n = c.name.len()
+        if line.starts_with(c.name) && (line.len() == n || line.byte(n) == ' ' || line.byte(n) == '\n' || line.byte(n) == '\t') {
+            return .Some(c.name[1..n].clone())
+        }
+    }
+    .None
+}
+
+priv fn tui_skill_prompt(skill: SkillInfo, line: str) -> str {
+    "Use the following skill for this invocation. Ask for missing required arguments.\nSkill ${skill.name} (directory: ${skill.dir})\n\n${skill.body}\n\nUser invocation:\n$line"
+}
+
 /// The `/help` output: the command catalogue rendered as aligned rows.
-pub fn tui_help_lines() -> Vec<str> {
+pub fn tui_help_lines(skills: Vec<TuiCommand>) -> Vec<str> {
     let out: Vec<str> = []
     out.push("Commands:".clone())
-    for c in tui_commands() {
+    for c in tui_suggest("/".clone(), skills) {
         let label: str = c.name.clone()
         if c.args.len() > 0 {
             label.push(" ")
@@ -137,11 +174,18 @@ pub fn tui_help_lines() -> Vec<str> {
 }
 
 /// Slash commands matching the current prompt text: only while it starts with "/" and has no
-/// space yet (a space starts the arguments); prefix match on the command name.
-pub fn tui_suggest(input: str) -> Vec<TuiCommand> {
+/// space yet (a space starts the arguments); prefix match on the command name. Installed
+/// skills come first so typing "/" shows them above the built-ins (#249): the menu window is
+/// eight rows and the built-in catalogue is longer than that.
+pub fn tui_suggest(input: str, skills: Vec<TuiCommand>) -> Vec<TuiCommand> {
     let out: Vec<TuiCommand> = []
     if !input.starts_with("/") || input.contains(" ") {
         return out
+    }
+    for c in skills {
+        if c.name.starts_with(input) {
+            out.push(c.clone())
+        }
     }
     for c in tui_commands() {
         if c.name.starts_with(input) {
@@ -153,7 +197,7 @@ pub fn tui_suggest(input: str) -> Vec<TuiCommand> {
 
 /// Recompute the suggestion list from `s.input` and reset the highlight to the first match.
 pub fn tui_refresh_suggest(mut s: TuiState) {
-    s.suggest = tui_suggest(s.input.clone())
+    s.suggest = tui_suggest(s.input.clone(), s.skill_commands)
     s.suggest_index = 0
 }
 
@@ -205,6 +249,7 @@ pub struct TuiState {
     pub modal_title: str
     pub modal_body: Vec<str>
     pub modal_options: Vec<str>
+    pub skill_commands: Vec<TuiCommand>
     pub suggest: Vec<TuiCommand>
     pub suggest_index: u64
     pub history: Vec<str>
@@ -352,6 +397,7 @@ pub fn tui_state_new() -> TuiState {
         modal_title: "",
         modal_body: [],
         modal_options: [],
+        skill_commands: [],
         suggest: [],
         suggest_index: 0,
         history: [],
@@ -4253,6 +4299,7 @@ pub fn tui_change_dir(mut s: TuiState, mut rt: Runtime, dir: str)
         },
     }
     rt.workspace = new_ws.clone()
+    tui_refresh_skills(mut s, new_ws.clone())
     rt.settings.cwd = new_ws.clone()
     rt.settings.project_dir = project_dir.clone()
     rt.checkpoints = checkpoint_store(project_dir.clone())
@@ -5076,7 +5123,8 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     let parts = line.split(" ")
     let cmd = parts[0].trim()
     if cmd == "/help" {
-        tui_info_open(mut s, "Help".clone(), tui_help_lines())
+        let rows = tui_help_lines(s.skill_commands)
+        tui_info_open(mut s, "Help".clone(), rows)
         return
     }
     if cmd == "/config" || cmd == "/settings" {
@@ -5666,10 +5714,13 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
                     s.lines.push(m)
                 },
             }
+            tui_refresh_skills(mut s, rt.workspace.clone())
             return
         }
         let home = skills_home(std.sys.Env.snapshot())
-        let text = skills_listing(skills_discover(rt.workspace.clone(), home))
+        let skills = skills_discover(rt.workspace.clone(), home)
+        s.skill_commands = tui_skill_commands(skills)
+        let text = skills_listing(skills)
         let lines: Vec<str> = []
         for l in text.split("\n") {
             if l.len() > 0 {
@@ -5862,6 +5913,7 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
     let wake = terminal.WakeChannel.open()
     let state = tui_state_new()
     state.workspace = rt.workspace.clone()
+    tui_refresh_skills(mut state, rt.workspace.clone())
     let poll_s = update_poll_interval_s(std.sys.Env.snapshot())
     if poll_s > 0 {
         state.update_next_ms = std.sys.Clock.now() / 1_000_000 + poll_s * 1000
@@ -6013,7 +6065,17 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
                 std.sync.Shared.with_mutex(ui, { mut u => tui_copy_result(mut u.state, text.clone()) })
             },
             .Some(.Submit { text }) => {
+                let prompt = text.clone()
                 if text.starts_with("/") {
+                    let name = std.sync.Shared.with_mutex(ui, { u => tui_skill_name(u.state.skill_commands, text) })
+                    if name is .Some(key) {
+                        let skills = skills_discover(rt.workspace.clone(), skills_home(std.sys.Env.snapshot()))
+                        if skills_find(skills, key) is .Some(skill) {
+                            prompt = tui_skill_prompt(skill, text)
+                        }
+                    }
+                }
+                if prompt.starts_with("/") {
                     let flags: (bool, bool) = std.sync.Shared.with_mutex(ui, { mut u => {
                         // Echo the command line into the transcript, then run it.
                         let echo: str = "> "
@@ -6042,7 +6104,7 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
                         let attached = rt.pending_images.len()
                         std.sync.Shared.with_mutex(ui, { mut u => tui_echo_user(mut u.state, text.clone(), attached) })
                         let settings = rt.settings.clone()
-                        tui_turn_with(ui, mut rt, text.clone(), { req, on_text => try { provider_stream_for_activity(settings, req.clone(), on_text, { => tui_activity_tick(ui) }, { t => tui_emit_event(ui, AgentEvent.ThinkingDelta { text: t.clone() }) })? } })
+                        tui_turn_with(ui, mut rt, prompt, { req, on_text => try { provider_stream_for_activity(settings, req.clone(), on_text, { => tui_activity_tick(ui) }, { t => tui_emit_event(ui, AgentEvent.ThinkingDelta { text: t.clone() }) })? } })
                     }
                 }
             },
