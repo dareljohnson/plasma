@@ -213,7 +213,7 @@ test "skills install from a repository archive: every skill, subdir filter, forc
         sk_write(repo.clone(), "README.md", "readme\n")
         // pack it as the repository tarball
         let archive = join_path(root.clone(), "repo.tar.gz")
-        let cmd = std.sys.argv_command(["tar".clone(), "-czf".clone(), archive.clone(), "-C".clone(), root.clone(), "repo-main".clone()])
+        let cmd = std.sys.argv_command([skills_tar_program(), "-czf".clone(), archive.clone(), "-C".clone(), root.clone(), "repo-main".clone()])
         cmd.stdout = std.sys.Stream.Capture
         cmd.stderr = std.sys.Stream.Capture
         cmd.timeout_ns = 60_000_000_000
@@ -284,6 +284,19 @@ test "skills install from a repository archive: every skill, subdir filter, forc
         match skills_install_source(ws.clone(), home.clone(), "no-such-skill-source".clone(), SkillInstallOptions { user_scope: false, force: false }) {
             .Ok(_) => assert false,
             .Err(e) => assert e.contains("skill source not found"),
+        }
+    }
+}
+
+test "skills tar program prefers the OS bsdtar on Windows (#203)" {
+    provide { std.sys.Host } {
+        let t = skills_tar_program()
+        assert t.len() > 0
+        if std.os.windows() {
+            // Windows 10+ ships bsdtar in System32, which accepts drive-letter paths; GNU tar does not
+            assert t.ends_with("tar.exe") || t == "tar"
+        } else {
+            assert t == "tar"
         }
     }
 }
