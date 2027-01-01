@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.54] - 2027-01-01
+
+### Fixed
+
+- keep source indentation in the transcript, with hanging indent and 4-column tabs (#253)
+
 ## [v0.2.53] - 2027-01-01
 
 ### Added
