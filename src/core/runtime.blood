@@ -77,6 +77,8 @@ priv fn runtime_new_with(settings: Settings, lenient: bool) -> Runtime
                 let loaded = session_load(settings.project_dir.clone(), sid.clone())
                 if loaded.len() > 0 {
                     state.messages = loaded
+                    // #162: a resumed session carries its recorded token usage into /cost
+                    state.usage = session_usage(settings.project_dir.clone(), sid.clone())
                     session_id = sid
                     resumed = true
                 }
