@@ -110,7 +110,7 @@ priv fn runtime_run_with(
     approve: ApprovalRequest -> ApprovalDecision,
     ask: AskRequest -> AskAnswer,
 ) -> TurnOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } fails { AgentError } {
-    runtime_run_dispatch(mut rt, prompt, stream, emit, approve, ask, { _label, _text => tool_err("Background tasks require interactive mode") })?
+    runtime_run_dispatch(mut rt, prompt, stream, emit, approve, ask, { _label, _text => tool_err("Background tasks require interactive mode") }, { _call => tool_err("run_shell: run_in_background is only available in the interactive TUI") })?
 }
 
 priv fn runtime_run_dispatch(
@@ -121,6 +121,7 @@ priv fn runtime_run_dispatch(
     approve: ApprovalRequest -> ApprovalDecision,
     ask: AskRequest -> AskAnswer,
     enqueue: (str, str) -> ToolOutcome,
+    spawn_shell: ToolCall -> ToolOutcome,
 ) -> TurnOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } fails { AgentError } {
     let project_dir = rt.settings.project_dir.clone()
     let session_id = rt.session_id.clone()
@@ -230,6 +231,10 @@ priv fn runtime_run_dispatch(
                         sub_usage = usage_add(sub_usage, pair.1)
                         pair.0
                     }
+                } else if name == "run_shell" && tool_arg_bool(call.arguments, "run_in_background") {
+                    // #271: a background shell starts through the injected hook (the interactive
+                    // TUI enqueues it on the shell board); print mode answers with an error.
+                    spawn_shell(call.clone())
                 } else if name.starts_with("mcp__") {
                     mcp_manager_call(mcp_mgr, name.clone(), call.arguments.clone())
                 } else {

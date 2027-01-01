@@ -1843,6 +1843,34 @@ test "a slash command echo gets one blank line of space above it, like a prompt 
     assert rows.contains("loaded: 0 instructions")
 }
 
+test "the /shells command is registered, the status bar counts running shells and notices use the warn colour (#271)" {
+    let names: str = ""
+    for c in tui_commands() {
+        names.push(c.name.clone())
+        names.push(" ")
+    }
+    assert names.contains("/shells ")
+    let help = tui_help_lines([])
+    let text: str = ""
+    for l in help {
+        text.push(l.clone())
+    }
+    assert text.contains("/shells")
+    // the status bar shows the running-shell count while shells are alive
+    let state = tui_state_new()
+    state.shell_status = " ⚙ 2 shells ".clone()
+    let app = tui.TestApp.new<TuiMsg>(100, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    assert app.text().contains("⚙ 2 shells")
+    // no count when no shell is running
+    let state2 = tui_state_new()
+    app.draw { mut v => tui_draw(state2.clone(), mut v) }
+    assert !app.text().contains("⚙")
+    // completion notices are drawn in the warn colour
+    let th = tui.Theme.dark(std.sys.ColorDepth.Truecolor)
+    assert tui_line_options("shell: #2 exited (exit 0) after 4s — /shells 2".clone(), th).foreground == th.warn.foreground
+}
+
 test "numbered diff reads the edited file: context lines, removed then added, write_file added" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("plasma_diff")?

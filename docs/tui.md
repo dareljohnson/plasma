@@ -82,6 +82,7 @@ digits, dots, underscores and hyphens. The list refreshes at startup, on workspa
 | `/memory` | | remembered rules (dialog) |
 | `/background` | `<prompt>` | start an independent background agent (a skill invocation like `/background /audit .` is supported); see [Background agents](#background-agents) |
 | `/tasks` | `[id\|cancel id\|retry id\|clear\|history]` | background agents: live dashboard when idle (Up/Down select, Enter details, `c` cancels, `r` retries, Esc closes), or a report / control command by id |
+| `/shells` | `[id\|kill id\|clear]` | background shells (`run_shell` with `run_in_background`): `list` running and finished shells with their status, output and exit; `/shells <id>` shows the last lines of its output; `/shells kill <id>` stops it; `/shells clear` drops finished ones |
 | `/skills` | `[install\|add <source> [--skill <name>] [--force] [--user]]` | discovered skills (dialog); `/skills install owner/repo[:subdir]`, a github.com URL, a local directory or `blood` installs skills; `--skill <name>` picks one skill by name (see [Configuration](configuration.md#instructions-memory-and-skills)) |
 | `/clear` | | clear the transcript and start a new session |
 | `/compact` | `[instructions]` | summarize the conversation now to free context — all but the last six messages — optionally focused by instructions (e.g. `/compact keep the parser decisions`) |
@@ -297,7 +298,10 @@ commands bypass the follow-up queue, so you can start or cancel an independent j
 /tasks history
 ```
 
-The status bar counts running and queued jobs. `/tasks` opens a live dashboard when idle
+The status bar counts running and queued jobs, and shows `⚙ N shells` while background shells
+are running (a completion notice `shell: #2 exited (exit 0) after 42s — /shells 2` is added to
+the transcript when one finishes, times out or is killed — see [Tools](tools.md#background-shells)).
+`/tasks` opens a live dashboard when idle
 (Up/Down select, Enter shows the report, `c` cancels, `r` retries, Esc closes). During a turn
 it prints a snapshot instead, leaving the prompt available. Reports include elapsed time, tool
 count, token usage and any worktree path. The dashboard totals tokens separately from the parent.

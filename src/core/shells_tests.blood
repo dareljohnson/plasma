@@ -1,0 +1,228 @@
+namespace plasma
+
+priv fn sh_job_of(board: std.sync.Mutex<ShellBoard>, id: u64) -> Option<ShJob> {
+    board.with { b => {
+        let found: Option<ShJob> = .None
+        for j in b.jobs {
+            if j.id == id {
+                found = .Some(j.clone())
+            }
+        }
+        found
+    } }
+}
+
+test "background shells: queue bounds, kill, rows, notices and /shells (#271)" {
+    let board = std.sync.Mutex.new(ShellBoard {})
+    let ws = "C:/ws".clone()
+    let r0 = board.with { mut b => sh_enqueue(mut b, ws.clone(), "   ".clone(), 0, "".clone()) }
+    assert r0.is_error
+    assert r0.content.contains("command is required")
+    // fill the eight slots; the ninth active shell is refused
+    for i in 0..8 {
+        let c: str = "echo "
+        std.text.push_u64(mut c, i)
+        let r = board.with { mut b => sh_enqueue(mut b, ws.clone(), c, 0, "say".clone()) }
+        assert !r.is_error
+    }
+    let r9 = board.with { mut b => sh_enqueue(mut b, ws.clone(), "echo 9".clone(), 0, "".clone()) }
+    assert r9.is_error
+    assert r9.content.contains("too many background shells")
+    let first = sh_job_of(board, 1)
+    assert first is .Some(f1) && f1.status == "queued" && f1.timeout_ms == 120_000
+    let now: u64 = 1_000_000
+    assert board.with { mut b => sh_claim(mut b, now) } is .Some(c1) && c1.id == 1 && c1.status == "running"
+    // the list, a running shell's record and its live output
+    let list1 = sh_command(board, "/shells".clone(), now)
+    assert list1.starts_with("/shells ID | /shells kill ID | /shells clear · 1 running · 8 shells")
+    assert list1.contains("#1 running ( · 0s · say") || list1.contains("#1 running · 0s · say")
+    let show1 = sh_command(board, "/shells 1".clone(), now)
+    assert show1.starts_with("#1 running · 0s · say")
+    assert show1.contains("(no output yet)")
+    sh_append_output(board, 1, "hello from shell\n".clone())
+    assert sh_command(board, "/shells 1".clone(), now).contains("hello from shell")
+    // kill a running shell: flagged for its worker
+    assert sh_command(board, "/shells kill 1".clone(), now).contains("killing shell #1")
+    assert sh_want_kill(board, 1)
+    sh_finish(board, 1, "exited".clone(), "exit 0".clone(), now + 42_000)
+    assert !sh_want_kill(board, 1)
+    let .Some(d1) = sh_job_of(board, 1) else {
+        assert false
+        return
+    }
+    assert sh_row(d1.clone(), now + 42_000) == "#1 exited (exit 0) · 42s · say"
+    assert sh_notice(d1.clone()) == "shell: #1 exited (exit 0) after 42s — /shells 1"
+    // kill a queued shell: cancelled before it started
+    assert sh_command(board, "/shells kill 2".clone(), now).contains("cancelled before it started")
+    let .Some(k2) = sh_job_of(board, 2) else {
+        assert false
+        return
+    }
+    assert k2.status == "killed"
+    assert sh_notice(k2) == "shell: #2 killed (killed before it started) after 0s — /shells 2"
+    // a finished shell is not running
+    assert sh_command(board, "/shells kill 1".clone(), now).contains("is not running")
+    assert sh_command(board, "/shells 99".clone(), now).contains("no shell #99")
+    // timeout wording
+    sh_finish(board, 3, "timed out".clone(), "limit 120s".clone(), now + 120_000)
+    let .Some(t3) = sh_job_of(board, 3) else {
+        assert false
+        return
+    }
+    assert sh_notice(t3.clone()) == "shell: #3 timed out (limit 120s) after 0s — /shells 3"
+    // clear drops finished shells and keeps the active ones
+    assert sh_command(board, "/shells clear".clone(), now) == "finished shells cleared"
+    let list2 = sh_command(board, "/shells".clone(), now)
+    assert !list2.contains("#1 ")
+    assert !list2.contains("#3 ")
+    assert list2.contains("#4 queued")
+    assert sh_command(board, "/shells clear".clone(), now) == "no finished shells to clear"
+    // the output cap keeps the head of the output and marks it truncated
+    sh_append_output(board, 4, "start\n".clone())
+    let big: str = "x".repeat(70_000)
+    sh_append_output(board, 4, big)
+    assert sh_job_of(board, 4) is .Some(b4) && b4.truncated && b4.output.len() <= 65_536 && b4.output.starts_with("start\n")
+    let _ = std.sync.Mutex.into_inner(move board)
+}
+
+test "background shells run a real command, capture output and stop on kill or timeout (#271)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_shells")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let board = std.sync.Mutex.new(ShellBoard {})
+        let r = board.with { mut b => sh_enqueue(mut b, ws.clone(), "echo bg-hello".clone(), 0, "say hello".clone()) }
+        assert !r.is_error
+        assert r.content == "Shell #1 started in the background. Use /shells 1 to read its output or /shells kill 1 to stop it."
+        let env = std.sys.Env.snapshot()
+        scope {
+            let worker = fork { provide { std.sys.Env.Fixed(env.clone()) } { sh_worker(board) } }
+            let st: str = ""
+            for _ in 0..240 {
+                st = match sh_job_of(board, 1) {
+                    .Some(j) => j.status.clone(),
+                    .None => "".clone(),
+                }
+                if st == "exited" {
+                    break
+                }
+                turn_pause(25)
+            }
+            assert st == "exited"
+            let done = sh_job_of(board, 1)
+            assert done is .Some(e1) && e1.detail == "exit 0" && e1.output.contains("bg-hello")
+            // kill a long-running shell: the worker aborts its process group
+            let long_cmd: str = if std.os.windows() {
+                "ping -n 30 127.0.0.1 >nul"
+            } else {
+                "sleep 30"
+            }
+            let r2 = board.with { mut b => sh_enqueue(mut b, ws.clone(), long_cmd.clone(), 0, "wait".clone()) }
+            assert !r2.is_error
+            let running: bool = false
+            for _ in 0..240 {
+                if sh_job_of(board, 2) is .Some(j2) && j2.status == "running" {
+                    running = true
+                    break
+                }
+                turn_pause(25)
+            }
+            assert running
+            let now_ms = std.sys.Clock.now() / 1_000_000
+            assert sh_command(board, "/shells kill 2".clone(), now_ms).contains("killing shell #2")
+            let killed: bool = false
+            for _ in 0..240 {
+                if sh_job_of(board, 2) is .Some(j2) && j2.status == "killed" {
+                    killed = true
+                    break
+                }
+                turn_pause(25)
+            }
+            assert killed
+            // a shell that outlives its timeout is aborted and reported as timed out
+            let r3 = board.with { mut b => sh_enqueue(mut b, ws.clone(), long_cmd.clone(), 500, "wait".clone()) }
+            assert !r3.is_error
+            let timed_out: bool = false
+            for _ in 0..240 {
+                if sh_job_of(board, 3) is .Some(j3) && j3.status == "timed out" {
+                    timed_out = true
+                    break
+                }
+                turn_pause(25)
+            }
+            assert timed_out
+            assert sh_job_of(board, 3) is .Some(t3) && t3.detail == "limit 500ms"
+            // stop the worker cleanly
+            board.with { mut b => { b.closing = true } }
+            std.tasks.Task.join_ok(move worker)
+        }
+        let _ = std.sync.Mutex.into_inner(move board)
+    }
+}
+
+test "run_shell with run_in_background goes to the shell hook instead of running synchronously (#271)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_shellhook")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rt = fake_runtime(std.r#test.TempDir.path(t), .Yolo)
+        let fake = fake_provider([
+            fake_tool_turn("Starting.", [ToolCall { id: "s1".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"echo hi\",\"description\":\"say hi\",\"run_in_background\":true}".clone() }]),
+            fake_text_turn("ok.".clone()),
+        ])
+        let got_cmd: str = ""
+        let got_label: str = ""
+        let outcome = runtime_run_dispatch(
+            mut rt,
+            "go".clone(),
+            { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+            { _ev => () },
+            { _req => .AllowOnce },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+            { _label, _text => tool_err("no background agents in this test") },
+            { call => {
+                got_cmd = tool_arg_str(call.arguments, "command") ?? ""
+                got_label = tool_arg_str(call.arguments, "description") ?? ""
+                tool_ok("Shell #1 started in the background.".clone())
+            } },
+        )?
+        assert outcome.text == "Starting.ok."
+        assert got_cmd == "echo hi"
+        assert got_label == "say hi"
+        // the model received the hook's text as the tool result
+        let second = fake.requests.get_cloned(1)
+        if second is .Some(req2) {
+            let last = req2.messages[req2.messages.len() - 1]
+            assert last is .Tool { content, .. } && content == "Shell #1 started in the background." && !(last is .Tool { is_error: true, .. })
+        } else {
+            assert false
+        }
+    }
+}
+
+test "run_in_background outside the interactive TUI reports an error to the model (#271)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_shellhook2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rt = fake_runtime(std.r#test.TempDir.path(t), .Yolo)
+        let fake = fake_provider([
+            fake_tool_turn("Starting.", [ToolCall { id: "s1".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"echo hi\",\"run_in_background\":true}".clone() }]),
+            fake_text_turn("ok.".clone()),
+        ])
+        let outcome = runtime_run_with(
+            mut rt,
+            "go".clone(),
+            { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+            { _ev => () },
+            { _req => .AllowOnce },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )?
+        assert outcome.text == "Starting.ok."
+        let second = fake.requests.get_cloned(1)
+        if second is .Some(req2) {
+            let last = req2.messages[req2.messages.len() - 1]
+            assert last is .Tool { content, .. } && content.contains("only available in the interactive TUI")
+        } else {
+            assert false
+        }
+    }
+}
