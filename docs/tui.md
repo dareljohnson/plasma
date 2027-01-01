@@ -19,7 +19,7 @@ level can all be set from inside the app.
 | `PageUp` / `PageDown` | scroll the transcript one window up / down |
 | mouse wheel | scroll the transcript; the view follows the tail again at the bottom |
 | drag on the transcript | select text — copied to the OS clipboard on release; drag the scrollbar to jump |
-| `Ctrl+C` | copy the selected transcript text; with no selection it quits |
+| `Ctrl+C` | copy the selected transcript text; with no selection the first press only asks to press again — a second `Ctrl+C` in a row quits (any other key cancels) |
 | `Ctrl+V` | attach a clipboard image to the next prompt, else insert clipboard text |
 | bracketed paste | insert pasted text into the prompt or the focused dialog edit field |
 
@@ -44,6 +44,7 @@ complete, Enter to run the highlighted command).
 | `/paste-image` | | attach an image from the clipboard to the next prompt |
 | `/copy-image` | `[n]` | copy an attached image back to the clipboard |
 | `/copy` | | copy the transcript to the clipboard |
+| `/copy-mode` | | select transcript lines with Up/Down from the keyboard and copy them — Enter copies, Esc cancels |
 | `/mcp` | `add <name> <command> [args...]` · `remove <name>` | MCP servers: status dialog, add or remove (saved to `.plasma/config.toml`) |
 | `/memory` | | remembered rules (dialog) |
 | `/skills` | | discovered skills (dialog) |
@@ -124,6 +125,30 @@ at startup.
 shows `[N image]` / `[N images]`); images are sent to vision-capable models as image parts.
 `/copy-image [n]` copies an attached image back to the clipboard; `/copy` copies the whole
 transcript as text.
+
+## Selecting and copying text
+
+- **Mouse** — drag over the transcript to select it (reverse video); the text is copied to the OS
+  clipboard when you release the button. The selection stays highlighted: `Ctrl+C` copies it
+  again, `Esc` or a click clears it.
+- **Keyboard (`/copy-mode`)** — for terminals where mouse drags do not reach the app: the last
+  transcript line is selected; `Up`/`Down` extend or shrink the selection a line at a time,
+  `PageUp`/`PageDown` ten lines, `Enter` copies the selected lines to the clipboard and `Esc` (or
+  `Ctrl+C`) cancels. The view scrolls to keep the cursor line visible.
+- **Whole transcript** — `/copy`.
+- **Paste** — `Ctrl+V` (clipboard text or an image) or the terminal's paste (bracketed paste);
+  pasted text goes into the prompt or the focused dialog edit field.
+
+`Ctrl+C` with no selection no longer quits at once: the first press shows “Press Ctrl+C again to
+quit” and any other key cancels it; a second `Ctrl+C` in a row quits (or use `/quit`).
+
+## While a turn is running
+
+You can keep typing while a turn streams or runs tools: the prompt edits as usual and `Enter`
+queues the message instead of starting a second turn. Queued messages are echoed as `queued> …`,
+counted on the activity line (`· 1 queued`), and submitted in order as soon as the turn ends.
+Bracketed paste, mouse-wheel scrolling and selection copy keep working during a turn too. The
+approval and ask dialogs still take their own keys (`y` / `a` / `n` / option number).
 
 ## Activity line and transcript
 

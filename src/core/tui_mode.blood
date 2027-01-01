@@ -91,6 +91,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/paste-image".clone(), args: "".clone(), desc: "attach an image from the clipboard to the next prompt".clone() },
         TuiCommand { name: "/copy-image".clone(), args: "[n]".clone(), desc: "copy an attached image back to the clipboard".clone() },
         TuiCommand { name: "/copy".clone(), args: "".clone(), desc: "copy the transcript to the clipboard".clone() },
+        TuiCommand { name: "/copy-mode".clone(), args: "".clone(), desc: "select transcript lines with Up/Down and copy them (Enter copies, Esc cancels)".clone() },
         TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
@@ -261,6 +262,12 @@ pub struct TuiState {
     pub sel_dragging: bool
     /// Set by `/restart`: the run loop closes the terminal host and relaunches Plasma (#187).
     pub restart: bool
+    /// Prompts typed while a turn is running (#195); submitted in order when the turn ends.
+    pub queue: Vec<str>
+    /// True after the first Ctrl+C with no selection: the next Ctrl+C quits (#196).
+    pub quit_armed: bool
+    /// Keyboard copy selection (#196): Up/Down pick transcript lines, Enter copies, Esc cancels.
+    pub sel_mode: bool
 }
 
 /// Normalized transcript selection bounds: from (start) to (end), inclusive lines.
@@ -374,6 +381,9 @@ pub fn tui_state_new() -> TuiState {
         sel_head_col: 0,
         sel_dragging: false,
         restart: false,
+        queue: [],
+        quit_armed: false,
+        sel_mode: false,
     }
 }
 
@@ -1604,6 +1614,12 @@ pub fn tui_activity_detail(s: TuiState) -> str {
         out.push(s.thinking.clone())
         out.push(" effort")
     }
+    if s.queue.len() > 0 {
+        // Prompts typed while the turn runs are waiting for the turn to finish (#195).
+        out.push(" · ")
+        std.text.push_u64(mut out, s.queue.len())
+        out.push(" queued")
+    }
     out.push(")")
     out
 }
@@ -1627,8 +1643,10 @@ pub fn tui_activity_line(s: TuiState) -> str {
 }
 
 /// Quiet-slice tick during a streaming model call: advance the activity spinner and repaint.
-priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) needs { std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) needs { std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     std.sync.Shared.with_mutex(ui, { mut u => {
+        // Read what the user types while the turn runs (#195): it edits the prompt and queues.
+        let _ = tui_busy_input(mut u)
         tui_activity_advance(mut u.state, std.sys.Clock.now() / 1_000_000)
         tui_paint(mut u)
     } })
@@ -2012,7 +2030,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             }
             v.span(tui_sanitize(s.status.clone()), tui.Style { foreground: tui_status_color(s.status.clone(), th) })
         }
-        v.text("Enter send · Tab complete · Shift+Tab mode · /help · /quit · Ctrl-C quits", .{ foreground: th.quiet.foreground })
+        v.text("Enter send · Tab complete · Shift+Tab mode · /help · /quit · Ctrl-C twice quits", .{ foreground: th.quiet.foreground })
     }
     if s.modal == 7 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
@@ -2242,7 +2260,7 @@ pub fn tui_selection_text(s: TuiState) -> str {
 /// transcript viewport is rows 1..=visible and columns 1..cols-2 (the scrollbar column belongs
 /// to scrolling).
 pub fn tui_mouse_select(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32, cols: u64, rows_total: u64) -> Option<str> {
-    if s.modal != 0 {
+    if s.modal != 0 || s.sel_mode {
         s.sel_dragging = false
         return .None
     }
@@ -2311,6 +2329,123 @@ pub fn tui_mouse_select(mut s: TuiState, kind: u8, button: u8, col: u32, row: u3
     .None
 }
 
+/// Leave keyboard copy mode (#196): `keep` keeps the highlighted selection, else clears it.
+priv fn tui_copy_mode_exit(mut s: TuiState, keep: bool) {
+    s.sel_mode = false
+    if !keep {
+        s.sel_anchor_line = -1
+        s.sel_head_line = -1
+    }
+    s.status = "ready".clone()
+}
+
+/// Move the copy-mode cursor (#196): the head moves `delta` lines from its current line (clamped
+/// to the transcript) while the anchor line stays put. Whole lines stay selected in both
+/// directions: the column roles swap when the head moves above the anchor.
+pub fn tui_copy_mode_move(mut s: TuiState, delta: i64) {
+    let n = s.lines.len()
+    if n == 0 || !s.sel_mode {
+        return
+    }
+    let last = n.to_i64() - 1
+    let cur: i64 = if s.sel_head_line < 0 { last } else { s.sel_head_line }
+    let next = cur + delta
+    if next < 0 {
+        next = 0
+    }
+    if next > last {
+        next = last
+    }
+    let anchor: i64 = if s.sel_anchor_line < 0 { last } else { s.sel_anchor_line }
+    s.sel_head_line = next
+    let ni = next.to_u64()
+    let ai = anchor.to_u64()
+    if next >= anchor {
+        // the anchor is the first line of the selection, the head the last
+        s.sel_anchor_col = 0
+        s.sel_head_col = s.lines[ni].len().to_i64()
+    } else {
+        // the head is the first line, the anchor the last
+        s.sel_head_col = 0
+        s.sel_anchor_col = s.lines[ai].len().to_i64()
+    }
+}
+
+/// Keys while keyboard copy mode is active (#196): Up/Down move one line, PageUp/PageDown ten,
+/// Enter copies the selected lines, Esc or Ctrl+C cancels.
+pub fn tui_copy_mode_key(mut s: TuiState, code: u32, mods: u8) -> TuiStep {
+    if code == terminal.KEY_ESCAPE || ((mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C' || code == 3)) {
+        tui_copy_mode_exit(mut s, false)
+        return .Idle
+    }
+    if code == terminal.KEY_UP {
+        tui_copy_mode_move(mut s, -1)
+        return .Idle
+    }
+    if code == terminal.KEY_DOWN {
+        tui_copy_mode_move(mut s, 1)
+        return .Idle
+    }
+    if code == terminal.KEY_PAGE_UP {
+        tui_copy_mode_move(mut s, -10)
+        return .Idle
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        tui_copy_mode_move(mut s, 10)
+        return .Idle
+    }
+    if code == terminal.KEY_ENTER {
+        let text = tui_selection_text(s)
+        tui_copy_mode_exit(mut s, true)
+        if text.len() == 0 {
+            return .Idle
+        }
+        return .CopyText { text }
+    }
+    .Idle
+}
+
+/// Display row range (first row, row count) of source line `li` as the transcript currently draws
+/// it (#196): a selected line is one row, a table block is its block span.
+pub fn tui_line_display_span(s: TuiState, cols: u64, li: u64) -> (u64, u64) {
+    let width = tui_wrap_width(cols)
+    let md = TuiMdState { in_code: false, lang: "".clone() }
+    let base: u64 = 0
+    let i: u64 = 0
+    while i < s.lines.len() {
+        let (span, adv) = tui_draw_item_span(s, i, width, mut md)
+        if li >= i && li < i + adv {
+            return (base, span)
+        }
+        base += span
+        i += adv
+    }
+    (base, 1)
+}
+
+/// Keep the copy-mode cursor line inside the transcript viewport (#196): scrolls the view so the
+/// head line is visible when it moves above the top or below the bottom.
+pub fn tui_copy_mode_reveal(mut s: TuiState, cols: u64, rows_total: u64) {
+    if !s.sel_mode || s.sel_head_line < 0 {
+        return
+    }
+    let visible = tui_visible_rows(s, cols, rows_total)
+    if visible == 0 {
+        return
+    }
+    let total = tui_display_rows(s, cols)
+    let tail = total.saturating_sub(visible)
+    let back = if s.scroll_back > tail { tail } else { s.scroll_back }
+    let top = tail - back
+    let (row, span) = tui_line_display_span(s, cols, s.sel_head_line.to_u64())
+    if row < top {
+        s.scroll_back = tail - row
+    } else if row + span > top + visible {
+        let want_top = row + span - visible
+        s.scroll_back = tail.saturating_sub(want_top)
+    }
+}
+
 /// Draw one transcript line with the byte range start..end highlighted in reverse video
 /// (mouse text selection); the rest of the line is plain text.
 priv fn tui_draw_selected_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme, start: u64, end: u64) {
@@ -2341,6 +2476,40 @@ pub fn tui_transcript_text(s: TuiState) -> str {
     out
 }
 
+/// Copy `text` to the OS clipboard and echo the outcome in the transcript (#196): used by mouse
+/// selection release, keyboard copy mode, Ctrl+C on a selection, the `/copy` command and the
+/// input read while a turn is running.
+pub fn tui_copy_result(mut s: TuiState, text: str) needs { std.sys.Process } {
+    let n = text.len()
+    if clipboard_write_text(text.clone()) {
+        let msg: str = "copied "
+        std.text.push_u64(mut msg, n)
+        msg.push(" characters to the clipboard")
+        s.lines.push(msg)
+    } else {
+        s.lines.push("could not copy to the clipboard".clone())
+    }
+}
+
+/// Queue a prompt typed while a turn is running (#195): echoed as `queued> ...` now and submitted
+/// in order when the turn ends.
+pub fn tui_queue_push(mut s: TuiState, text: str) {
+    s.queue.push(text.clone())
+    let l: str = "queued> "
+    l.push(text.clone())
+    s.lines.push(l)
+}
+
+/// Take the next prompt queued while a turn was running (#195); `.None` when the queue is empty.
+pub fn tui_queue_take(mut s: TuiState) -> Option<str> {
+    if s.queue.len() == 0 {
+        return .None
+    }
+    let text = s.queue[0].clone()
+    s.queue = s.queue.slice(1, s.queue.len())
+    .Some(text)
+}
+
 /// Handle one key at the prompt (editing and submit).
 pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     let .Key { code, mods, kind, .. } = ev else {
@@ -2349,20 +2518,33 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     if kind == terminal.KEY_RELEASE {
         return .Idle
     }
+    if s.sel_mode {
+        // Keyboard copy selection (#196) owns the keys until Enter copies or Esc cancels.
+        return tui_copy_mode_key(mut s, code, mods)
+    }
     if (mods & terminal.MOD_CTRL) != 0 {
         if code == 'c' || code == 'C' || code == 3 {
             // Ctrl+C (and Ctrl+Shift+C) copies the selected transcript text instead of quitting
-            // (#172); with no selection it still quits.
+            // (#172). With no selection the first Ctrl+C only arms the quit (#196): an accidental
+            // Ctrl+C must not close the app — a second Ctrl+C quits.
             if tui_sel_bounds(s).is_some() {
                 return .CopyText { text: tui_selection_text(s) }
             }
-            return .Quit
+            if s.quit_armed {
+                return .Quit
+            }
+            s.quit_armed = true
+            s.lines.push("Press Ctrl+C again to quit, or press any other key to cancel.".clone())
+            return .Idle
         }
+        s.quit_armed = false
         if code == 'v' || code == 'V' || code == 22 {
             return .PasteClipboard
         }
         return .Idle
     }
+    // Any other key cancels a pending quit (#196).
+    s.quit_armed = false
     if s.modal == 3 {
         return tui_settings_key(mut s, code)
     }
@@ -2800,7 +2982,75 @@ priv fn tui_poll_paste(mut u: TuiUi, span: std.bytes.Span) {
     let raw = std.text.from_utf8_lossy(rx[off..off + len])
     tui_apply_paste(mut u.state, raw)
 }
+/// Read input while a turn is running (#195) without blocking: typing edits the prompt, Enter
+/// queues the message for after the turn, bracketed paste and mouse scrolling/selection keep
+/// working. Modal keys are left to the approval and ask waits. A Ctrl+C quit is ignored mid-turn.
+priv fn tui_busy_input(mut u: TuiUi) -> bool needs { std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    if !u.state.busy || u.state.modal != 0 {
+        return false
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let _ready = u.r.poll_host(mut u.h, u.wake, u.h.now(), mut scratch)
+    let events: Vec<terminal.Event> = []
+    u.r.step_bytes(b"", u.h.now(), mut events)
+    if events.len() == 0 {
+        return false
+    }
+    let changed: bool = false
+    for i in 0..events.len() {
+        let ev = events[i]
+        match ev {
+            terminal.Event.Paste { span } => {
+                tui_poll_paste(mut u, span)
+                continue
+            },
+            terminal.Event.Mouse { kind, button, col, row, .. } => {
+                let ws = u.h.size()
+                let cw = ws.ws_col.to_u64()
+                let rh = ws.ws_row.to_u64()
+                let consumed = tui_mouse_apply(mut u.state, kind, button, col, row, cw, rh)
+                if !consumed {
+                    match tui_mouse_select(mut u.state, kind, button, col, row, cw, rh) {
+                        .Some(text) => {
+                            tui_copy_result(mut u.state, text.clone())
+                            changed = true
+                        },
+                        .None => (),
+                    }
+                }
+                continue
+            },
+            _ => (),
+        }
+        let step = tui_key_step(mut u.state, ev)
+        match step {
+            .Submit { text } => {
+                // Enter while busy queues the prompt instead of starting a second turn (#195).
+                tui_queue_push(mut u.state, text.clone())
+                changed = true
+            },
+            .CopyText { text } => {
+                tui_copy_result(mut u.state, text.clone())
+                changed = true
+            },
+            _ => (),
+        }
+    }
+    if changed {
+        let ws2 = u.h.size()
+        tui_scroll_clamp(mut u.state, ws2.ws_col.to_u64(), ws2.ws_row.to_u64())
+    }
+    changed
+}
+
 priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    // A prompt queued while the last turn was running (#195) goes first, before waiting for input.
+    if !u.state.busy {
+        match tui_queue_take(mut u.state) {
+            .Some(text) => return .Some(.Submit { text }),
+            .None => (),
+        }
+    }
     let batch = tui_wait_events(mut u)?
     for i in 0..batch.len() {
         let ev = batch[i]
@@ -2843,12 +3093,18 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
     // PageUp/PageDown add rows above the tail without knowing the viewport height; clamp here.
     let ws2 = u.h.size()
     tui_scroll_clamp(mut u.state, ws2.ws_col.to_u64(), ws2.ws_row.to_u64())
+    if u.state.sel_mode {
+        // Keyboard copy selection (#196): keep the selected line inside the viewport.
+        tui_copy_mode_reveal(mut u.state, ws2.ws_col.to_u64(), ws2.ws_row.to_u64())
+    }
     .Some(.Idle)
 }
 
 /// Apply one engine event on the UI thread and repaint immediately.
-priv fn tui_emit_event(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, ev: AgentEvent) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn tui_emit_event(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, ev: AgentEvent) needs { std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     std.sync.Shared.with_mutex(ui, { mut u => {
+        // Events arrive between stream reads too: keep reading what the user types (#195).
+        let _ = tui_busy_input(mut u)
         tui_apply_event(mut u.state, ev.clone())
         tui_paint(mut u)
     } })
@@ -2858,7 +3114,7 @@ priv fn tui_emit_event(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, ev: AgentEven
 /// computed from the workspace file first (the event handler itself cannot read files), then
 /// the event goes to the UI thread as usual.
 priv fn tui_emit_turn_event(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, ev: AgentEvent, workspace: str)
-    needs { std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    needs { std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     match ev.clone() {
         .ToolFinished { call, content: _, is_error } => {
             if !is_error && (call.name == "edit_file" || call.name == "write_file") {
@@ -3721,6 +3977,7 @@ pub fn tui_resume_session(mut s: TuiState, mut rt: Runtime, which: str) needs { 
     s.lines = []
     s.sel_anchor_line = -1
     s.sel_head_line = -1
+    s.sel_mode = false
     s.scroll_back = 0
     tui_push_start_lines(mut s, rt)
     tui_push_history(mut s, rt)
@@ -4327,14 +4584,26 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     if cmd == "/copy" {
         // Copy the whole transcript (all visible rows) to the OS clipboard as plain text.
         let text: str = tui_transcript_text(s)
-        if clipboard_write_text(text.clone()) {
-            let msg: str = "copied "
-            std.text.push_u64(mut msg, text.len())
-            msg.push(" characters to the clipboard")
-            s.lines.push(msg)
-        } else {
-            s.lines.push("could not copy to the clipboard".clone())
+        tui_copy_result(mut s, text.clone())
+        return
+    }
+    if cmd == "/copy-mode" {
+        // Keyboard copy selection (#196): a way to select and copy transcript lines that works
+        // without mouse reporting. The last line is selected first; Up/Down extend the range.
+        if s.lines.len() == 0 {
+            s.lines.push("nothing to copy yet".clone())
+            return
         }
+        s.sel_mode = true
+        s.sel_dragging = false
+        s.quit_armed = false
+        let last = s.lines.len() - 1
+        s.sel_anchor_line = last.to_i64()
+        s.sel_anchor_col = 0
+        s.sel_head_line = last.to_i64()
+        s.sel_head_col = s.lines[last].len().to_i64()
+        s.scroll_back = 0
+        s.status = "copy mode: Up/Down select lines · Enter copies · Esc cancels".clone()
         return
     }
     if cmd == "/clear" {
@@ -4357,6 +4626,8 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         s.lines = []
         s.sel_anchor_line = -1
         s.sel_head_line = -1
+        s.sel_mode = false
+        s.queue = []
         tui_push_start_lines(mut s, rt)
         return
     }
@@ -4780,21 +5051,10 @@ pub fn tui_run(mut rt: Runtime) -> u8
                 std.sync.Shared.with_mutex(ui, { mut u => tui_clipboard_paste(mut u.state, mut rt) })
             },
             .Some(.CopyText { text }) => {
-                // Mouse selection released or Ctrl+C on a selection: copy the selected text to
-                // the OS clipboard. The selection stays highlighted so Ctrl+C copies it again
-                // and Esc (or a click) clears it (#172).
-                let n = text.len()
-                let ok = clipboard_write_text(text.clone())
-                std.sync.Shared.with_mutex(ui, { mut u => {
-                    if ok {
-                        let msg: str = "copied "
-                        std.text.push_u64(mut msg, n)
-                        msg.push(" characters to the clipboard")
-                        u.state.lines.push(msg)
-                    } else {
-                        u.state.lines.push("could not copy to the clipboard".clone())
-                    }
-                } })
+                // Mouse selection released, keyboard copy mode or Ctrl+C on a selection: copy the
+                // selected text to the OS clipboard. The selection stays highlighted so Ctrl+C
+                // copies it again and Esc (or a click) clears it (#172, #196).
+                std.sync.Shared.with_mutex(ui, { mut u => tui_copy_result(mut u.state, text.clone()) })
             },
             .Some(.Submit { text }) => {
                 if text.starts_with("/") {
