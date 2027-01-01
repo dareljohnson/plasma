@@ -58,7 +58,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, http.Tls, http.HostLookup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { ConfigError, std.sys.IoError, cli.Usage } {
+priv fn run_cli() -> u8 needs { std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, http.Tls, http.HostLookup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { ConfigError, std.sys.IoError, cli.Usage } {
     let args = cli.parse<Cli>(std.os.args())?
     let options = CliOptions {
         print: args.print,

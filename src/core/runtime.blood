@@ -110,6 +110,18 @@ priv fn runtime_run_with(
     approve: ApprovalRequest -> ApprovalDecision,
     ask: AskRequest -> AskAnswer,
 ) -> TurnOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } fails { AgentError } {
+    runtime_run_dispatch(mut rt, prompt, stream, emit, approve, ask, { _label, _text => tool_err("Background tasks require interactive mode") })?
+}
+
+priv fn runtime_run_dispatch(
+    mut rt: Runtime,
+    move prompt: str,
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
+    emit: AgentEvent -> (),
+    approve: ApprovalRequest -> ApprovalDecision,
+    ask: AskRequest -> AskAnswer,
+    enqueue: (str, str) -> ToolOutcome,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } fails { AgentError } {
     let project_dir = rt.settings.project_dir.clone()
     let session_id = rt.session_id.clone()
     let system_text: str = rt.system_prompt.clone()
@@ -211,6 +223,8 @@ priv fn runtime_run_with(
                     let task_desc = tool_arg_str(call.arguments, "description") ?? "task"
                     if task_prompt.trim().len() == 0 {
                         tool_err("task: prompt is required")
+                    } else if tool_arg_bool(call.arguments, "run_in_background") {
+                        enqueue(task_desc, task_prompt)
                     } else {
                         let pair = subagent_run(SubagentRequest { workspace: workspace.clone(), description: task_desc, prompt: task_prompt, model: model_name.clone() }, gate_for_sub.clone(), sub_stream, ask)
                         sub_usage = usage_add(sub_usage, pair.1)

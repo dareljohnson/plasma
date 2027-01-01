@@ -1,0 +1,69 @@
+namespace plasma
+
+// Only the owner thread touches the terminal. A bounded mailbox carries worker events
+// and interactive requests; the conversation is handed back once, after the turn.
+priv struct TurnMailbox {
+    events: Vec<AgentEvent> = []
+    approval: Option<ApprovalRequest> = .None
+    question: Option<AskRequest> = .None
+    decision: Option<ApprovalDecision> = .None
+    answer: Option<AskAnswer> = .None
+    cancelled: bool = false
+    done: bool = false
+}
+
+priv fn turn_pause(ms: i64) needs { std.tasks.Tasks } {
+    if (try { std.tasks.sleep(std.time.millis(ms))? }) is .Err(_) { return }
+}
+
+priv fn turn_post(box: std.sync.Mutex<TurnMailbox>, ev: AgentEvent) needs { std.tasks.Tasks } {
+    loop {
+        let sent = box.with { mut m => {
+            if m.events.len() < 128 {
+                m.events.push(ev.clone())
+                true
+            } else { false }
+        } }
+        if sent { break }
+        turn_pause(5)
+    }
+}
+
+priv fn turn_worker(box: std.sync.Mutex<TurnMailbox>, board: std.sync.Mutex<BgBoard>, mut rt: Runtime, prompt: str) -> Result<TurnOutcome, AgentError>
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
+    let settings = rt.settings.clone()
+    settings.model = rt.model.clone()
+    let gate = rt.gate.clone()
+    let ws = rt.workspace.clone()
+    let res = try { runtime_run_dispatch(mut rt, prompt.clone(),
+        { req, on_text => try { provider_stream_for_activity(settings, req.clone(), on_text,
+            { => box.with { mut m => !m.cancelled } },
+            { t => turn_post(box, .ThinkingDelta { text: t.clone() }) })? } },
+        { ev => turn_post(box, ev) },
+        { req => {
+            box.with { mut m => m.approval = .Some(req.clone()) }
+            let decision: ApprovalDecision = .Deny
+            loop {
+                let reply = box.with { mut m => std.mem.replace(mut m.decision, .None) }
+                if reply is .Some(d) { decision = d.clone()
+                    break }
+                turn_pause(15)
+            }
+            decision
+        } },
+        { req => {
+            box.with { mut m => m.question = .Some(req.clone()) }
+            let answer = AskAnswer { selected: [], cancelled: true }
+            loop {
+                let reply = box.with { mut m => std.mem.replace(mut m.answer, .None) }
+                if reply is .Some(a) { answer = a.clone()
+                    break }
+                turn_pause(15)
+            }
+            answer
+        } },
+        { label, text => board.with { mut b => bg_enqueue(mut b, settings, gate, ws, label, text) } },
+    )? }
+    box.with { mut m => m.done = true }
+    res
+}

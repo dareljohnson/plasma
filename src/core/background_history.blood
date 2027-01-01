@@ -1,0 +1,36 @@
+namespace plasma
+
+// History is display-only. Never deserialize a job, credentials, prompt or permission gate.
+priv fn bg_history(ws: str, record: str) -> str needs { std.sys.Fs } {
+    let .Some(dir) = ws_resolve(ws, ".plasma") else { return "History unavailable" }
+    let .Some(path) = ws_resolve(ws, ".plasma/background.log") else { return "History unavailable" }
+    let .Some(lock) = ws_resolve(ws, ".plasma/background.lock") else { return "History unavailable" }
+    let res: Result<str, std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.with_lock(lock, .Exclusive, { => {
+            let prev = match try { std.sys.Fs.stat(path)? } {
+                .Ok(st) if st.len <= 524288 => fs_read_text_opt(path) ?? "",
+                _ => "".clone(),
+            }
+            if record.is_empty() {
+                if prev.is_empty() { "No task history".clone() } else { prev }
+            } else {
+                let next = if prev.len() + record.len() + 1 > 524288 { "".clone() } else { prev }
+                next.push(record)
+                next.push("\n")
+                std.sys.write_text(path, next)?
+                "".clone()
+            }
+        } })?
+    }
+    match move res {
+        .Ok(text) => text,
+        .Err(_) => "History unavailable".clone(),
+    }
+}
+
+priv fn bg_record(j: BgJob) -> str {
+    let tokens = j.usage.input_tokens + j.usage.output_tokens
+    let summary = "#${j.id} ${j.status} · ${j.tools} tools · $tokens tokens · ${j.tree}\n${j.result}"
+    truncate_middle(redact_text(summary), 35000)
+}
