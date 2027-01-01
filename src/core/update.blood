@@ -941,6 +941,23 @@ pub fn update_poll_apply(env: std.sys.EnvMap) -> Option<str>
     }
 }
 
+/// #265: the release tag the idle poll would install now, if any. Only installed copies with
+/// auto-update allowed announce an available release before the download starts, so a dev
+/// build or `PLASMA_AUTO_UPDATE=0` stays silent.
+pub fn update_poll_announce(env: std.sys.EnvMap) -> Option<str>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process } {
+    if !update_auto_allowed(env.clone()) {
+        return .None
+    }
+    let .Some(self_path) = update_self_path() else {
+        return .None
+    }
+    if !update_is_installed(self_path) {
+        return .None
+    }
+    update_latest_newer(env)
+}
+
 /// Installed clients automatically pick up newly released fixes on startup (best effort, silent
 /// when up to date). PLASMA_AUTO_UPDATE=0 disables it; dev builds are never replaced.
 priv fn update_maybe_auto(env: std.sys.EnvMap) -> ()

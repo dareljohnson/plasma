@@ -1764,6 +1764,47 @@ test "End and Ctrl+End jump to the transcript end after scrolling up; Home jumps
     assert state.scroll_back == 0
 }
 
+test "an installed update asks before restarting: Enter restarts, Esc keeps working (#265)" {
+    let state = tui_state_new()
+    state.update_ready_tag = "v0.2.56".clone()
+    let app = tui.TestApp.new<TuiMsg>(100, 26)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    // the status bar points at /restart while the update is ready
+    assert app.text().contains("update ready v0.2.56 · /restart")
+    // the idle gate opens the dialog only without a running turn, dialog, queue or typed text
+    assert tui_update_prompt_due(state.update_ready_tag.clone(), false, 0, "".clone(), 0, state.update_dismissed)
+    assert !tui_update_prompt_due(state.update_ready_tag.clone(), true, 0, "".clone(), 0, state.update_dismissed)
+    assert !tui_update_prompt_due(state.update_ready_tag.clone(), false, 0, "typing".clone(), 0, state.update_dismissed)
+    state.modal = 8
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let dialog = app.text()
+    assert dialog.contains("Update ready — restart Plasma?")
+    assert dialog.contains("Update v0.2.56 is installed. Restart now to use it?")
+    assert dialog.contains("Enter — restart now  ·  Esc — later (/restart any time)")
+    // Esc: keep working; the dialog does not come back this session, /restart stays the way
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert state.modal == 0
+    assert state.update_dismissed
+    assert !tui_update_prompt_due(state.update_ready_tag.clone(), false, state.modal, "".clone(), 0, state.update_dismissed)
+    assert state.lines[state.lines.len() - 1].contains("restart later with /restart")
+    // Enter: the dialog submits /restart (which restarts and resumes the session)
+    let s2 = tui_state_new()
+    s2.update_ready_tag = "v0.2.56".clone()
+    s2.modal = 8
+    let step = tui_key_step(mut s2, tui_key(terminal.KEY_ENTER))
+    match step {
+        .Submit { text } => assert text == "/restart",
+        _ => assert false,
+    }
+    assert s2.modal == 0
+    // other keys leave the dialog open without touching the prompt
+    let s3 = tui_state_new()
+    s3.modal = 8
+    let _ = tui_key_step(mut s3, tui_key('x'))
+    assert s3.modal == 8
+    assert s3.input.len() == 0
+}
+
 test "numbered diff reads the edited file: context lines, removed then added, write_file added" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("plasma_diff")?
