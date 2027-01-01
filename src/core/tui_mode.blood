@@ -5506,7 +5506,7 @@ pub fn tui_restart_argv(self_path: str, args: Vec<str>, workspace: str, session_
 /// Relaunch Plasma for `/restart` (#187), after the TUI host is closed and the terminal is
 /// restored: run this binary again with the `tui_restart_argv` arguments, inheriting the
 /// terminal, and wait for it. Returns the new process's exit status.
-priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let self_path: str = match update_self_path() {
         .Some(p) => p.clone(),
         .None => "".clone(),
@@ -5514,6 +5514,11 @@ priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, st
     if self_path.len() == 0 {
         std.sys.Stdio.eprintln("plasma: could not locate the running plasma binary to restart")
         return 1
+    }
+    // #238: the relaunched process starts right away — clear the double-launch debounce so the
+    // new window is admitted instead of being taken for a second click.
+    if rt.settings.global_dir.len() > 0 {
+        tui_launch_stamp_write(tui_launch_stamp_path(rt.settings.global_dir.clone()), 0)
     }
     let words = tui_restart_argv(self_path.clone(), std.os.args(), rt.workspace.clone(), rt.session_id.clone())
     let argv: Vec<std.bytes.Bytes> = []
@@ -5537,12 +5542,43 @@ priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, st
     }
 }
 
+/// A launch within this window of the previous one is the same double-click (#221, #238).
+pub fn tui_launch_debounce_ns() -> u64 {
+    2_500_000_000
+}
+
+/// True when a launch at `now_ns` follows the previous launch `last_ns` by less than the debounce
+/// window — a double-click on the Start icon rather than a deliberate second terminal (#238).
+pub fn tui_launch_too_soon(now_ns: u64, last_ns: u64) -> bool {
+    now_ns >= last_ns && now_ns - last_ns < tui_launch_debounce_ns()
+}
+
+/// Stamp file of the last interactive launch: `<global dir>/plasma.lock`.
+priv fn tui_launch_stamp_path(global_dir: str) -> str {
+    join_path(global_dir, "plasma.lock".clone())
+}
+
+/// Launch stamp in ns (0 when missing or unreadable).
+priv fn tui_launch_stamp_read(path: str) -> u64 needs { std.sys.Fs } {
+    let text = fs_read_text_opt(path.clone()) ?? ""
+    std.num.parse_u64(text.trim().clone()) ?? 0
+}
+
+priv fn tui_launch_stamp_write(path: str, ns: u64) needs { std.sys.Fs } {
+    let s: str = ""
+    std.text.push_u64(mut s, ns)
+    match try { std.sys.Fs.write(path.clone(), std.bytes.of_str(s))? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
 /// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
-/// Single-instance entry point of the interactive TUI (#221): one interactive Plasma per user.
-/// The TUI holds an exclusive, non-blocking advisory lock on `<global dir>/plasma.lock` for as
-/// long as it runs, so a second launch (e.g. double-clicking the Start icon while the first
-/// window is still opening) exits at once instead of opening a second Plasma terminal. The OS
-/// drops the lock when the process ends, so a crash never leaves a stale lock behind.
+/// Double launches count once (#221, #238): the launch time is kept in `<global dir>/plasma.lock`
+/// and a second start within `tui_launch_debounce_ns()` of the last one (a double-click on the
+/// Start icon) exits at once. After that window any number of Plasma terminals can run side by
+/// side, like other coding-agent CLIs — and `/restart` is admitted because it clears the stamp.
+/// The stamp file is only locked for the moment it is read and written.
 pub fn tui_run(mut rt: Runtime) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
@@ -5557,20 +5593,30 @@ pub fn tui_run(mut rt: Runtime) -> u8
     if !ready {
         return tui_run_locked(mut rt)
     }
-    let lock_path = join_path(lock_dir, "plasma.lock".clone())
-    let res: Result<u8, std.sys.IoError> = try {
-        std.sys.Fs.with_lock(lock_path.clone(), .ExclusiveNonBlocking, { => tui_run_locked(mut rt) })?
-    }
-    match move res {
-        .Ok(code) => code,
-        .Err(e) => {
-            if e.kind is .WouldBlock {
-                std.sys.Stdio.eprintln("plasma: another Plasma window is already open — close it first (or use `plasma -p` for a one-shot run)")
-                0
+    let stamp_path = tui_launch_stamp_path(lock_dir)
+    let gate: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.with_lock(stamp_path.clone(), .Exclusive, { =>
+            let now_ns = std.sys.Clock.now()
+            let last = tui_launch_stamp_read(stamp_path.clone())
+            if tui_launch_too_soon(now_ns, last) {
+                false
             } else {
-                std.sys.Stdio.eprintln("plasma: could not open the single-instance lock $lock_path: $e")
-                1
+                tui_launch_stamp_write(stamp_path.clone(), now_ns)
+                true
             }
+        })?
+    }
+    match move gate {
+        .Ok(admitted) => {
+            if !admitted {
+                std.sys.Stdio.eprintln("plasma: a Plasma window was just opened — wait a moment and run plasma again to open another terminal")
+                return 0
+            }
+            tui_run_locked(mut rt)
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("plasma: could not open the launch lock $stamp_path: $e")
+            1
         },
     }
 }
