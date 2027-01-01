@@ -72,22 +72,23 @@ test "interactive settings fall back to defaults and endpoint switching retarget
     let _ = cli
 }
 
-test "config_toml_set_api_key writes, replaces and removes a [api_keys] entry (#180)" {
+test "config_toml_set_table_string writes, replaces and removes a [api_keys] entry (#180)" {
+    let keys = "[api_keys]".clone()
     // append a new [api_keys] table
-    let a = config_toml_set_api_key("model = \"gpt-x\"\n".clone(), "openai".clone(), "sk-1".clone())
+    let a = config_toml_set_table_string("model = \"gpt-x\"\n".clone(), ConfigTableEntry { table: keys.clone(), name: "openai".clone(), value: "sk-1".clone() })
     assert a.contains("model = \"gpt-x\"")
     assert a.contains("[api_keys]")
     assert a.contains("\"openai\" = \"sk-1\"")
     // add a second endpoint into the existing table
-    let b = config_toml_set_api_key(a.clone(), "anthropic".clone(), "sk-ant-2".clone())
+    let b = config_toml_set_table_string(a.clone(), ConfigTableEntry { table: keys.clone(), name: "anthropic".clone(), value: "sk-ant-2".clone() })
     assert b.contains("\"openai\" = \"sk-1\"")
     assert b.contains("\"anthropic\" = \"sk-ant-2\"")
     // replace the existing entry
-    let c = config_toml_set_api_key(b.clone(), "openai".clone(), "sk-3".clone())
+    let c = config_toml_set_table_string(b.clone(), ConfigTableEntry { table: keys.clone(), name: "openai".clone(), value: "sk-3".clone() })
     assert c.contains("\"openai\" = \"sk-3\"")
     assert !c.contains("sk-1")
     // remove an entry, keep the other
-    let d = config_toml_remove_api_key(c.clone(), "openai".clone())
+    let d = config_toml_remove_table_string(c.clone(), keys.clone(), "openai".clone())
     assert !d.contains("\"openai\"")
     assert d.contains("\"anthropic\" = \"sk-ant-2\"")
     // the parsed key is readable back from the global text
@@ -110,5 +111,53 @@ test "the global profile stores, reads and removes an API key file (#180)" {
         assert config_global_remove_api_key(gdir.clone(), "openai".clone())
         assert config_global_api_key(gdir.clone(), "openai".clone()).is_none()
         assert config_global_api_key(gdir.clone(), "anthropic".clone()) == .Some("sk-ant-43".clone())
+    }
+}
+
+test "config_toml_set_table_string writes, replaces and removes an [endpoint_urls] entry (#188)" {
+    let urls = "[endpoint_urls]".clone()
+    // append a new [endpoint_urls] table
+    let a = config_toml_set_table_string("model = \"gpt-x\"\n".clone(), ConfigTableEntry { table: urls.clone(), name: "kindi".clone(), value: "http://127.0.0.1:9000/v1".clone() })
+    assert a.contains("model = \"gpt-x\"")
+    assert a.contains("[endpoint_urls]")
+    assert a.contains("\"kindi\" = \"http://127.0.0.1:9000/v1\"")
+    // a second endpoint joins the existing table
+    let b = config_toml_set_table_string(a.clone(), ConfigTableEntry { table: urls.clone(), name: "ollama".clone(), value: "http://127.0.0.1:12000/v1".clone() })
+    assert b.contains("\"kindi\" = \"http://127.0.0.1:9000/v1\"")
+    assert b.contains("\"ollama\" = \"http://127.0.0.1:12000/v1\"")
+    // replace the existing entry
+    let c = config_toml_set_table_string(b.clone(), ConfigTableEntry { table: urls.clone(), name: "kindi".clone(), value: "http://127.0.0.1:9100/v1".clone() })
+    assert c.contains("\"kindi\" = \"http://127.0.0.1:9100/v1\"")
+    assert !c.contains("9000")
+    assert config_doc_endpoint_url(.Some(c.clone()), "kindi".clone()) == .Some("http://127.0.0.1:9100/v1".clone())
+    // remove an entry, keep the other
+    let d = config_toml_remove_table_string(c.clone(), urls.clone(), "kindi".clone())
+    assert !d.contains("\"kindi\"")
+    assert d.contains("\"ollama\" = \"http://127.0.0.1:12000/v1\"")
+    assert config_doc_endpoint_url(.Some(d.clone()), "kindi".clone()).is_none()
+    // [api_keys] and [endpoint_urls] are separate tables in the same config text
+    let mixed = config_toml_set_table_string(a.clone(), ConfigTableEntry { table: "[api_keys]".clone(), name: "kindi".clone(), value: "sk-kindi-1".clone() })
+    assert config_doc_api_key(.Some(mixed.clone()), "kindi".clone()) == .Some("sk-kindi-1".clone())
+    assert config_doc_endpoint_url(.Some(mixed.clone()), "kindi".clone()) == .Some("http://127.0.0.1:9000/v1".clone())
+}
+
+test "the global profile stores and removes an endpoint URL, parsed back with api_keys (#188)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_urls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let gdir = std.r#test.TempDir.path(t)
+        let cfg = join_path(gdir.clone(), "config.toml".clone())
+        assert config_doc_endpoint_url(fs_read_text_opt(cfg.clone()), "kindi".clone()).is_none()
+        assert config_global_set_endpoint_url(gdir.clone(), "kindi".clone(), "http://127.0.0.1:9000/v1".clone())
+        assert config_doc_endpoint_url(fs_read_text_opt(cfg.clone()), "kindi".clone()) == .Some("http://127.0.0.1:9000/v1".clone())
+        assert config_global_set_endpoint_url(gdir.clone(), "ollama".clone(), "http://127.0.0.1:12000/v1".clone())
+        // API keys and endpoint URLs share the profile config file
+        assert config_global_set_api_key(gdir.clone(), "kindi".clone(), "sk-kindi".clone())
+        assert config_global_api_key(gdir.clone(), "kindi".clone()) == .Some("sk-kindi".clone())
+        assert config_doc_endpoint_url(fs_read_text_opt(cfg.clone()), "ollama".clone()) == .Some("http://127.0.0.1:12000/v1".clone())
+        assert config_global_remove_endpoint_url(gdir.clone(), "kindi".clone())
+        assert config_doc_endpoint_url(fs_read_text_opt(cfg.clone()), "kindi".clone()).is_none()
+        assert config_doc_endpoint_url(fs_read_text_opt(cfg.clone()), "ollama".clone()) == .Some("http://127.0.0.1:12000/v1".clone())
+        assert config_global_api_key(gdir.clone(), "kindi".clone()) == .Some("sk-kindi".clone())
     }
 }

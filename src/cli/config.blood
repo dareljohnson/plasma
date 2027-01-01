@@ -76,8 +76,8 @@ priv fn config_doc_int_u64(doc: toml.Value, key: str) -> Option<u64> {
     .None
 }
 
-/// API key saved for endpoint `name` under `[api_keys]` in a config file text (#180).
-pub fn config_doc_api_key(text: Option<str>, name: str) -> Option<str> {
+/// Non-empty string `name` from the `[<table>]` table of a TOML config text, if present.
+priv fn config_doc_table_str(text: Option<str>, table: str, name: str) -> Option<str> {
     let t = match text {
         .Some(v) => v,
         .None => return .None,
@@ -89,7 +89,7 @@ pub fn config_doc_api_key(text: Option<str>, name: str) -> Option<str> {
         .Ok(d) => d,
         .Err(_) => return .None,
     }
-    if doc.get_table("api_keys") is .Some(tbl) {
+    if doc.get_table(table.clone()) is .Some(tbl) {
         if tbl.get_str(name.clone()) is .Some(v) {
             if v.len() > 0 {
                 return .Some(v)
@@ -97,6 +97,16 @@ pub fn config_doc_api_key(text: Option<str>, name: str) -> Option<str> {
         }
     }
     .None
+}
+
+/// API key saved for endpoint `name` under `[api_keys]` in a config file text (#180).
+pub fn config_doc_api_key(text: Option<str>, name: str) -> Option<str> {
+    config_doc_table_str(text, "api_keys".clone(), name)
+}
+
+/// Base URL override saved for endpoint `name` under `[endpoint_urls]` in a config file text (#188).
+pub fn config_doc_endpoint_url(text: Option<str>, name: str) -> Option<str> {
+    config_doc_table_str(text, "endpoint_urls".clone(), name)
 }
 
 /// API key for an endpoint (#180): its environment variable first, then ANTHROPIC_AUTH_TOKEN
@@ -113,6 +123,33 @@ pub fn config_api_key_for(name: str, kind: ProviderKind, key_env: str, env: std.
         }
     }
     config_doc_api_key(global_text, name)
+}
+
+/// Base URL for endpoint `name` (#188): the `[endpoint_urls] <name>` override saved in the
+/// global profile config when present, else the endpoint's own (built-in or custom) URL.
+pub fn config_endpoint_url_for(name: str, default_url: str, global_text: Option<str>) -> str {
+    match config_doc_endpoint_url(global_text, name) {
+        .Some(u) => u,
+        .None => default_url.clone(),
+    }
+}
+
+/// The URL endpoint `name` has before any `[endpoint_urls]` override: its built-in or
+/// `[endpoints.<name>]` base URL. Empty when the endpoint is unknown (#188).
+pub fn config_endpoint_default_url(name: str, project_text: Option<str>, global_text: Option<str>) -> str {
+    let project_custom: Vec<Endpoint> = match try { parse_custom_endpoints(project_text ?? "")? } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let global_custom: Vec<Endpoint> = match try { parse_custom_endpoints(global_text ?? "")? } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let all = merge_endpoints(project_custom, global_custom)
+    match find_endpoint(all, name) {
+        .Some(e) => e.base_url.clone(),
+        .None => "".clone(),
+    }
 }
 
 pub fn config_load_doc(text: str) -> ConfigDoc fails { ConfigError } {
@@ -284,7 +321,10 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
     } else {
         openai_base_env.clone()
     }
-    let base_url: str = or_opt(cli.base_url, or_opt(config_env_str(env, "PLASMA_BASE_URL"), or_opt(project.base_url, or_opt(global.base_url, launcher_base)))) ?? ep.base_url
+    // A URL saved for this endpoint in the profile ([endpoint_urls], #188) sits just above the
+    // built-in default: explicit flags, PLASMA_BASE_URL, base_url config keys and launcher env win.
+    let saved_base: Option<str> = config_doc_endpoint_url(global_text.clone(), endpoint_name.clone())
+    let base_url: str = or_opt(cli.base_url, or_opt(config_env_str(env, "PLASMA_BASE_URL"), or_opt(project.base_url, or_opt(global.base_url, or_opt(launcher_base, saved_base))))) ?? ep.base_url
     let env_model: Option<str> = if kind is .OpenAi { config_env_str(env, "OPENAI_MODEL") } else { .None }
     let model: str = or_opt(cli.model, or_opt(config_env_str(env, "PLASMA_MODEL"), or_opt(project.model, or_opt(global.model, env_model)))) ?? ep.model
     if model == "" && kind is .Fake {
@@ -363,11 +403,12 @@ priv fn config_interactive_defaults(env: std.sys.EnvMap, cwd: str, global_text: 
     } else {
         Endpoint { name: "openai".clone(), kind: .OpenAi, base_url: config_env_str(env, "OPENAI_BASE_URL") ?? "https://api.openai.com/v1".clone(), key_env: "OPENAI_API_KEY".clone(), key_required: true, model: "".clone(), auto_model: false, is_builtin: true }
     }
-    let api_key: Option<str> = config_api_key_for(ep.name.clone(), ep.kind, ep.key_env.clone(), env.clone(), global_text)
+    let api_key: Option<str> = config_api_key_for(ep.name.clone(), ep.kind, ep.key_env.clone(), env.clone(), global_text.clone())
+    let base_url: str = config_endpoint_url_for(ep.name.clone(), ep.base_url.clone(), global_text)
     Settings {
         endpoint_name: ep.name.clone(),
         kind: ep.kind,
-        base_url: ep.base_url.clone(),
+        base_url: base_url.clone(),
         key_env: ep.key_env.clone(),
         api_key,
         model: ep.model.clone(),
@@ -397,7 +438,8 @@ pub fn config_switch_endpoint(settings: Settings, name: str, project_text: Optio
     let out = settings.clone()
     out.endpoint_name = ep.name.clone()
     out.kind = ep.kind
-    out.base_url = ep.base_url.clone()
+    // A URL saved for the endpoint in the profile ([endpoint_urls], #188) wins over its default.
+    out.base_url = config_endpoint_url_for(ep.name.clone(), ep.base_url.clone(), global_text.clone())
     out.key_env = ep.key_env.clone()
     out.api_key = config_api_key_for(ep.name.clone(), ep.kind, ep.key_env.clone(), env.clone(), global_text.clone())
     out.auto_model = ep.auto_model
