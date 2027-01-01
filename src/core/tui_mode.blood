@@ -1439,17 +1439,114 @@ pub fn tui_visible_rows(s: TuiState, rows_total: u64) -> u64 {
     rows_total.saturating_sub(7 + sugg_rows + act_rows)
 }
 
+/// Width available for transcript text at terminal width `cols` (#153): the root padding takes
+/// one column on each side and the scrollbar column (the last content column) stays clear, so
+/// long lines wrap at `cols - 3` display columns.
+pub fn tui_wrap_width(cols: u64) -> u64 {
+    if cols > 7 {
+        cols - 3
+    } else {
+        4
+    }
+}
+
+/// The transcript item at `li`: how many display rows it draws at wrap width `width` and how
+/// many source lines it consumes; updates `md` (code fence state) like the draw loop (#153).
+/// A selected line, a banner row and a code fence row are one row; a GFM table block is its
+/// lines plus its top/bottom borders and delimiter rule (count + 2); any other line is its
+/// wrapped chunk count.
+priv fn tui_draw_item_span(s: TuiState, li: u64, width: u64, mut md: TuiMdState) -> (u64, u64) {
+    let line = s.lines[li]
+    if tui_sel_cols(s, li).is_some() {
+        return (1, 1)
+    }
+    if tui_is_banner_line(line) {
+        return (1, 1)
+    }
+    if tui_is_markdown_line(line) {
+        if !md.in_code && tui_md_table_at(s.lines, li) {
+            let count = tui_md_table_count(s.lines, li)
+            return (count + 2, count)
+        }
+        let t = line.trim()
+        if t.starts_with("```") {
+            md.in_code = !md.in_code
+            if md.in_code {
+                md.lang = t[3..t.len()].trim().clone()
+            } else {
+                md.lang = "".clone()
+            }
+            return (1, 1)
+        }
+        return (tui_wrap_code(line, width).len(), 1)
+    }
+    (tui_wrap_code(line, width).len(), 1)
+}
+
+/// Display rows the transcript draws for `s` at terminal width `cols` (#153): the wrapped
+/// transcript's real height, used for the tail offset, the scrollbar and the mouse mapping
+/// instead of the source line count.
+pub fn tui_display_rows(s: TuiState, cols: u64) -> u64 {
+    let width = tui_wrap_width(cols)
+    let md = TuiMdState { in_code: false, lang: "".clone() }
+    let rows: u64 = 0
+    let li: u64 = 0
+    while li < s.lines.len() {
+        let (span, adv) = tui_draw_item_span(s, li, width, mut md)
+        rows += span
+        li += adv
+    }
+    rows
+}
+
+/// State-line index drawn at display row `disp` (0-based from the top of the transcript) at
+/// terminal width `cols` (#153); `.None` past the last row. Table borders and rows map to the
+/// source lines that produced them.
+pub fn tui_line_at_row(s: TuiState, cols: u64, disp: u64) -> Option<u64> {
+    let width = tui_wrap_width(cols)
+    let md = TuiMdState { in_code: false, lang: "".clone() }
+    let base: u64 = 0
+    let li: u64 = 0
+    while li < s.lines.len() {
+        let (span, adv) = tui_draw_item_span(s, li, width, mut md)
+        if disp < base + span {
+            let k = disp - base
+            if adv > 1 {
+                // GFM table block: top border and header -> first line, delimiter rule ->
+                // second line, body rows -> the following source lines.
+                if k <= 1 {
+                    return .Some(li)
+                }
+                let mapped = li + k - 1
+                let last = li + adv - 1
+                if mapped > last {
+                    return .Some(last)
+                }
+                return .Some(mapped)
+            }
+            return .Some(li)
+        }
+        base += span
+        li += adv
+    }
+    .None
+}
+
 /// Draw the whole screen from the UI state.
 pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
     let prompt_border: ui.tokens.PackedColor = if s.busy { th.warn.foreground } else { th.border_focus }
     let rows_total = v.height().to_u64()
+    let cols = v.width().to_u64()
+    let wrap_w = tui_wrap_width(cols)
     // Chrome rows: root padding (2) + prompt box (3) + status (1) + hint (1) = 7, plus the
     // suggestion list and the activity line when shown. The transcript shows its tail and
     // advances as new thinking, tool lines and replies arrive; the mouse wheel, the scrollbar
-    // and PageUp/PageDown scroll back (scroll_back rows above the tail).
+    // and PageUp/PageDown scroll back (scroll_back rows above the tail). Long lines wrap at the
+    // terminal width (#153), so the offsets count display rows, not source lines.
     let visible = tui_visible_rows(s, rows_total)
-    let tail_lines = s.lines.len().saturating_sub(visible)
+    let total_rows = tui_display_rows(s, cols)
+    let tail_lines = total_rows.saturating_sub(visible)
     let offset_lines = tail_lines.saturating_sub(s.scroll_back)
     let tail_offset: u32 = if offset_lines > 4_294_967_295 {
         4_294_967_295
@@ -1481,11 +1578,20 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                                 tui_draw_md_table(mut v, s.lines, li, rows, th)
                                 li += rows
                             } else {
-                                tui_draw_markdown_line(mut v, line, th, mut md)
+                                // #153: a long line wraps onto further rows at the terminal width
+                                let chunks = tui_wrap_code(line, wrap_w)
+                                for chunk in chunks {
+                                    tui_draw_markdown_line(mut v, chunk.clone(), th, mut md)
+                                }
                                 li += 1
                             }
                         } else {
-                            v.text_untrusted(line, tui_line_options(line, th))
+                            // #153: long text wraps; every chunk keeps the line's style
+                            let opts = tui_line_options(line, th)
+                            let chunks = tui_wrap_code(line, wrap_w)
+                            for chunk in chunks {
+                                v.text_untrusted(chunk.clone(), opts)
+                            }
                             li += 1
                         }
                     },
@@ -1650,9 +1756,9 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
 
 /// Clamp `scroll_back` to what the transcript can actually scroll: the viewport height depends
 /// on the terminal rows and the panels currently shown, so the bound moves as they open/close.
-pub fn tui_scroll_clamp(mut s: TuiState, rows_total: u64) {
+pub fn tui_scroll_clamp(mut s: TuiState, cols: u64, rows_total: u64) {
     let visible = tui_visible_rows(s, rows_total)
-    let max_back = s.lines.len().saturating_sub(visible)
+    let max_back = tui_display_rows(s, cols).saturating_sub(visible)
     if s.scroll_back > max_back {
         s.scroll_back = max_back
     }
@@ -1696,10 +1802,10 @@ pub fn tui_mouse_apply(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32
         return false
     }
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
-        tui_scroll_clamp(mut s, rows_total)
+        tui_scroll_clamp(mut s, cols, rows_total)
         if kind == terminal.MOUSE_SCROLL_UP {
             let visible = tui_visible_rows(s, rows_total)
-            let max_back = s.lines.len().saturating_sub(visible)
+            let max_back = tui_display_rows(s, cols).saturating_sub(visible)
             s.scroll_back += 3
             if s.scroll_back > max_back {
                 s.scroll_back = max_back
@@ -1718,7 +1824,7 @@ pub fn tui_mouse_apply(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32
         return false
     }
     let visible = tui_visible_rows(s, rows_total)
-    let total = s.lines.len()
+    let total = tui_display_rows(s, cols)
     if kind == terminal.MOUSE_PRESS {
         // The transcript viewport sits inside the root padding: rows 1..=visible, columns
         // 1..=cols-2, and the scrollbar is drawn on its last column (cols - 2).
@@ -1835,7 +1941,8 @@ pub fn tui_mouse_select(mut s: TuiState, kind: u8, button: u8, col: u32, row: u3
     if visible == 0 {
         return .None
     }
-    let total = s.lines.len()
+    // #153: rows are display rows (wrapped lines take several); map them back to source lines.
+    let total = tui_display_rows(s, cols)
     let tail_lines = total.saturating_sub(visible)
     let offset = tail_lines.saturating_sub(s.scroll_back)
     if kind == terminal.MOUSE_PRESS {
@@ -1843,13 +1950,20 @@ pub fn tui_mouse_select(mut s: TuiState, kind: u8, button: u8, col: u32, row: u3
         let in_rows = row >= 1 && row.to_u64() < 1 + visible
         let in_cols = col >= 1 && (cols < 3 || col.to_u64() + 2 < cols)
         if button == 0 && in_rows && in_cols && total > 0 {
-            let li = offset + (row.to_u64() - 1)
-            let c: u64 = col.to_u64() - 1
-            s.sel_anchor_line = li.to_i64()
-            s.sel_anchor_col = c.to_i64()
-            s.sel_head_line = li.to_i64()
-            s.sel_head_col = c.to_i64()
-            s.sel_dragging = true
+            match tui_line_at_row(s, cols, offset + (row.to_u64() - 1)) {
+                .Some(li) => {
+                    let c: u64 = col.to_u64() - 1
+                    s.sel_anchor_line = li.to_i64()
+                    s.sel_anchor_col = c.to_i64()
+                    s.sel_head_line = li.to_i64()
+                    s.sel_head_col = c.to_i64()
+                    s.sel_dragging = true
+                },
+                .None => {
+                    s.sel_anchor_line = -1
+                    s.sel_head_line = -1
+                },
+            }
         } else {
             s.sel_anchor_line = -1
             s.sel_head_line = -1
@@ -1862,10 +1976,13 @@ pub fn tui_mouse_select(mut s: TuiState, kind: u8, button: u8, col: u32, row: u3
         }
         let top = if row > 1 { row.to_u64() - 1 } else { 0 }
         let local = if top >= visible { visible - 1 } else { top }
-        let li = offset + local
-        let li_clamped = if li >= total && total > 0 { total - 1 } else { li }
+        let disp = offset + local
+        let li: u64 = match tui_line_at_row(s, cols, disp) {
+            .Some(v) => v,
+            .None => if s.lines.len() > 0 { s.lines.len() - 1 } else { 0 },
+        }
         let c: u64 = if col >= 1 { col.to_u64() - 1 } else { 0 }
-        s.sel_head_line = li_clamped.to_i64()
+        s.sel_head_line = li.to_i64()
         s.sel_head_col = c.to_i64()
         return .None
     }
@@ -2374,7 +2491,7 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
     }
     // PageUp/PageDown add rows above the tail without knowing the viewport height; clamp here.
     let ws2 = u.h.size()
-    tui_scroll_clamp(mut u.state, ws2.ws_row.to_u64())
+    tui_scroll_clamp(mut u.state, ws2.ws_col.to_u64(), ws2.ws_row.to_u64())
     .Some(.Idle)
 }
 
