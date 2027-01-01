@@ -13,6 +13,16 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.51] - 2027-01-01
+
+### Added
+
+- auto-compaction parity — mid-turn trigger, /compact, notice, usage-based threshold (#244)
+
+### Fixed
+
+- visible progress while updating and before restarting (#245)
+
 ## [v0.2.50] - 2027-01-01
 
 ### Added
