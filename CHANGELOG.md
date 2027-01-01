@@ -13,6 +13,20 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.48] - 2027-01-01
+
+### Added
+
+- performance log, crash log, plasma perf / /perf, and crash log in /feedback (#224)
+
+### Fixed
+
+- dialogs widen with the terminal up to 120 columns (#229)
+- Esc interrupts a running turn and the prompt stays usable (#223)
+- scratch experiments in the OS temp directory, final artifacts where the user says (#228)
+- one interactive Plasma per user — a second launch exits at once (#221)
+- refresh the Plasma icon on self-update; shortcut uses a stable icon path (#222)
+
 ## [v0.2.47] - 2027-01-01
 
 ### Fixed
