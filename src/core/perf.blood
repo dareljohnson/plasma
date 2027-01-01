@@ -1,0 +1,735 @@
+namespace plasma
+
+// Local diagnostics (#224): a performance log and a crash log.
+//
+// Performance log: one JSONL line per event under `<log dir>/perf-<YYYYMMDD>.jsonl`
+// (`PLASMA_LOG_DIR`, default `<global dir>/logs`). Events carry timings and token counts only —
+// never prompt or response text, tool arguments or tool output. `PLASMA_PERF_LOG=0` turns it off.
+// Old daily files are pruned so the newest `perf_keep_files()` stay.
+//
+// Crash log: when a turn fails (provider error, compaction failure) `<log dir>/crash-<ts>.log`
+// records the version, OS, endpoint and model (never keys), the failing operation, the redacted
+// error and the last perf events of the session; the error shown to the user carries its path.
+
+pub struct PerfLog {
+    pub dir: str
+    pub enabled: bool
+}
+
+/// Daily perf files kept (the newer ones); older files are pruned when an event is appended.
+pub fn perf_keep_files() -> u64 {
+    14
+}
+
+/// Directory of the local logs: `PLASMA_LOG_DIR` when set, else `<global dir>/logs`.
+pub fn perf_log_dir(env: std.sys.EnvMap, global_dir: str) -> str {
+    match env.get("PLASMA_LOG_DIR") {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t.len() > 0 {
+                return t
+            }
+        },
+        .None => (),
+    }
+    if global_dir.len() == 0 {
+        return "".clone()
+    }
+    join_path(global_dir.clone(), "logs".clone())
+}
+
+/// The perf log is on unless PLASMA_PERF_LOG is 0/false/off/no.
+pub fn perf_log_enabled(env: std.sys.EnvMap) -> bool {
+    let v = match env.get("PLASMA_PERF_LOG") {
+        .Some(x) => x.trim().clone(),
+        .None => "".clone(),
+    }
+    let low = std.text.lower(v)
+    !(low == "0" || low == "false" || low == "off" || low == "no")
+}
+
+/// Perf log settings of one runtime: directory plus the PLASMA_PERF_LOG switch.
+pub fn perf_log_new(env: std.sys.EnvMap, global_dir: str) -> PerfLog {
+    let dir = perf_log_dir(env.clone(), global_dir)
+    let enabled: bool = dir.len() > 0 && perf_log_enabled(env)
+    PerfLog { dir, enabled }
+}
+
+/// UTC date `YYYYMMDD` of an RFC 3339 timestamp (`2027-01-01T15:03:04Z`) — the daily file stamp.
+pub fn perf_day_stamp(ts: str) -> str {
+    perf_digits(ts, 0, 10)
+}
+
+/// UTC `YYYYMMDD-HHMMSS` of an RFC 3339 timestamp — the crash log stamp.
+pub fn perf_file_stamp(ts: str) -> str {
+    let d = perf_digits(ts, 0, 10)
+    let t = perf_digits(ts, 11, 19)
+    if d.len() == 0 || t.len() == 0 {
+        return "00000000-000000".clone()
+    }
+    d.push("-")
+    d.push(t.clone())
+    d
+}
+
+/// Digits of `ts[from..to]` (skipping `-`, `:` and `T`); empty when the slice is too short.
+priv fn perf_digits(ts: str, from: u64, to: u64) -> str {
+    let out: str = ""
+    if ts.len() < to {
+        return out
+    }
+    let i: u64 = from
+    while i < to {
+        let b = ts.byte(i)
+        if b >= '0' && b <= '9' {
+            out.push(ts[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+/// RFC 3339 UTC wall-clock timestamp of an event.
+priv fn perf_ts() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// JSON object prefix shared by every perf event: `{"v":1,"ts":"…","event":"…","session":"…"`.
+priv fn perf_head(event: str, session: str) -> str needs { std.sys.Clock } {
+    let line: str = "{\"v\":1,\"ts\":"
+    line.push(json_quote(perf_ts()))
+    line.push(",\"event\":")
+    line.push(json_quote(event))
+    line.push(",\"session\":")
+    line.push(json_quote(session))
+    line
+}
+
+/// Append one event line to today's perf file, creating the directory and pruning old days.
+priv fn perf_append(log: PerfLog, line: str) needs { std.sys.Clock, std.sys.Fs } {
+    if !log.enabled || log.dir.len() == 0 {
+        return
+    }
+    match try { std.sys.Fs.make_dir_all(log.dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let name: str = "perf-"
+    name.push(perf_day_stamp(perf_ts()))
+    name.push(".jsonl")
+    let path = join_path(log.dir.clone(), name)
+    let prev = fs_read_text_opt(path.clone()) ?? ""
+    prev.push(line)
+    prev.push("\n")
+    match try { std.sys.Fs.write(path, std.bytes.of_str(prev))? } {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    perf_prune(log)
+}
+
+/// Keep only the newest `perf_keep_files()` daily files.
+priv fn perf_prune(log: PerfLog) needs { std.sys.Fs } {
+    let entries = match try { std.sys.Fs.list(log.dir.clone())? } {
+        .Ok(e) => e,
+        .Err(_) => return,
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .File && e.name.starts_with("perf-") && e.name.ends_with(".jsonl") {
+            names.push(e.name.clone())
+        }
+    }
+    let keep = perf_keep_files()
+    if names.len() <= keep {
+        return
+    }
+    names.sort()
+    let drop_n = names.len() - keep
+    let dir = log.dir.clone()
+    for i in 0..drop_n {
+        let p = join_path(dir, names[i])
+        match try { std.sys.Fs.remove(p)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// `turn_start`: one user prompt begins.
+pub fn perf_log_turn_start(log: PerfLog, session: str, turn: u64, endpoint: str, model: str) needs { std.sys.Clock, std.sys.Fs } {
+    let line = perf_head("turn_start".clone(), session)
+    line.push(",\"turn\":")
+    std.text.push_u64(mut line, turn)
+    line.push(",\"endpoint\":")
+    line.push(json_quote(endpoint))
+    line.push(",\"model\":")
+    line.push(json_quote(model))
+    line.push("}")
+    perf_append(log, line)
+}
+
+/// `turn_end`: the turn finished — wall time, token totals and the derived tokens/s.
+pub fn perf_log_turn_end(log: PerfLog, session: str, turn: u64, ok: bool, duration_ms: u64, input_tokens: u64, output_tokens: u64, stop: str, error: str) needs { std.sys.Clock, std.sys.Fs } {
+    let line = perf_head("turn_end".clone(), session)
+    line.push(",\"turn\":")
+    std.text.push_u64(mut line, turn)
+    line.push(",\"ok\":")
+    if ok {
+        line.push("true".clone())
+    } else {
+        line.push("false".clone())
+    }
+    line.push(",\"duration_ms\":")
+    std.text.push_u64(mut line, duration_ms)
+    line.push(",\"input_tokens\":")
+    std.text.push_u64(mut line, input_tokens)
+    line.push(",\"output_tokens\":")
+    std.text.push_u64(mut line, output_tokens)
+    let tps: u64 = if duration_ms > 0 { output_tokens * 1000 / duration_ms } else { 0 }
+    line.push(",\"tokens_per_s\":")
+    std.text.push_u64(mut line, tps)
+    line.push(",\"stop\":")
+    line.push(json_quote(stop))
+    if error.len() > 0 {
+        line.push(",\"error\":")
+        line.push(json_quote(error))
+    }
+    line.push("}")
+    perf_append(log, line)
+}
+
+/// `request`: one model request — duration, time to first streamed text token and outcome.
+pub fn perf_log_request(log: PerfLog, session: str, turn: u64, model: str, duration_ms: u64, ttft_ms: u64, ok: bool, error: str) needs { std.sys.Clock, std.sys.Fs } {
+    let line = perf_head("request".clone(), session)
+    line.push(",\"turn\":")
+    std.text.push_u64(mut line, turn)
+    line.push(",\"model\":")
+    line.push(json_quote(model))
+    line.push(",\"duration_ms\":")
+    std.text.push_u64(mut line, duration_ms)
+    line.push(",\"ttft_ms\":")
+    std.text.push_u64(mut line, ttft_ms)
+    line.push(",\"ok\":")
+    if ok {
+        line.push("true".clone())
+    } else {
+        line.push("false".clone())
+    }
+    if error.len() > 0 {
+        line.push(",\"error\":")
+        line.push(json_quote(error))
+    }
+    line.push("}")
+    perf_append(log, line)
+}
+
+/// `tool`: one tool call — name, how it was admitted, duration, outcome and result size.
+pub fn perf_log_tool(log: PerfLog, session: str, turn: u64, tool: str, approval: str, duration_ms: u64, ok: bool, bytes: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let line = perf_head("tool".clone(), session)
+    line.push(",\"turn\":")
+    std.text.push_u64(mut line, turn)
+    line.push(",\"tool\":")
+    line.push(json_quote(tool))
+    line.push(",\"approval\":")
+    line.push(json_quote(approval))
+    line.push(",\"duration_ms\":")
+    std.text.push_u64(mut line, duration_ms)
+    line.push(",\"ok\":")
+    if ok {
+        line.push("true".clone())
+    } else {
+        line.push("false".clone())
+    }
+    line.push(",\"bytes\":")
+    std.text.push_u64(mut line, bytes)
+    line.push("}")
+    perf_append(log, line)
+}
+
+/// `compaction`: the transcript was summarized — how long it took and the message counts.
+pub fn perf_log_compaction(log: PerfLog, session: str, turn: u64, duration_ms: u64, before: u64, after: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let line = perf_head("compaction".clone(), session)
+    line.push(",\"turn\":")
+    std.text.push_u64(mut line, turn)
+    line.push(",\"duration_ms\":")
+    std.text.push_u64(mut line, duration_ms)
+    line.push(",\"before\":")
+    std.text.push_u64(mut line, before)
+    line.push(",\"after\":")
+    std.text.push_u64(mut line, after)
+    line.push("}")
+    perf_append(log, line)
+}
+
+/// Stop reason as written to the perf log.
+pub fn perf_stop_name(stop: StopReason) -> str {
+    match stop {
+        .EndTurn => "end_turn".clone(),
+        .ToolUse => "tool_use".clone(),
+        .MaxTokens => "max_tokens".clone(),
+        .StopSequence => "stop_sequence".clone(),
+        .Refused => "refused".clone(),
+        .Cancelled => "cancelled".clone(),
+        .Other => "other".clone(),
+    }
+}
+
+/// Approval outcome name of a tool event from its atomic code: 1 allow_once, 2 allow_session,
+/// 3 denied (the user said no), 4 policy (the mode refused it); anything else is an automatic
+/// allow of a read-only tool.
+pub fn perf_approval_name(code: u8) -> str {
+    if code == 1 {
+        return "allow_once".clone()
+    } else if code == 2 {
+        return "allow_session".clone()
+    } else if code == 3 {
+        return "denied".clone()
+    } else if code == 4 {
+        return "policy".clone()
+    }
+    "auto".clone()
+}
+
+/// The lines of every perf file for one session, oldest first.
+priv fn perf_session_lines(log: PerfLog, session: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    if log.dir.len() == 0 {
+        return all
+    }
+    let entries = match try { std.sys.Fs.list(log.dir.clone())? } {
+        .Ok(e) => e,
+        .Err(_) => return all,
+    }
+    let files: Vec<str> = []
+    for e in entries {
+        if e.kind is .File && e.name.starts_with("perf-") && e.name.ends_with(".jsonl") {
+            files.push(e.name.clone())
+        }
+    }
+    files.sort()
+    let needle: str = "\"session\":"
+    needle.push(json_quote(session))
+    let dir0 = log.dir.clone()
+    for f in files {
+        let text = fs_read_text_opt(join_path(dir0, f)) ?? ""
+        for l in text.lines() {
+            if l.contains(needle) {
+                all.push(l.trim())
+            }
+        }
+    }
+    if all.len() <= limit {
+        return all
+    }
+    let start = all.len() - limit
+    let out: Vec<str> = []
+    for i in start..all.len() {
+        out.push(all[i].clone())
+    }
+    out
+}
+
+/// Name and contents of the newest `crash-*.log` in the log directory (#224) — what `/feedback`
+/// attaches to the issue it files.
+pub fn perf_latest_crash(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if dir.len() == 0 {
+        return .None
+    }
+    let entries = match try { std.sys.Fs.list(dir.clone())? } {
+        .Ok(e) => e,
+        .Err(_) => return .None,
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .File && e.name.starts_with("crash-") && e.name.ends_with(".log") {
+            names.push(e.name.clone())
+        }
+    }
+    if names.len() == 0 {
+        return .None
+    }
+    names.sort()
+    let newest = names[names.len() - 1].clone()
+    let text = fs_read_text_opt(join_path(dir, newest.clone())) ?? ""
+    .Some((newest, text))
+}
+
+/// Identity of the failed run a crash log is written for (#224).
+pub struct CrashContext {
+    pub session: str
+    pub endpoint: str
+    pub model: str
+    pub operation: str
+}
+
+/// Write a crash log for a failed run (#224) and return the message to show: `error_text` with
+/// the crash log path appended, or `error_text` unchanged when the file cannot be written.
+pub fn crash_log_error(env: std.sys.EnvMap, log: PerfLog, ctx: CrashContext, error_text: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if log.dir.len() == 0 {
+        return error_text.clone()
+    }
+    match try { std.sys.Fs.make_dir_all(log.dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return error_text.clone(),
+    }
+    let ts = perf_ts()
+    let stamp = perf_file_stamp(ts.clone())
+    let dir0 = log.dir.clone()
+    // one crash per second is rare; never overwrite an earlier crash log of the same second
+    let n: u64 = 1
+    let target: str = join_path(dir0.clone(), perf_crash_name(stamp.clone(), 1))
+    while (std.sys.Fs.exists(target) ?? false) && n < 50 {
+        n += 1
+        target = join_path(dir0, perf_crash_name(stamp, n))
+    }
+    let body: str = "plasma crash log\n"
+    body.push("time: ")
+    body.push(ts)
+    body.push("\nversion: ")
+    body.push(update_current_version())
+    body.push("\nos: ")
+    body.push(report_os_name())
+    body.push(" (")
+    body.push(report_arch(env))
+    body.push(")\nendpoint: ")
+    body.push(ctx.endpoint.clone())
+    body.push("\nmodel: ")
+    body.push(ctx.model.clone())
+    body.push("\nsession: ")
+    body.push(ctx.session.clone())
+    body.push("\noperation: ")
+    body.push(ctx.operation.clone())
+    body.push("\nerror:\n")
+    body.push(redact_text(error_text.clone()))
+    body.push("\n\n--- last perf events of this session ---\n")
+    let tail = perf_session_lines(log, ctx.session.clone(), 50)
+    if tail.len() == 0 {
+        body.push("(no perf events)\n")
+    } else {
+        for l in tail {
+            body.push(l)
+            body.push("\n")
+        }
+    }
+    match try { std.sys.Fs.write(target.clone(), std.bytes.of_str(body))? } {
+        .Ok(_) => (),
+        .Err(_) => return error_text.clone(),
+    }
+    let out: str = error_text.clone()
+    out.push(" (crash log: ")
+    out.push(target)
+    out.push(")")
+    out
+}
+
+priv fn perf_crash_name(stamp: str, n: u64) -> str {
+    let name: str = "crash-"
+    name.push(stamp)
+    if n > 1 {
+        name.push("-")
+        std.text.push_u64(mut name, n)
+    }
+    name.push(".log")
+    name
+}
+
+/// One finished turn as summarised by `plasma perf` and `/perf`.
+pub struct PerfTurnRow {
+    pub session: str
+    pub turn: u64
+    pub model: str
+    pub ok: bool
+    pub duration_ms: u64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub tokens_per_s: u64
+    pub stop: str
+    pub error: str
+    pub requests: Vec<PerfRequestRow>
+    pub tools: Vec<PerfToolRow>
+    pub compaction_ms: u64
+    pub compaction_from: u64
+    pub compaction_to: u64
+}
+
+@derive(Copy)
+pub struct PerfRequestRow {
+    pub n: u64
+    pub duration_ms: u64
+    pub ttft_ms: u64
+    pub ok: bool
+}
+
+pub struct PerfToolRow {
+    pub tool: str
+    pub approval: str
+    pub duration_ms: u64
+    pub ok: bool
+    pub bytes: u64
+}
+
+priv fn perf_field_str(c: std.json.Cursor, key: str) -> str {
+    let r: Result<Option<str>, std.json.Bad> = try { c.opt_str(key)? }
+    match r {
+        .Ok(.Some(v)) => v.clone(),
+        _ => "".clone(),
+    }
+}
+
+priv fn perf_field_u64(c: std.json.Cursor, key: str) -> u64 {
+    let r: Result<Option<u64>, std.json.Bad> = try { c.opt_u64(key)? }
+    match r {
+        .Ok(.Some(v)) => v,
+        _ => 0,
+    }
+}
+
+priv fn perf_field_bool(c: std.json.Cursor, key: str) -> bool {
+    let r: Result<Option<bool>, std.json.Bad> = try { c.opt_bool(key)? }
+    match r {
+        .Ok(.Some(v)) => v,
+        _ => false,
+    }
+}
+
+priv fn perf_row_new(session: str, turn: u64) -> PerfTurnRow {
+    PerfTurnRow {
+        session: session.clone(), turn, model: "".clone(), ok: false, duration_ms: 0, input_tokens: 0, output_tokens: 0,
+        tokens_per_s: 0, stop: "".clone(), error: "".clone(), requests: [], tools: [],
+        compaction_ms: 0, compaction_from: 0, compaction_to: 0,
+    }
+}
+
+/// Human summary of the last `last_n` turns in the perf log: durations, tokens/s, TTFT, requests,
+/// tools and compactions. Empty directory / no events give a one-line explanation.
+pub fn perf_summary_lines(dir: str, last_n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if dir.len() == 0 {
+        out.push("perf log: no log directory (set PLASMA_LOG_DIR or configure a global profile)".clone())
+        return out
+    }
+    let entries = match try { std.sys.Fs.list(dir.clone())? } {
+        .Ok(e) => e,
+        .Err(_) => {
+            let m: str = "perf log: no log directory yet at "
+            m.push(dir)
+            out.push(m)
+            return out
+        },
+    }
+    let files: Vec<str> = []
+    for e in entries {
+        if e.kind is .File && e.name.starts_with("perf-") && e.name.ends_with(".jsonl") {
+            files.push(e.name.clone())
+        }
+    }
+    files.sort()
+    let rows: Vec<PerfTurnRow> = []
+    let events: u64 = 0
+    let dir0 = dir.clone()
+    for f in files {
+        let text = fs_read_text_opt(join_path(dir0, f)) ?? ""
+        for l in text.lines() {
+            let line = l.trim()
+            if line.len() == 0 || !line.starts_with("{") {
+                continue
+            }
+            let c = std.json.Cursor.new(line)
+            let ev = perf_field_str(c, "event")
+            let session = perf_field_str(c, "session")
+            let turn = perf_field_u64(c, "turn")
+            if ev.len() == 0 {
+                continue
+            }
+            events += 1
+            if ev == "turn_start" {
+                // a new run of the same (session, turn) starts a fresh row
+                rows.push(perf_row_new(session, turn))
+                let last = rows.len() - 1
+                rows[last].model = perf_field_str(c, "model")
+                continue
+            }
+            if ev == "turn_end" {
+                // attach to the newest row for this (session, turn), or start one (truncated file)
+                let idx = perf_last_row_index(rows, session.clone(), turn)
+                let r = match idx {
+                    .Some(i) => i,
+                    .None => {
+                        rows.push(perf_row_new(session.clone(), turn))
+                        rows.len() - 1
+                    },
+                }
+                rows[r].ok = perf_field_bool(c, "ok")
+                rows[r].duration_ms = perf_field_u64(c, "duration_ms")
+                rows[r].input_tokens = perf_field_u64(c, "input_tokens")
+                rows[r].output_tokens = perf_field_u64(c, "output_tokens")
+                rows[r].tokens_per_s = perf_field_u64(c, "tokens_per_s")
+                rows[r].stop = perf_field_str(c, "stop")
+                rows[r].error = perf_field_str(c, "error")
+                continue
+            }
+            let idx = perf_last_row_index(rows, session.clone(), turn)
+            let r = match idx {
+                .Some(i) => i,
+                .None => {
+                    rows.push(perf_row_new(session.clone(), turn))
+                    rows.len() - 1
+                },
+            }
+            if ev == "request" {
+                let rn = rows[r].requests.len() + 1
+                rows[r].requests.push(PerfRequestRow {
+                    n: rn,
+                    duration_ms: perf_field_u64(c, "duration_ms"),
+                    ttft_ms: perf_field_u64(c, "ttft_ms"),
+                    ok: perf_field_bool(c, "ok"),
+                })
+            } else if ev == "tool" {
+                rows[r].tools.push(PerfToolRow {
+                    tool: perf_field_str(c, "tool"),
+                    approval: perf_field_str(c, "approval"),
+                    duration_ms: perf_field_u64(c, "duration_ms"),
+                    ok: perf_field_bool(c, "ok"),
+                    bytes: perf_field_u64(c, "bytes"),
+                })
+            } else if ev == "compaction" {
+                rows[r].compaction_ms = perf_field_u64(c, "duration_ms")
+                rows[r].compaction_from = perf_field_u64(c, "before")
+                rows[r].compaction_to = perf_field_u64(c, "after")
+            }
+        }
+    }
+    let head: str = "perf log: "
+    head.push(dir)
+    out.push(head)
+    if rows.len() == 0 {
+        let none: str = "no turns recorded yet ($events event(s) in ${files.len()} file(s)); the log fills as you chat — PLASMA_PERF_LOG=0 turns it off"
+        out.push(none)
+        return out
+    }
+    let want: u64 = if last_n == 0 { 10 } else { last_n }
+    let start = if rows.len() > want { rows.len() - want } else { 0 }
+    let shown: str = "showing "
+    std.text.push_u64(mut shown, rows.len() - start)
+    shown.push(" of ")
+    std.text.push_u64(mut shown, rows.len())
+    shown.push(" turn(s)")
+    out.push(shown)
+    for i in start..rows.len() {
+        out.push(perf_turn_line(rows[i]))
+        for req in rows[i].requests {
+            out.push(perf_request_line(req))
+        }
+        for t in rows[i].tools {
+            out.push(perf_tool_line(t))
+        }
+        if rows[i].compaction_ms > 0 || rows[i].compaction_to > 0 {
+            let m: str = "  compaction "
+            m.push(perf_fmt_ms(rows[i].compaction_ms))
+            m.push("  (")
+            std.text.push_u64(mut m, rows[i].compaction_from)
+            m.push(" -> ")
+            std.text.push_u64(mut m, rows[i].compaction_to)
+            m.push(" messages)")
+            out.push(m)
+        }
+        if rows[i].error.len() > 0 {
+            let e: str = "  error: "
+            e.push(rows[i].error)
+            out.push(e)
+        }
+    }
+    out
+}
+
+/// Newest row index for (session, turn): turns of the same number can repeat in a session after a
+/// restart, so search from the end.
+priv fn perf_last_row_index(rows: Vec<PerfTurnRow>, session: str, turn: u64) -> Option<u64> {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if rows[i].turn == turn && rows[i].session == session {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn perf_fmt_ms(ms: u64) -> str {
+    let out: str = ""
+    if ms < 1000 {
+        std.text.push_u64(mut out, ms)
+        out.push("ms")
+        return out
+    }
+    std.text.push_u64(mut out, ms / 1000)
+    out.push(".")
+    std.text.push_u64(mut out, (ms % 1000) / 100)
+    out.push("s")
+    out
+}
+
+priv fn perf_turn_line(row: PerfTurnRow) -> str {
+    let s: str = "turn "
+    std.text.push_u64(mut s, row.turn)
+    s.push("  ")
+    if row.ok {
+        s.push("ok".clone())
+    } else {
+        s.push("failed".clone())
+    }
+    if row.stop.len() > 0 {
+        s.push("  ")
+        s.push(row.stop)
+    }
+    s.push("  ")
+    s.push(perf_fmt_ms(row.duration_ms))
+    s.push("  in ")
+    std.text.push_u64(mut s, row.input_tokens)
+    s.push("  out ")
+    std.text.push_u64(mut s, row.output_tokens)
+    s.push(" tokens  ")
+    std.text.push_u64(mut s, row.tokens_per_s)
+    s.push(" tok/s")
+    if row.model.len() > 0 {
+        s.push("  ")
+        s.push(row.model)
+    }
+    s
+}
+
+priv fn perf_request_line(req: PerfRequestRow) -> str {
+    let s: str = "  request "
+    std.text.push_u64(mut s, req.n)
+    s.push("  ")
+    s.push(perf_fmt_ms(req.duration_ms))
+    if req.ttft_ms > 0 {
+        s.push("  ttft ")
+        s.push(perf_fmt_ms(req.ttft_ms))
+    }
+    if req.ok {
+        s.push("  ok")
+    } else {
+        s.push("  failed")
+    }
+    s
+}
+
+priv fn perf_tool_line(t: PerfToolRow) -> str {
+    let s: str = "  tool "
+    s.push(t.tool)
+    s.push("  ")
+    s.push(perf_fmt_ms(t.duration_ms))
+    if t.ok {
+        s.push("  ok")
+    } else {
+        s.push("  failed")
+    }
+    s.push("  ")
+    std.text.push_u64(mut s, t.bytes)
+    s.push(" b")
+    s.push("  ")
+    s.push(t.approval)
+    s
+}
