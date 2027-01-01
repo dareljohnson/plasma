@@ -17,8 +17,8 @@ pub enum TuiStep {
     CycleEndpoint
     /// Configuration view: apply a new model name.
     SetModel { value: str }
-    /// Configuration view: set a session API key.
-    SetKey { value: str }
+    /// Configuration view: set the API key. `save` stores it in the global profile (#180).
+    SetKey { value: str, save: bool = false }
     /// Configuration view: cycle the thinking mode (off -> low -> medium -> high -> off).
     CycleThinking
     /// Picker dialog: apply the chosen value for `kind` (1 Endpoint, 2 Thinking, 3 Agent mode).
@@ -84,7 +84,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/think".clone(), args: "[off|low|medium|high|max]".clone(), desc: "reasoning effort for models that support thinking".clone() },
         TuiCommand { name: "/max-turns".clone(), args: "[N]".clone(), desc: "model turns allowed per prompt (default 200)".clone() },
         TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "pick a model from the list or set one by name".clone() },
-        TuiCommand { name: "/key".clone(), args: "[value]".clone(), desc: "set the API key for this session only".clone() },
+        TuiCommand { name: "/key".clone(), args: "[value|clear]".clone(), desc: "set the API key for this session only; /key clear removes the key saved in the profile".clone() },
         TuiCommand { name: "/paste-image".clone(), args: "".clone(), desc: "attach an image from the clipboard to the next prompt".clone() },
         TuiCommand { name: "/copy-image".clone(), args: "[n]".clone(), desc: "copy an attached image back to the clipboard".clone() },
         TuiCommand { name: "/copy".clone(), args: "".clone(), desc: "copy the transcript to the clipboard".clone() },
@@ -200,6 +200,8 @@ pub struct TuiState {
     pub hist_pos: i64
     pub draft: str
     pub key_set: bool
+    /// True when the global profile holds a saved API key for the current endpoint (#180).
+    pub key_saved: bool
     pub settings_index: u64
     pub settings_edit: u8
     pub settings_buf: str
@@ -321,6 +323,7 @@ pub fn tui_state_new() -> TuiState {
         hist_pos: -1,
         draft: "",
         key_set: false,
+        key_saved: false,
         settings_index: 0,
         settings_edit: 0,
         settings_buf: "",
@@ -2037,7 +2040,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             for line in tui_settings_lines(s) {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
             }
-            v.text("Changes apply immediately; Model, Endpoint and API key are saved (.plasma/config.toml), a session API key is never written.".clone(), .{ foreground: th.quiet.foreground })
+            v.text("Changes apply immediately; Model and Endpoint are saved (.plasma/config.toml), the API key you enter here is saved to the global profile (config.toml); /key stays session-only.".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal != 0 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
@@ -2685,6 +2688,12 @@ priv fn tui_attach_clipboard_image(mut s: TuiState, mut rt: Runtime) -> bool nee
 /// Ctrl+V: attach a clipboard image when there is one, else insert clipboard text into the prompt.
 priv fn tui_clipboard_paste(mut s: TuiState, mut rt: Runtime) needs { std.sys.Fs, std.sys.Process } {
     if s.modal != 0 {
+        // Pasting into an open dialog fills its edit field instead (#181): the /config edit
+        // line, the /key dialog or the models view edit line.
+        match clipboard_read_text() {
+            .Some(t) => tui_modal_paste(mut s, t),
+            .None => (),
+        }
         return
     }
     if tui_attach_clipboard_image(mut s, mut rt) {
@@ -2722,6 +2731,8 @@ pub fn tui_paste_text(raw: str) -> str {
 /// slash-command suggestions in sync and leave history browsing.
 pub fn tui_apply_paste(mut s: TuiState, raw: str) {
     if s.modal != 0 {
+        // Pasting into an open dialog fills its edit field instead (#181).
+        tui_modal_paste(mut s, raw)
         return
     }
     let clean = tui_paste_text(raw)
@@ -2737,6 +2748,34 @@ pub fn tui_apply_paste(mut s: TuiState, raw: str) {
     s.cursor = cur + n
     s.hist_pos = -1
     tui_refresh_suggest(mut s)
+}
+
+/// Insert pasted text into the focused modal edit field (#181): the /config model or API key
+/// edit line (settings_buf), the /key dialog (key_buf) or the models view edit line
+/// (models_buf). Other modals ignore the paste. The text is sanitized as one line and trimmed
+/// (a copied key often carries a trailing newline).
+pub fn tui_modal_paste(mut s: TuiState, raw: str) {
+    let clean = tui_paste_text(raw.clone())
+    let text: str = clean.trim().clone()
+    if text.len() == 0 {
+        return
+    }
+    if s.modal == 3 {
+        if s.settings_edit != 0 {
+            s.settings_buf.push(text.clone())
+        }
+        return
+    }
+    if s.modal == 6 {
+        s.key_buf.push(text.clone())
+        return
+    }
+    if s.modal == 4 {
+        if s.models_edit != 0 {
+            s.models_buf.push(text.clone())
+        }
+        return
+    }
 }
 
 /// Resolve a bracketed-paste event's span out of the runtime's input buffer and insert the text.
@@ -2782,7 +2821,7 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .CycleMode => return .Some(.CycleMode),
             .CycleEndpoint => return .Some(.CycleEndpoint),
             .SetModel { value } => return .Some(.SetModel { value }),
-            .SetKey { value } => return .Some(.SetKey { value }),
+            .SetKey { value, save } => return .Some(.SetKey { value, save }),
             .CycleThinking => return .Some(.CycleThinking),
             .PickValue { kind, value } => return .Some(.PickValue { kind, value }),
             .PasteClipboard => return .Some(.PasteClipboard),
@@ -3009,7 +3048,15 @@ pub fn tui_settings_lines(s: TuiState) -> Vec<str> {
     out.push(tui_settings_row(s.settings_index, 0, "Endpoint", s.endpoint.clone()))
     let model_text: str = if s.model.len() > 0 { s.model.clone() } else { "(not set)".clone() }
     out.push(tui_settings_row(s.settings_index, 1, "Model", model_text))
-    let key_text: str = if s.key_set { "set".clone() } else { "not set".clone() }
+    let key_text: str = if s.key_saved {
+        "set (saved)".clone()
+    } else if s.session_key.len() > 0 {
+        "set (session only)".clone()
+    } else if s.key_set {
+        "set (environment)".clone()
+    } else {
+        "not set".clone()
+    }
     out.push(tui_settings_row(s.settings_index, 2, "API key", key_text))
     out.push(tui_settings_row(s.settings_index, 3, "Agent mode", s.mode.clone()))
     out.push(tui_settings_row(s.settings_index, 4, "Thinking", s.thinking.clone()))
@@ -3047,7 +3094,8 @@ pub fn tui_settings_key(mut s: TuiState, code: u32) -> TuiStep {
             if which == 1 {
                 return .SetModel { value }
             }
-            return .SetKey { value }
+            // the /config API key row saves the key to the global profile (#180)
+            return .SetKey { value, save: true }
         }
         if code == terminal.KEY_ESCAPE {
             s.settings_edit = 0
@@ -3994,6 +4042,7 @@ priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
             s.endpoint = ns.endpoint_name.clone()
             s.model = rt.model.clone()
             s.key_set = rt.settings.api_key.is_some()
+            s.key_saved = config_global_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone()).is_some()
             s.key_env = ns.key_env.clone()
             if !config_project_set(rt.settings.project_dir.clone(), "endpoint".clone(), json_quote(name.clone())) {
                 s.lines.push("warning: could not write .plasma/config.toml".clone())
@@ -4169,14 +4218,30 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         return
     }
     if cmd == "/key" {
+        if parts.len() >= 2 && parts[1].trim() == "clear" {
+            // Remove the saved profile key for the current endpoint and the session key (#180).
+            let had = config_global_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone()).is_some()
+            if had {
+                let _ok = config_global_remove_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone())
+            }
+            rt.settings.api_key = .None
+            s.key_set = false
+            s.session_key = "".clone()
+            s.key_saved = false
+            if had {
+                let m: str = "saved API key removed for endpoint "
+                m.push(rt.settings.endpoint_name.clone())
+                s.lines.push(m)
+            } else {
+                let m: str = "no saved API key for endpoint "
+                m.push(rt.settings.endpoint_name.clone())
+                s.lines.push(m)
+            }
+            return
+        }
         if parts.len() >= 2 {
             tui_set_session_key(mut s, mut rt, parts[1].clone())
-            let msg: str = "API key set for this session only (kept in memory, never written to disk)."
-            if rt.settings.key_env.len() > 0 {
-                msg.push(" To keep it, set the ")
-                msg.push(rt.settings.key_env.clone())
-                msg.push(" environment variable.")
-            }
+            let msg: str = "API key set for this session only (kept in memory, never written to disk); enter it in /config to save it in the profile."
             s.lines.push(msg)
         } else {
             // No argument: open the API key dialog.
@@ -4471,6 +4536,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
     state.model = rt.model.clone()
     state.mode = tui_mode_label(rt.settings.permission_mode)
     state.key_set = rt.settings.api_key.is_some()
+    state.key_saved = config_global_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone()).is_some()
     state.key_env = rt.settings.key_env.clone()
     state.thinking = rt.settings.thinking.name().clone()
     tui_push_start_lines(mut state, rt)
@@ -4522,11 +4588,28 @@ pub fn tui_run(mut rt: Runtime) -> u8
                     u.state.lines.push(l)
                 } })
             },
-            .Some(.SetKey { value }) => {
-                // /config API key row, the key dialog and the models view all land here (#170).
+            .Some(.SetKey { value, save }) => {
+                // /config API key row, the key dialog and the models view all land here (#170,
+                // #180): the config row saves the key to the global profile, the others keep it
+                // for this session only.
                 std.sync.Shared.with_mutex(ui, { mut u => {
                     tui_set_session_key(mut u.state, mut rt, value.clone())
-                    u.state.lines.push("API key set for this session only (kept in memory, never written to disk).".clone())
+                    if save {
+                        let ok = config_global_set_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone(), value.clone())
+                        u.state.key_saved = ok
+                        if ok {
+                            let l: str = "API key saved for endpoint "
+                            l.push(rt.settings.endpoint_name.clone())
+                            l.push(" in the profile (")
+                            l.push(join_path(rt.settings.global_dir.clone(), "config.toml".clone()))
+                            l.push(")")
+                            u.state.lines.push(l)
+                        } else {
+                            u.state.lines.push("API key set for this session only: the profile could not be written".clone())
+                        }
+                    } else {
+                        u.state.lines.push("API key set for this session only (kept in memory, never written to disk).".clone())
+                    }
                     if u.state.modal == 4 {
                         tui_models_fetch(mut u.state, rt.settings.clone())
                     }

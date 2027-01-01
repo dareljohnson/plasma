@@ -254,3 +254,28 @@ test "max turns default to 200 and PLASMA_MAX_TURNS overrides it (#149)" {
     let s2 = config_resolve(no_cli(), env2, .None, .None, "C:/ws")?
     assert s2.max_turns == 500
 }
+
+test "a saved profile API key is used when the environment has none (#180)" {
+    let env = test_env([("OPENAI_API_KEY", "sk-env-12345678"), ("PLASMA_MODEL", "gpt-x")])?
+    let global = "[api_keys]\nopenai = \"sk-saved-1234500000\"\nanthropic = \"sk-ant-saved-1234\"\n"
+    // the environment variable wins over the saved key
+    let s = config_resolve(no_cli(), env, .None, .Some(global.clone()), "C:/ws")?
+    assert s.api_key == .Some("sk-env-12345678".clone())
+    // without the environment variable the saved key is used
+    let env2 = test_env([("PLASMA_MODEL", "gpt-x")])?
+    let s2 = config_resolve(no_cli(), env2.clone(), .None, .Some(global.clone()), "C:/ws")?
+    assert s2.endpoint_name == "openai"
+    assert s2.api_key == .Some("sk-saved-1234500000".clone())
+    // switching endpoint picks the saved key for that endpoint
+    let switched: Result<Settings, ConfigError> = try { config_switch_endpoint(s2.clone(), "anthropic".clone(), .None, .Some(global.clone()), env2.clone())? }
+    match move switched {
+        .Ok(sw) => assert sw.api_key == .Some("sk-ant-saved-1234".clone()),
+        .Err(_) => assert false,
+    }
+    // an endpoint without a saved key stays key-less
+    let switched2: Result<Settings, ConfigError> = try { config_switch_endpoint(s2.clone(), "openrouter".clone(), .None, .Some(global.clone()), env2.clone())? }
+    match move switched2 {
+        .Ok(sw) => assert sw.api_key.is_none(),
+        .Err(_) => assert false,
+    }
+}

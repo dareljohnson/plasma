@@ -2407,3 +2407,93 @@ test "the prompt box grows with wrapped input up to 3 lines (#176)" {
     }
     assert text.contains(first)
 }
+
+test "tui /config API key row saves the key to the global profile; /key clear removes it (#180)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_keysave")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Ask)
+        rt.settings.global_dir = join_path(ws.clone(), "global".clone())
+        let state = tui_state_new()
+        // /config -> API key row -> type a key -> Enter returns SetKey with save: true
+        state.modal = 3
+        let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+        let _ = tui_settings_key(mut state, terminal.KEY_DOWN)
+        let _ = tui_settings_key(mut state, terminal.KEY_ENTER)
+        for ch in "sk-ant-saved-123".chars() {
+            let _ = tui_settings_key(mut state, ch)
+        }
+        let applied = tui_settings_key(mut state, terminal.KEY_ENTER)
+        let .SetKey { value: k, save: saved } = applied else {
+            assert false
+            return
+        }
+        assert saved
+        assert k == "sk-ant-saved-123"
+        // the SetKey handler saves it: same calls it makes
+        tui_set_session_key(mut state, mut rt, k.clone())
+        assert config_global_set_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone(), k.clone())
+        state.key_saved = true
+        assert config_global_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone()) == .Some("sk-ant-saved-123".clone())
+        // the config view shows the saved state
+        let lines = tui_settings_lines(state.clone())
+        assert lines[2] == "> API key: set (saved)"
+        // a fresh resolve with the profile text uses the saved key (no environment variable)
+        let global_text = fs_read_text_opt(join_path(rt.settings.global_dir.clone(), "config.toml".clone())) ?? ""
+        assert config_doc_api_key(.Some(global_text.clone()), "fake".clone()) == .Some("sk-ant-saved-123".clone())
+        // /key clear removes the saved key and the session key
+        tui_command(mut state, mut rt, "/key clear".clone())
+        assert config_global_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone()).is_none()
+        assert rt.settings.api_key.is_none()
+        assert !state.key_set
+        assert !state.key_saved
+        let text: str = ""
+        for l in state.lines {
+            text.push(l.clone())
+            text.push("\n")
+        }
+        assert text.contains("saved API key removed for endpoint")
+    }
+}
+
+test "paste fills the focused modal edit field: settings, key dialog and models edit (#181)" {
+    // /config API key edit line
+    let s = tui_state_new()
+    s.modal = 3
+    s.settings_edit = 2
+    s.settings_buf = "sk-".clone()
+    tui_modal_paste(mut s, "abc123\n".clone())
+    assert s.settings_buf == "sk-abc123"
+    let lines = tui_settings_lines(s.clone())
+    let all: str = ""
+    for l in lines {
+        all.push(l.clone())
+        all.push("\n")
+    }
+    assert all.contains("api key> sk-abc123_")
+    // the /key dialog buffer, trimmed
+    let s2 = tui_state_new()
+    s2.modal = 6
+    tui_modal_paste(mut s2, "  key-xyz \r\n".clone())
+    assert s2.key_buf == "key-xyz"
+    // the models view edit line
+    let s3 = tui_state_new()
+    s3.modal = 4
+    s3.models_edit = 1
+    tui_modal_paste(mut s3, "gpt-x".clone())
+    assert s3.models_buf == "gpt-x"
+    // a modal without an edit field ignores the paste
+    let s4 = tui_state_new()
+    s4.modal = 5
+    tui_modal_paste(mut s4, "zzz".clone())
+    assert s4.settings_buf == ""
+    assert s4.key_buf == ""
+    assert s4.models_buf == ""
+    // bracketed paste routes the same way and leaves the prompt untouched
+    let s5 = tui_state_new()
+    s5.modal = 6
+    tui_apply_paste(mut s5, "k-2".clone())
+    assert s5.key_buf == "k-2"
+    assert s5.input == ""
+}
