@@ -3976,10 +3976,26 @@ priv fn tui_run_update(mut s: TuiState)
     }
 }
 
+/// Open `url` in the user's default browser, best effort (#175): rundll32 on Windows, `open`
+/// on macOS, `xdg-open` elsewhere. Returns false when the launcher could not be started.
+priv fn tui_open_url(url: str) -> bool needs { std.sys.Process } {
+    if std.os.windows() {
+        match clipboard_run(["rundll32".clone(), "url.dll,FileProtocolHandler".clone(), url.clone()], 5_000) {
+            .Some(o) => return clipboard_ok(o),
+            .None => return false,
+        }
+    }
+    let opener: str = if clipboard_os() == 1 { "open".clone() } else { "xdg-open".clone() }
+    match clipboard_run([opener, url.clone()], 5_000) {
+        .Some(o) => clipboard_ok(o),
+        .None => false,
+    }
+}
+
 /// `/feedback <message>` (#175): submit the message to the Plasma developer as a GitHub issue
-/// (when a token is configured) or save it and show the prefilled issues/new link.
+/// (when a token is configured) or save it and open/show the prefilled issues/new link.
 priv fn tui_send_feedback(mut s: TuiState, mut rt: Runtime, message: str)
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Env } {
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let env = std.sys.Env.snapshot()
     let req = FeedbackRequest {
         project_dir: rt.settings.project_dir.clone(),
@@ -4000,7 +4016,13 @@ priv fn tui_send_feedback(mut s: TuiState, mut rt: Runtime, message: str)
             l.push(" (nothing was sent); file it at ")
             l.push(url.clone())
             s.lines.push(l)
-            s.lines.push("set GITHUB_TOKEN or PLASMA_GITHUB_TOKEN to send feedback automatically".clone())
+            // No GitHub token is configured: open the prefilled issue page in the browser so
+            // the user only has to press "Submit new issue" (#175).
+            if tui_open_url(url.clone()) {
+                s.lines.push("opened the prefilled feedback page in your browser — press 'Submit new issue' there".clone())
+            } else {
+                s.lines.push("open the link above in a browser to submit it (set GITHUB_TOKEN or PLASMA_GITHUB_TOKEN to send feedback automatically)".clone())
+            }
         },
         .Failed { message: fail_msg } => {
             let l: str = "could not send feedback: "
