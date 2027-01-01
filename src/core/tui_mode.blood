@@ -2256,6 +2256,10 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 v.span(" · ".clone(), tui.Style { foreground: th.faint.foreground })
             }
             v.span(tui_sanitize(s.status.clone()), tui.Style { foreground: tui_status_color(s.status.clone(), th) })
+            if s.scroll_back > 0 {
+                // #259: scrolled-up hint so the jump-back key is discoverable.
+                v.span(" · ↑ scrolled · End jumps to end".clone(), tui.Style { foreground: th.warn.foreground, bold: true })
+            }
             if !s.background_status.is_empty() {
                 v.span(s.background_status.clone(), tui.Style { foreground: th.accent.foreground })
             }
@@ -2786,6 +2790,17 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
             // Ctrl+S saves the key typed in the API key dialog or the models view key row (#239).
             return tui_key_save_step(mut s)
         }
+        if s.modal == 0 && code == terminal.KEY_END {
+            // #259: Ctrl+End always jumps to the transcript tail (a no-op at the tail).
+            s.scroll_back = 0
+            return .Idle
+        }
+        if s.modal == 0 && code == terminal.KEY_HOME {
+            // #259: Ctrl+Home always jumps to the top of the transcript (the poll clamp pins
+            // the large value to the real maximum).
+            s.scroll_back = 1_000_000_000
+            return .Idle
+        }
         return .Idle
     }
     // Any other key cancels a pending quit (#196).
@@ -2876,6 +2891,27 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     }
     if code == terminal.KEY_PAGE_DOWN {
         s.scroll_back = s.scroll_back.saturating_sub(10)
+        return .Idle
+    }
+    if code == terminal.KEY_END {
+        // #259: after scrolling up, End (or Ctrl+End) jumps straight to the transcript tail
+        // and resumes following it; at the tail it moves the prompt cursor to the input end.
+        if s.scroll_back > 0 {
+            s.scroll_back = 0
+        } else {
+            s.cursor = s.input.len()
+        }
+        return .Idle
+    }
+    if code == terminal.KEY_HOME {
+        // #259: after scrolling up, Home (or Ctrl+Home) jumps to the top of the transcript (the
+        // poll clamp pins the large value to the real maximum); at the tail it moves the prompt
+        // cursor to the start of the input.
+        if s.scroll_back > 0 {
+            s.scroll_back = 1_000_000_000
+        } else {
+            s.cursor = 0
+        }
         return .Idle
     }
     if code == terminal.KEY_ESCAPE {
