@@ -834,15 +834,100 @@ priv fn update_run(env: std.sys.EnvMap, check_only: bool) -> u8
     update_run_with(env, check_only, self_path, update_current_version())
 }
 
-/// Installed clients automatically pick up newly released fixes on startup (best effort, silent
-/// when up to date). PLASMA_AUTO_UPDATE=0 disables it; dev builds are never replaced.
-priv fn update_maybe_auto(env: std.sys.EnvMap) -> ()
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Auto-update switch: on unless PLASMA_AUTO_UPDATE is 0/false/off/no (#237).
+pub fn update_auto_allowed(env: std.sys.EnvMap) -> bool {
     let flag = match env.get("PLASMA_AUTO_UPDATE") {
         .Some(v) => update_lower(v.trim().clone()),
         .None => "".clone(),
     }
-    if flag == "0" || flag == "off" || flag == "false" || flag == "no" {
+    !(flag == "0" || flag == "off" || flag == "false" || flag == "no")
+}
+
+/// How often the TUI polls GitHub Releases while idle (#237): PLASMA_UPDATE_POLL_SECONDS (default
+/// 900 = 15 minutes; 0 turns the poll off; an invalid value falls back to the default).
+pub fn update_poll_interval_s(env: std.sys.EnvMap) -> u64 {
+    match env.get("PLASMA_UPDATE_POLL_SECONDS") {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t.len() == 0 {
+                return 900
+            }
+            std.num.parse_u64(t) ?? 900
+        },
+        .None => 900,
+    }
+}
+
+/// Tag of the newest published release when it is newer than this build (#237): the cheap check
+/// the idle TUI polls with (one GitHub API request, no download). `.None` when up to date, when
+/// auto-update is off or when the check fails.
+pub fn update_latest_newer(env: std.sys.EnvMap) -> Option<str>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process } {
+    if !update_auto_allowed(env.clone()) {
+        return .None
+    }
+    let api = match env.get("PLASMA_GITHUB_API") {
+        .Some(v) => v.trim().clone(),
+        .None => "https://api.github.com".clone(),
+    }
+    let repo = match env.get("PLASMA_UPDATE_REPO") {
+        .Some(v) => v.trim().clone(),
+        .None => "dareljohnson/plasma".clone(),
+    }
+    let target = update_target(env.clone())
+    let release = match update_fetch_release(api, repo, target) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let .Some(info) = release else {
+        return .None
+    }
+    let .Some(latest_v) = update_parse_version(info.tag.clone()) else {
+        return .None
+    }
+    let .Some(cur_v) = update_parse_version(update_current_version()) else {
+        return .None
+    }
+    if update_newer(latest_v, cur_v) {
+        .Some(info.tag.clone())
+    } else {
+        .None
+    }
+}
+
+/// One polling step for the TUI (#237): on an installed copy, when a newer release is published,
+/// download it, verify its SHA-256 and replace this binary (and icon). Returns the new tag once
+/// the update is in place — the caller restarts into it when idle. `.None` when there is nothing
+/// to do, for a dev build, or when the check or update fails (never fails outward).
+pub fn update_poll_apply(env: std.sys.EnvMap) -> Option<str>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process } {
+    if !update_auto_allowed(env.clone()) {
+        return .None
+    }
+    let .Some(self_path) = update_self_path() else {
+        return .None
+    }
+    if !update_is_installed(self_path.clone()) {
+        return .None
+    }
+    let newer: str = match update_latest_newer(env.clone()) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let out: Vec<str> = []
+    let code = update_run_lines(env, false, self_path, update_current_version(), mut out)
+    if code == 0 {
+        .Some(newer)
+    } else {
+        .None
+    }
+}
+
+/// Installed clients automatically pick up newly released fixes on startup (best effort, silent
+/// when up to date). PLASMA_AUTO_UPDATE=0 disables it; dev builds are never replaced.
+priv fn update_maybe_auto(env: std.sys.EnvMap) -> ()
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !update_auto_allowed(env.clone()) {
         return
     }
     let .Some(self_path) = update_self_path() else { return }

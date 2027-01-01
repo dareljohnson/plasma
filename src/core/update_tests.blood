@@ -459,3 +459,61 @@ test "update refreshes the stable icon and the old per-version copies (#222)" {
         assert (fs_read_text_opt(dev_icon.clone()) ?? "") == "old"
     }
 }
+
+test "update polling: interval, switches and the idle gates (#237)" {
+    let on = up_env([])?
+    assert update_poll_interval_s(on.clone()) == 900
+    assert update_poll_interval_s(up_env([("PLASMA_UPDATE_POLL_SECONDS", "60")])?) == 60
+    assert update_poll_interval_s(up_env([("PLASMA_UPDATE_POLL_SECONDS", "0")])?) == 0
+    assert update_poll_interval_s(up_env([("PLASMA_UPDATE_POLL_SECONDS", "abc")])?) == 900
+    assert update_auto_allowed(on.clone())
+    assert !update_auto_allowed(up_env([("PLASMA_AUTO_UPDATE", "0")])?)
+    assert !update_auto_allowed(up_env([("PLASMA_AUTO_UPDATE", "off")])?)
+    // poll only when idle, no dialog, nothing ready yet and the check is due
+    assert tui_update_poll_due(false, 0, "".clone(), 1000, 1500)
+    assert !tui_update_poll_due(true, 0, "".clone(), 1000, 1500)
+    assert !tui_update_poll_due(false, 3, "".clone(), 1000, 1500)
+    assert !tui_update_poll_due(false, 0, "v9.9.9".clone(), 1000, 1500)
+    assert !tui_update_poll_due(false, 0, "".clone(), 0, 1500)
+    assert !tui_update_poll_due(false, 0, "".clone(), 2000, 1500)
+    // restart only when the update is ready, idle, no dialog and the prompt is empty
+    assert tui_update_restart_now("v9.9.9".clone(), false, 0, "".clone())
+    assert !tui_update_restart_now("".clone(), false, 0, "".clone())
+    assert !tui_update_restart_now("v9.9.9".clone(), true, 0, "".clone())
+    assert !tui_update_restart_now("v9.9.9".clone(), false, 6, "".clone())
+    assert !tui_update_restart_now("v9.9.9".clone(), false, 0, "half typed".clone())
+}
+
+test "update polling: a newer release is reported from the releases API, failures are silent (#237)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let target = update_target(up_env([])?)
+        let base: str = "http://127.0.0.1:$port"
+        let newer = up_release_json("v9.9.9".clone(), update_asset_name("9.9.9".clone(), target.clone()), base.clone())
+        let older = up_release_json("v0.0.1".clone(), update_asset_name("0.0.1".clone(), target.clone()), base.clone())
+        let env = up_env([("PLASMA_GITHUB_API", base.clone())])?
+        let replies: Vec<UpReply> = [
+            UpReply { body: newer },
+            UpReply { body: older },
+            UpReply { status: 500, body: "{\"message\":\"boom\"}".clone() },
+        ]
+        let (a, b, c): (Option<str>, Option<str>, Option<str>) = scope {
+            let srv = fork { up_serve(listener, replies) }
+            let r1 = update_latest_newer(env.clone())
+            let r2 = update_latest_newer(env.clone())
+            let r3 = update_latest_newer(env.clone())
+            let _ = std.tasks.Task.join_ok(move srv)
+            (r1, r2, r3)
+        }
+        assert a == .Some("v9.9.9".clone())
+        assert b == .None
+        assert c == .None
+        // PLASMA_AUTO_UPDATE=0 disables the check: no request is made
+        let off = up_env([("PLASMA_GITHUB_API", base.clone()), ("PLASMA_AUTO_UPDATE", "0".clone())])?
+        assert update_latest_newer(off.clone()) is .None
+        // a dev build (this test binary) is never polled for updates
+        assert update_poll_apply(env.clone()) is .None
+    }
+}
