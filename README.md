@@ -3,7 +3,7 @@
 ![Plasma](assets/plasma-wordmark.svg)
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Release v0.2.45](https://img.shields.io/badge/release-v0.2.45-lightgrey.svg)](https://github.com/dareljohnson/plasma/releases/tag/v0.2.45)
+[![Release v0.2.46](https://img.shields.io/badge/release-v0.2.46-lightgrey.svg)](https://github.com/dareljohnson/plasma/releases/tag/v0.2.46)
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-red.svg)](https://github.com/anomalyco/blood)
 [![Platforms: Windows 11 | macOS 15+ | Linux](https://img.shields.io/badge/platforms-Windows%2011%20%7C%20macOS%2015%2B%20%7C%20Linux-lightgrey.svg)](#install)
 [![Status: alpha](https://img.shields.io/badge/status-alpha-orange.svg)](https://github.com/dareljohnson/plasma/releases)

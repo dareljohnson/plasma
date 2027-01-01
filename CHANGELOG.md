@@ -13,6 +13,16 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.46] - 2027-01-01
+
+### Added
+
+- --skill NAME selector and add alias for skill installs (#215)
+
+### Changed
+
+- add the user-POV TUI video to the README (#216)
+
 ## [v0.2.45] - 2027-01-01
 
 ### Changed
