@@ -492,6 +492,84 @@ priv fn update_extract(archive: str, dest_dir: str) -> Option<str> needs { std.s
     .None
 }
 
+/// First file named `want` under `dir` (#222): the update archive is extracted either flat or in
+/// a single top-level folder.
+priv fn update_find_file(dir: str, want: str) -> Option<str> needs { std.sys.Fs } {
+    let opts = walk.Options { roots: [std.path.OsPath.from_str(dir.clone())], hidden: true, no_ignore: true }
+    let w = walk.Walk.new(move opts)
+    loop {
+        let nxt = w.next()
+        let .Some(e) = nxt else { break }
+        if e.kind is .File && e.name.to_str_lossy() == want {
+            return .Some(e.path.to_str_lossy())
+        }
+    }
+    .None
+}
+
+/// Path of the icon an installed copy's Start Menu shortcut uses (#222): the stable
+/// `<Root>\plasma.ico` that install.ps1 points the shortcut at when the binary is the
+/// `<Root>\bin\plasma.exe` shim, otherwise `plasma.ico` next to the binary.
+pub fn update_icon_path(current_path: str) -> str {
+    let dir = path_parent(current_path)
+    if dir.len() == 0 {
+        return "".clone()
+    }
+    let low = update_lower(dir.clone())
+    if low.ends_with("\\bin") || low.ends_with("/bin") {
+        let root = path_parent(dir)
+        if root.len() > 0 {
+            return join_path(root, "plasma.ico".clone())
+        }
+    }
+    join_path(dir, "plasma.ico".clone())
+}
+
+priv fn update_write_icon(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.write(path, bytes)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Refresh the Plasma icons on a self-update (#222): the archive's `plasma.ico` is copied over the
+/// stable `<Root>\plasma.ico` and over the `<Root>\<version>\plasma.ico` copies that installers
+/// before #222 pinned the shortcut to, so the Start Menu icon follows the current branding without
+/// reinstalling. Only an installed copy (see update_is_installed) is touched.
+priv fn update_refresh_icon(icon_src: str, current_path: str) needs { std.sys.Fs } {
+    if !update_is_installed(current_path.clone()) {
+        return
+    }
+    let bytes = match try { std.sys.Fs.read(icon_src.clone())? } {
+        .Ok(b) => b,
+        .Err(_) => return,
+    }
+    let target = update_icon_path(current_path.clone())
+    if target.len() > 0 {
+        let ok = update_write_icon(target.clone(), bytes.clone())
+        let _ = ok
+    }
+    let dir = path_parent(current_path.clone())
+    let low = update_lower(dir.clone())
+    if low.ends_with("\\bin") || low.ends_with("/bin") {
+        let root = path_parent(dir)
+        match try { std.sys.Fs.list(root.clone())? } {
+            .Ok(entries) => {
+                for e in entries {
+                    if e.kind is .Dir {
+                        let legacy = join_path(join_path(root.clone(), e.name.clone()), "plasma.ico".clone())
+                        if legacy != target && (std.sys.Fs.exists(legacy.clone()) ?? false) {
+                            let ok2 = update_write_icon(legacy, bytes.clone())
+                            let _ = ok2
+                        }
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
 /// Replace `current_path` with `new_binary`. Windows moves the running exe to `<path>.old` first
 /// (and rolls back on failure); Unix renames atomically over the running binary.
 priv fn update_replace_binary(current_path: str, new_binary: str) -> Result<(), str> needs { std.sys.Fs } {
@@ -712,6 +790,11 @@ priv fn update_run_lines(env: std.sys.EnvMap, check_only: bool, current_path: st
             out.push(m)
             return 1
         },
+    }
+    // The shortcut icon follows the release (#222): refresh the stable plasma.ico copies.
+    match update_find_file(exe_dir.clone(), "plasma.ico".clone()) {
+        .Some(icon_src) => update_refresh_icon(icon_src, current_path.clone()),
+        .None => (),
     }
     let done: str = "plasma: updated to ${info.tag} (restart to use it)"
     out.push(done)
