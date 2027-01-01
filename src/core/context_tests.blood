@@ -60,3 +60,19 @@ test "context prompt without instruction files or git still has the base prompt 
         assert context_git_branch(ws) is .None
     }
 }
+
+test "context prompt sends scratch work to the OS temp directory and final artifacts to the user's directory (#228)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_ctx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let prompt = context_system_prompt(ws)
+        assert prompt.contains("OS temp directory")
+        assert prompt.contains("final artifacts")
+        assert prompt.contains("ask the user")
+        assert prompt.contains("# Scratch directory")
+        assert context_temp_dir(up_env([("TEMP", "C:/Temp"), ("TMPDIR", "/tmp")])?) == "C:/Temp"
+        assert context_temp_dir(up_env([("TMPDIR", "/var/tmp")])?) == "/var/tmp"
+        assert context_temp_dir(up_env([])?) == ""
+    }
+}

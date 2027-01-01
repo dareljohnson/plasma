@@ -29,7 +29,7 @@ priv fn fake_runtime(ws: str, mode: PermissionMode) -> Runtime needs { std.sys.F
         resume: .None,
         command: [],
         project_dir: project_dir.clone(),
-        global_dir: ".plasma-global",
+        global_dir: join_path(ws.clone(), ".plasma-global".clone()),
     }
     let id = session_new_id(1_798_000_000_000_000_000)
     session_create(project_dir.clone(), SessionHeader {

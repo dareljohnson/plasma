@@ -5,19 +5,25 @@ namespace plasma
 // PLASMA_GITHUB_TOKEN is set, else saved under `.plasma/feedback/` and returned with a
 // prefilled github.com issues/new link. Secrets and PII patterns in the message are masked.
 
-/// Build the feedback issue: title `Feedback: <first line>`, body with the redacted message and
-/// the app/machine info.
-priv fn feedback_build(message: str, workspace: str, env: std.sys.EnvMap, model: str) -> ReportInfo {
+/// Build the feedback issue: title `Feedback: <first line>`, body with the redacted message,
+/// the app/machine info and — when one exists — the latest crash log (#224).
+priv fn feedback_build(message: str, workspace: str, env: std.sys.EnvMap, model: str, crash: str) -> ReportInfo {
     let clean = redact_text(message.trim().clone())
     let first = report_first_line(clean.clone(), 80)
     let title: str = "Feedback: "
     if first.len() > 0 {
         title.push(first)
+    } else if crash.len() > 0 {
+        title.push("crash log".clone())
     } else {
-        title.push("(no text)")
+        title.push("(no text)".clone())
     }
     let body: str = "## Feedback\n\n"
-    body.push(clean.clone())
+    if clean.len() > 0 {
+        body.push(clean.clone())
+    } else {
+        body.push("(no message — sending the attached crash log)".clone())
+    }
     body.push("\n\n## App\n\n- plasma: ")
     body.push(update_current_version())
     body.push("\n- model: ")
@@ -32,6 +38,12 @@ priv fn feedback_build(message: str, workspace: str, env: std.sys.EnvMap, model:
     body.push(report_arch(env))
     body.push("\n- cwd: ")
     body.push(workspace.clone())
+    if crash.len() > 0 {
+        // the crash log is already redacted and capped when written; cap it again for the issue
+        body.push("\n\n## Crash log\n\n```\n")
+        body.push(context_cap(crash, 6000))
+        body.push("```\n")
+    }
     body.push("\n\n---\nSent from Plasma's /feedback command. Secrets and PII patterns in the message were masked (`[REDACTED:*]`).\n")
     ReportInfo { title, body }
 }
@@ -42,13 +54,22 @@ pub struct FeedbackRequest {
     pub workspace: str
     pub model: str
     pub message: str
+    /// Global profile directory; the logs live in `<global dir>/logs` (#224).
+    pub global_dir: str = ""
 }
 
 /// Submit feedback for the workspace: a GitHub issue labelled `feedback` on the Plasma repo
 /// (created when a token is configured) or a saved copy with a prefilled issues/new link.
 priv fn feedback_submit(req: FeedbackRequest, env: std.sys.EnvMap) -> ReportOutcome
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
-    let info = feedback_build(req.message.clone(), req.workspace.clone(), env.clone(), req.model.clone())
+    // The newest crash log is attached when there is one (#224): /feedback sends it with the
+    // message, and with no message it sends the crash log alone.
+    let log_dir = perf_log_dir(env.clone(), req.global_dir.clone())
+    let crash: str = match perf_latest_crash(log_dir) {
+        .Some(c) => c.1.clone(),
+        .None => "".clone(),
+    }
+    let info = feedback_build(req.message.clone(), req.workspace.clone(), env.clone(), req.model.clone(), crash)
     let api = report_env(env.clone(), "PLASMA_GITHUB_API")
     let api_base = if api.len() > 0 { api } else { "https://api.github.com".clone() }
     let target = ReportTarget {
