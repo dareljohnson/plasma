@@ -954,6 +954,11 @@ test "tui /help, /mcp, /memory, /skills and /cost open info dialogs" {
         assert state.info_scroll == 1
         let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_DOWN))
         assert state.info_scroll == max_start
+        // PageUp moves one window up; the catalogue is more than two windows long, so a second
+        // PageUp is needed to reach the top (#187 added /restart to the list).
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_UP))
+        let up1 = if max_start > tui_info_window() { max_start - tui_info_window() } else { 0 }
+        assert state.info_scroll == up1
         let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_UP))
         assert state.info_scroll == 0
         let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
@@ -2496,4 +2501,83 @@ test "paste fills the focused modal edit field: settings, key dialog and models 
     tui_apply_paste(mut s5, "k-2".clone())
     assert s5.key_buf == "k-2"
     assert s5.input == ""
+}
+
+test "tui slash command catalogue offers /restart (#187)" {
+    let names: Vec<str> = []
+    for c in tui_commands() {
+        names.push(c.name.clone())
+    }
+    assert names.contains("/restart".clone())
+    let help = tui_help_lines()
+    let text: str = ""
+    for l in help {
+        text.push(l.clone())
+        text.push("\n")
+    }
+    assert text.contains("/restart")
+}
+
+test "tui /restart requests a relaunch and Enter submits it (#187)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_restart_ui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        assert !state.restart
+        // typing /restart and pressing Enter submits the command instead of quitting
+        for ch in "/restart".chars() {
+            let _ = tui_key_step(mut state, tui_key(ch))
+        }
+        let st = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+        let .Submit { text } = st else {
+            assert false
+            return
+        }
+        assert text == "/restart"
+        tui_command(mut state, mut rt, text)
+        assert state.restart
+        let all: str = ""
+        for l in state.lines {
+            all.push(l.clone())
+            all.push("\n")
+        }
+        assert all.contains("restarting plasma")
+    }
+}
+
+test "tui restart argv keeps the flags and replaces --cwd and --resume (#187)" {
+    // no --cwd/--resume in the original args: the workspace and session are appended
+    let plain = tui_restart_argv("/bin/plasma".clone(), ["--endpoint".clone(), "openai".clone(), "--model".clone(), "gpt-x".clone()], "/ws".clone(), "sess-1".clone())
+    assert plain.len() == 9
+    assert plain[0] == "/bin/plasma"
+    assert plain[1] == "--endpoint"
+    assert plain[2] == "openai"
+    assert plain[3] == "--model"
+    assert plain[4] == "gpt-x"
+    assert plain[5] == "--cwd"
+    assert plain[6] == "/ws"
+    assert plain[7] == "--resume"
+    assert plain[8] == "sess-1"
+    // an existing --resume and --cwd (both --flag value) are dropped, the other flags stay
+    let replaced = tui_restart_argv("C:/pa/plasma.exe".clone(), ["--resume".clone(), "old".clone(), "--cwd".clone(), "C:/old".clone(), "--thinking".clone(), "high".clone()], "C:/new".clone(), "sess-2".clone())
+    assert replaced.len() == 7
+    assert replaced[1] == "--thinking"
+    assert replaced[2] == "high"
+    assert replaced[3] == "--cwd"
+    assert replaced[4] == "C:/new"
+    assert replaced[5] == "--resume"
+    assert replaced[6] == "sess-2"
+    // the --flag=value forms are dropped too; an empty session adds no --resume
+    let eq = tui_restart_argv("/bin/plasma".clone(), ["--resume=old".clone(), "--cwd=/old".clone(), "--model".clone(), "m".clone()], "/ws".clone(), "".clone())
+    assert eq.len() == 5
+    assert eq[1] == "--model"
+    assert eq[3] == "--cwd"
+    assert eq[4] == "/ws"
+    // a dangling --resume without a value is dropped and does not overrun the args
+    let dangling = tui_restart_argv("/bin/plasma".clone(), ["--model".clone(), "m".clone(), "--resume".clone()], "/ws".clone(), "s".clone())
+    assert dangling.len() == 7
+    assert dangling[5] == "--resume"
+    assert dangling[6] == "s"
 }
