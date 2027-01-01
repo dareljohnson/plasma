@@ -19,6 +19,9 @@ pub enum TuiStep {
     SetModel { value: str }
     /// Configuration view: set the API key. `save` stores it in the global profile (#180).
     SetKey { value: str, save: bool = false }
+    /// Configuration view: set the API endpoint URL of the current endpoint (#188). An empty
+    /// value, or the endpoint's default, clears the saved override.
+    SetBaseUrl { value: str }
     /// Configuration view: cycle the thinking mode (off -> low -> medium -> high -> off).
     CycleThinking
     /// Picker dialog: apply the chosen value for `kind` (1 Endpoint, 2 Thinking, 3 Agent mode).
@@ -228,6 +231,8 @@ pub struct TuiState {
     pub info_lines: Vec<str>
     pub info_scroll: u64
     pub endpoint: str
+    /// API endpoint (base URL) of the current endpoint, shown in the configuration view (#188).
+    pub base_url: str
     pub model: str
     pub mode: str
     pub status: str
@@ -347,6 +352,7 @@ pub fn tui_state_new() -> TuiState {
         info_lines: [],
         info_scroll: 0,
         endpoint: "",
+        base_url: "",
         model: "",
         mode: "",
         status: "ready".clone(),
@@ -2045,7 +2051,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             for line in tui_settings_lines(s) {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
             }
-            v.text("Changes apply immediately; Model and Endpoint are saved (.plasma/config.toml), the API key you enter here is saved to the global profile (config.toml); /key stays session-only.".clone(), .{ foreground: th.quiet.foreground })
+            v.text("Changes apply immediately; Model and Endpoint are saved (.plasma/config.toml), the API key and API endpoint you enter here are saved to the global profile (config.toml); /key stays session-only.".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal != 0 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
@@ -2755,8 +2761,8 @@ pub fn tui_apply_paste(mut s: TuiState, raw: str) {
     tui_refresh_suggest(mut s)
 }
 
-/// Insert pasted text into the focused modal edit field (#181): the /config model or API key
-/// edit line (settings_buf), the /key dialog (key_buf) or the models view edit line
+/// Insert pasted text into the focused modal edit field (#181): the /config model, API key or
+/// API endpoint edit line (settings_buf), the /key dialog (key_buf) or the models view edit line
 /// (models_buf). Other modals ignore the paste. The text is sanitized as one line and trimmed
 /// (a copied key often carries a trailing newline).
 pub fn tui_modal_paste(mut s: TuiState, raw: str) {
@@ -2827,6 +2833,7 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .CycleEndpoint => return .Some(.CycleEndpoint),
             .SetModel { value } => return .Some(.SetModel { value }),
             .SetKey { value, save } => return .Some(.SetKey { value, save }),
+            .SetBaseUrl { value } => return .Some(.SetBaseUrl { value }),
             .CycleThinking => return .Some(.CycleThinking),
             .PickValue { kind, value } => return .Some(.PickValue { kind, value }),
             .PasteClipboard => return .Some(.PasteClipboard),
@@ -3032,9 +3039,10 @@ pub fn tui_next_endpoint(current: str) -> str {
     "openai".clone()
 }
 
-/// Number of rows in the configuration view: Endpoint, Model, API key, Agent mode, Close.
+/// Number of rows in the configuration view: Endpoint, API endpoint, Model, API key, Agent mode,
+/// Thinking, Close.
 pub fn tui_settings_rows() -> u64 {
-    6
+    7
 }
 
 priv fn tui_settings_row(selected: u64, row: u64, label: str, value: str) -> str {
@@ -3051,8 +3059,10 @@ priv fn tui_settings_row(selected: u64, row: u64, label: str, value: str) -> str
 pub fn tui_settings_lines(s: TuiState) -> Vec<str> {
     let out: Vec<str> = []
     out.push(tui_settings_row(s.settings_index, 0, "Endpoint", s.endpoint.clone()))
+    let url_text: str = if s.base_url.len() > 0 { s.base_url.clone() } else { "(not set)".clone() }
+    out.push(tui_settings_row(s.settings_index, 1, "API endpoint", url_text))
     let model_text: str = if s.model.len() > 0 { s.model.clone() } else { "(not set)".clone() }
-    out.push(tui_settings_row(s.settings_index, 1, "Model", model_text))
+    out.push(tui_settings_row(s.settings_index, 2, "Model", model_text))
     let key_text: str = if s.key_saved {
         "set (saved)".clone()
     } else if s.session_key.len() > 0 {
@@ -3062,10 +3072,10 @@ pub fn tui_settings_lines(s: TuiState) -> Vec<str> {
     } else {
         "not set".clone()
     }
-    out.push(tui_settings_row(s.settings_index, 2, "API key", key_text))
-    out.push(tui_settings_row(s.settings_index, 3, "Agent mode", s.mode.clone()))
-    out.push(tui_settings_row(s.settings_index, 4, "Thinking", s.thinking.clone()))
-    out.push(tui_settings_row(s.settings_index, 5, "Close", "".clone()))
+    out.push(tui_settings_row(s.settings_index, 3, "API key", key_text))
+    out.push(tui_settings_row(s.settings_index, 4, "Agent mode", s.mode.clone()))
+    out.push(tui_settings_row(s.settings_index, 5, "Thinking", s.thinking.clone()))
+    out.push(tui_settings_row(s.settings_index, 6, "Close", "".clone()))
     out.push("".clone())
     if s.settings_edit == 1 {
         let e: str = "model> "
@@ -3079,6 +3089,12 @@ pub fn tui_settings_lines(s: TuiState) -> Vec<str> {
         e.push("_")
         out.push(e)
         out.push("Enter apply (session only) | Esc cancel".clone())
+    } else if s.settings_edit == 3 {
+        let e: str = "api endpoint> "
+        e.push(s.settings_buf.clone())
+        e.push("_")
+        out.push(e)
+        out.push("Enter apply (saved in the profile) | empty resets to the default | Esc cancel".clone())
     } else {
         out.push("Up/Down select | Enter change | Esc close".clone())
     }
@@ -3093,6 +3109,10 @@ pub fn tui_settings_key(mut s: TuiState, code: u32) -> TuiStep {
             let which = s.settings_edit
             s.settings_edit = 0
             s.settings_buf = "".clone()
+            if which == 3 {
+                // an empty value resets the API endpoint to the endpoint's default (#188)
+                return .SetBaseUrl { value }
+            }
             if value.len() == 0 {
                 return .Idle
             }
@@ -3148,19 +3168,24 @@ pub fn tui_settings_key(mut s: TuiState, code: u32) -> TuiStep {
             return .CycleEndpoint
         }
         if s.settings_index == 1 {
-            s.settings_edit = 1
+            s.settings_edit = 3
             s.settings_buf = "".clone()
             return .Idle
         }
         if s.settings_index == 2 {
-            s.settings_edit = 2
+            s.settings_edit = 1
             s.settings_buf = "".clone()
             return .Idle
         }
         if s.settings_index == 3 {
-            return .CycleMode
+            s.settings_edit = 2
+            s.settings_buf = "".clone()
+            return .Idle
         }
         if s.settings_index == 4 {
+            return .CycleMode
+        }
+        if s.settings_index == 5 {
             return .CycleThinking
         }
         s.modal = 0
@@ -4045,6 +4070,7 @@ priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
                 }
             }
             s.endpoint = ns.endpoint_name.clone()
+            s.base_url = ns.base_url.clone()
             s.model = rt.model.clone()
             s.key_set = rt.settings.api_key.is_some()
             s.key_saved = config_global_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone()).is_some()
@@ -4609,6 +4635,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
     let wake = terminal.WakeChannel.open()
     let state = tui_state_new()
     state.endpoint = rt.settings.endpoint_name.clone()
+    state.base_url = rt.settings.base_url.clone()
     state.model = rt.model.clone()
     state.mode = tui_mode_label(rt.settings.permission_mode)
     state.key_set = rt.settings.api_key.is_some()
@@ -4689,6 +4716,50 @@ pub fn tui_run(mut rt: Runtime) -> u8
                     }
                     if u.state.modal == 4 {
                         tui_models_fetch(mut u.state, rt.settings.clone())
+                    }
+                } })
+            },
+            .Some(.SetBaseUrl { value }) => {
+                // /config API endpoint row (#188): the URL the current endpoint talks to (kindi,
+                // ollama, openrouter, ...). A value equal to the endpoint's own URL, or an empty
+                // value, clears the saved override; any other URL is saved in the global profile
+                // so it survives endpoint switches and restarts.
+                let url_env = std.sys.Env.snapshot()
+                let url_project = config_read_project(rt.settings.cwd.clone())
+                let url_global = config_read_global(url_env)
+                let url_ep = rt.settings.endpoint_name.clone()
+                let default_url = config_endpoint_default_url(url_ep.clone(), url_project, url_global)
+                let new_url: str = if value.len() == 0 { default_url.clone() } else { value.clone() }
+                let valid: bool = new_url.len() > 0 && (new_url.starts_with("http://") || new_url.starts_with("https://"))
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    if !valid {
+                        u.state.lines.push("API endpoint must start with http:// or https:// (e.g. http://127.0.0.1:11434/v1)".clone())
+                    } else if new_url == default_url {
+                        // back to the endpoint's own URL: drop the saved override
+                        let _ = config_global_remove_endpoint_url(rt.settings.global_dir.clone(), url_ep.clone())
+                        rt.settings.base_url = new_url.clone()
+                        u.state.base_url = new_url.clone()
+                        let l: str = "API endpoint for "
+                        l.push(url_ep.clone())
+                        l.push(" reset to the default (")
+                        l.push(new_url.clone())
+                        l.push(")")
+                        u.state.lines.push(l)
+                    } else {
+                        let ok = config_global_set_endpoint_url(rt.settings.global_dir.clone(), url_ep.clone(), new_url.clone())
+                        rt.settings.base_url = new_url.clone()
+                        u.state.base_url = new_url.clone()
+                        if ok {
+                            let l: str = "API endpoint for "
+                            l.push(url_ep.clone())
+                            l.push(" saved in the profile (")
+                            l.push(join_path(rt.settings.global_dir.clone(), "config.toml".clone()))
+                            l.push("): ")
+                            l.push(new_url.clone())
+                            u.state.lines.push(l)
+                        } else {
+                            u.state.lines.push("API endpoint set for this session only: the profile could not be written".clone())
+                        }
                     }
                 } })
             },

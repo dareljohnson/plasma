@@ -279,3 +279,39 @@ test "a saved profile API key is used when the environment has none (#180)" {
         .Err(_) => assert false,
     }
 }
+
+test "a saved profile endpoint URL overrides the kindi, ollama and openrouter defaults (#188)" {
+    let global = "[endpoint_urls]\nkindi = \"http://127.0.0.1:9000/v1\"\nollama = \"http://10.0.0.5:11434/v1\"\nopenrouter = \"https://openrouter.example/api/v1\"\n"
+    // kindi: the saved URL replaces the built-in default; no key is needed
+    let k = config_resolve(CliOptions { endpoint: .Some("kindi"), model: .Some("m1"), ..no_cli() }, test_env([])?, .None, .Some(global.clone()), "C:/ws")?
+    assert k.endpoint_name == "kindi"
+    assert k.base_url == "http://127.0.0.1:9000/v1"
+    // ollama: the saved URL replaces the built-in default
+    let o = config_resolve(CliOptions { endpoint: .Some("ollama"), model: .Some("m1"), ..no_cli() }, test_env([])?, .None, .Some(global.clone()), "C:/ws")?
+    assert o.base_url == "http://10.0.0.5:11434/v1"
+    // openrouter: the saved URL replaces the built-in default and its key comes from the profile
+    let global2 = "[endpoint_urls]\nopenrouter = \"https://openrouter.example/api/v1\"\n[api_keys]\nopenrouter = \"sk-or-saved-1234\"\n"
+    let r = config_resolve(CliOptions { endpoint: .Some("openrouter"), model: .Some("m1"), ..no_cli() }, test_env([])?, .None, .Some(global2.clone()), "C:/ws")?
+    assert r.base_url == "https://openrouter.example/api/v1"
+    assert r.api_key == .Some("sk-or-saved-1234".clone())
+    // without a saved URL the built-in default stays (openrouter)
+    let d = config_resolve(CliOptions { endpoint: .Some("openrouter"), model: .Some("m1"), ..no_cli() }, test_env([("OPENROUTER_API_KEY", "sk-or-env-1234")])?, .None, .None, "C:/ws")?
+    assert d.base_url == "https://openrouter.ai/api/v1"
+    // explicit flags and launcher env still win over the saved URL
+    let f = config_resolve(CliOptions { endpoint: .Some("kindi"), model: .Some("m1"), base_url: .Some("http://flag:1/v1"), ..no_cli() }, test_env([])?, .None, .Some(global.clone()), "C:/ws")?
+    assert f.base_url == "http://flag:1/v1"
+    let e2 = config_resolve(CliOptions { endpoint: .Some("ollama"), model: .Some("m1"), ..no_cli() }, test_env([("OLLAMA_HOST", "127.0.0.1:12345")])?, .None, .Some(global.clone()), "C:/ws")?
+    assert e2.base_url == "http://127.0.0.1:12345/v1"
+    // switching endpoint uses the saved URL for the new endpoint
+    let env_sw = test_env([])?
+    let switched: Result<Settings, ConfigError> = try { config_switch_endpoint(k.clone(), "ollama".clone(), .None, .Some(global.clone()), env_sw)? }
+    match move switched {
+        .Ok(sw) => assert sw.base_url == "http://10.0.0.5:11434/v1",
+        .Err(_) => assert false,
+    }
+    // config_endpoint_default_url ignores the saved override and returns the endpoint's own URL
+    assert config_endpoint_default_url("kindi".clone(), .None, .Some(global.clone())) == "http://127.0.0.1:8093/v1"
+    assert config_endpoint_default_url("ollama".clone(), .None, .Some(global.clone())) == "http://127.0.0.1:11434/v1"
+    assert config_endpoint_default_url("openrouter".clone(), .None, .Some(global.clone())) == "https://openrouter.ai/api/v1"
+    assert config_endpoint_default_url("nope".clone(), .None, .None) == ""
+}
