@@ -13,6 +13,7 @@ test "cli parses every documented flag" {
         "--output-format", "json",
         "--max-turns", "5",
         "--user",
+        "--skill", "frontend-design",
     ])?
     assert c.print == .Some("hello world")
     assert c.endpoint == .Some("kindi")
@@ -25,6 +26,7 @@ test "cli parses every documented flag" {
     assert c.output_format == .Some("json")
     assert c.max_turns == .Some(5)
     assert c.user
+    assert c.skill == .Some("frontend-design")
 }
 
 test "cli parses the endpoints subcommand" {
@@ -68,6 +70,7 @@ test "help lists the documented flags" {
                 assert out.contains("--output-format")
                 assert out.contains("--max-turns")
                 assert out.contains("--user")
+                assert out.contains("--skill")
                 assert out.contains("--version")
                 assert out.contains("alpha software: use with caution")
             },

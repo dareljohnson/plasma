@@ -230,7 +230,7 @@ test "skills install from a repository archive: every skill, subdir filter, forc
         let extracted = join_path(root.clone(), "extracted")
         assert skills_extract_archive(archive.clone(), extracted.clone())
         // all three SKILL.md skills install into the project root
-        let res = skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), false)
+        let res = skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), false, "".clone())
         match res {
             .Ok(names) => {
                 assert names.len() == 3
@@ -243,12 +243,12 @@ test "skills install from a repository archive: every skill, subdir filter, forc
         let installed_md = join_path(join_path(join_path(skills_project_root(ws.clone()), "alpha".clone()), "references".clone()), "notes.md".clone())
         assert (fs_read_text_opt(installed_md) ?? "").contains("notes")
         // without force an existing skill is refused
-        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), false) {
+        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), false, "".clone()) {
             .Ok(_) => assert false,
             .Err(e) => assert e.contains("already exists"),
         }
         // the subdir filter installs only the skills under that path, into the user root
-        let res2 = skills_install_extracted(extracted.clone(), "skills/beta".clone(), skills_user_root(home.clone()), false)
+        let res2 = skills_install_extracted(extracted.clone(), "skills/beta".clone(), skills_user_root(home.clone()), false, "".clone())
         match res2 {
             .Ok(names2) => {
                 assert names2.len() == 1
@@ -261,15 +261,43 @@ test "skills install from a repository archive: every skill, subdir filter, forc
         let home_alpha = join_path(join_path(skills_user_root(home.clone()), "alpha".clone()), "SKILL.md".clone())
         assert fs_read_text_opt(home_alpha) is .None
         // a subdir with no skills says so
-        match skills_install_extracted(extracted.clone(), "nope".clone(), skills_project_root(ws.clone()), true) {
+        match skills_install_extracted(extracted.clone(), "nope".clone(), skills_project_root(ws.clone()), true, "".clone()) {
             .Ok(_) => assert false,
             .Err(e) => assert e.contains("no skills (SKILL.md) found under 'nope'"),
         }
         // force replaces the existing copies
-        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), true) {
+        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), true, "".clone()) {
             .Ok(names3) => assert names3.len() == 3,
             .Err(_) => assert false,
         }
+        // --skill NAME installs only that skill: here by its directory name
+        let ws2 = join_path(root.clone(), "ws2")
+        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws2.clone()), false, "beta".clone()) {
+            .Ok(names4) => {
+                assert names4.len() == 1
+                assert names4[0] == "beta"
+            },
+            .Err(_) => assert false,
+        }
+        let alpha2 = join_path(join_path(skills_project_root(ws2.clone()), "alpha".clone()), "SKILL.md".clone())
+        assert fs_read_text_opt(alpha2) is .None
+        // an unknown skill name is an error that names it
+        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws2.clone()), true, "nope".clone()) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("no skill named 'nope'"),
+        }
+        // the frontmatter name counts too when it differs from the directory name
+        sk_write(join_path(extracted.clone(), "repo-main".clone()), "skills/gamma-dir/SKILL.md", sk_md("gamma".clone(), "Gamma skill".clone(), "Body G".clone()))
+        let ws3 = join_path(root.clone(), "ws3")
+        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws3.clone()), false, "gamma".clone()) {
+            .Ok(names5) => {
+                assert names5.len() == 1
+                assert names5[0] == "gamma"
+            },
+            .Err(_) => assert false,
+        }
+        let gamma_md = join_path(join_path(skills_project_root(ws3.clone()), "gamma".clone()), "SKILL.md".clone())
+        assert (fs_read_text_opt(gamma_md) ?? "").contains("Gamma skill")
         // the unified source: a local directory with user_scope goes to the user root
         let localsrc = join_path(root.clone(), "localskill")
         sk_write(localsrc.clone(), "SKILL.md", sk_md("local-one".clone(), "Local skill".clone(), "Body L".clone()))

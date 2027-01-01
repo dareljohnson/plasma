@@ -160,19 +160,24 @@ In the TUI: `/model`, `/mode`, `/think` and `/max-turns` edit and persist these 
 
   ```
   /skills install anthropics/skills:skills/pdf        one skill from a GitHub repository
+  /skills install anthropics/skills --skill frontend-design   one skill selected by name
   /skills install anthropics/skills                   every skill (SKILL.md) in the repository
   /skills install owner/repo@v1.2:skills/pdf          a branch, tag or commit (@ref)
   /skills install https://github.com/owner/repo/tree/main/skills/pdf   github.com URL form
   /skills install ./my-skill                           a local skill directory
   /skills install blood                                the official Blood skill
   plasma skills install anthropics/skills:skills/pdf --user    the same from the CLI
+  plasma skills install https://github.com/anthropics/skills --skill frontend-design
   ```
+
+  `add` is accepted for `install` (`/skills add <source> --skill <name>`), like `npx skills add`.
 
   | Source | Meaning |
   |---|---|
   | `owner/repo` | GitHub repository's default branch; every directory holding a `SKILL.md` is installed |
   | `owner/repo@ref` | a branch, tag or commit (default `HEAD`) |
   | `owner/repo:subdir` (or `owner/repo/subdir`) | only the skills under that repository directory |
+  | `--skill <name>` | only the skill whose directory or frontmatter `name` is `<name>` |
   | `https://github.com/owner/repo[/tree/<ref>[/<subdir>]]` | the URL form of the same |
   | a local directory | a single skill directory with a valid `SKILL.md` |
   | `blood` | the official Blood skill from `anomalyco/blood` (git clone) |
@@ -253,8 +258,8 @@ run.
 | `--permission-mode <MODE>` | `ask`, `accept-edits`, `yolo` or `plan` |
 | `--resume <ID>` | resume a session by id or `latest` |
 | `--max-turns <N>`, `--thinking <LEVEL>` | turn budget and thinking level |
-| `--check`, `--force`, `--user` | with `update`: report only; with `skills install`: overwrite an existing skill / install into `~/.claude/skills` |
+| `--check`, `--force`, `--user`, `--skill <NAME>` | with `update`: report only; with `skills install`: overwrite an existing skill / install into `~/.claude/skills` / install only the skill named `NAME` |
 
 Subcommands: `plasma endpoints`, `plasma update [--check]`, `plasma skills list`,
-`plasma skills install <dir | owner/repo[@ref][:subdir] | github.com URL | blood> [--force] [--user]`,
+`plasma skills install <dir | owner/repo[@ref][:subdir] | github.com URL | blood> [--skill <name>] [--force] [--user]` (`add` is accepted for `install`),
 `plasma mcp list`.

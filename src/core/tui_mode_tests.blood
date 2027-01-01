@@ -2991,6 +2991,7 @@ test "tui /skills install installs a local skill directory and reports usage err
         tui_command(mut state, mut rt, "/skills install".clone())
         tui_command(mut state, mut rt, "/skills install --bogus x".clone())
         tui_command(mut state, mut rt, "/skills install --scope nowhere x".clone())
+        tui_command(mut state, mut rt, "/skills install --skill".clone())
         let errs: str = ""
         for l in state.lines {
             errs.push(l.clone())

@@ -544,11 +544,31 @@ priv fn skills_extract_archive(archive: str, dest_dir: str) -> bool needs { std.
     }
 }
 
+/// True when the SKILL.md at `rel` (under `extracted`) belongs to the skill called `only`:
+/// its directory name or the frontmatter `name` is `only` (`--skill NAME`).
+priv fn skills_name_matches(extracted: str, rel: str, only: str) -> bool needs { std.sys.Fs } {
+    // drop the `<repo>-<ref>/` archive wrapper so a root SKILL.md has no directory name
+    let slash = rel.find("/") ?? rel.len()
+    let inside: str = if slash >= rel.len() { rel.clone() } else { rel[slash + 1..rel.len()].clone() }
+    let parts = inside.split("/")
+    if parts.len() >= 2 && parts[parts.len() - 2] == only {
+        return true
+    }
+    let text = fs_read_text_opt(join_path(extracted.clone(), rel.clone())) ?? ""
+    if text.len() == 0 {
+        return false
+    }
+    let parsed = skills_parse(text)
+    let .Some(info) = parsed else { return false }
+    info.name == only
+}
+
 /// Install every skill under `extracted` — each directory holding a valid SKILL.md — into
 /// `<dest_root>/<name>/` (#203). The archive's first directory level (`<repo>-<ref>`) is
 /// skipped; when `subdir` is non-empty only skills at or under that repository path count.
+/// When `only` is non-empty only the skill with that name (directory or frontmatter) counts.
 /// Returns the installed skill names.
-priv fn skills_install_extracted(extracted: str, subdir: str, dest_root: str, force: bool) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+priv fn skills_install_extracted(extracted: str, subdir: str, dest_root: str, force: bool, only: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let rels: Vec<str> = []
     let opts = walk.Options { roots: [std.path.OsPath.from_str(extracted.clone())], hidden: true, no_ignore: true }
     let w = walk.Walk.new(move opts)
@@ -586,6 +606,9 @@ priv fn skills_install_extracted(extracted: str, subdir: str, dest_root: str, fo
                 continue
             }
         }
+        if only.len() > 0 && !skills_name_matches(extracted, rel, only) {
+            continue
+        }
         let full = join_path(extracted, rel)
         let src_abs = path_parent(full)
         match skills_copy_skill(src_abs, dest_root, force) {
@@ -602,6 +625,9 @@ priv fn skills_install_extracted(extracted: str, subdir: str, dest_root: str, fo
         if first_err.len() > 0 {
             return .Err(first_err)
         }
+        if only.len() > 0 {
+            return .Err("no skill named '$only' in the repository")
+        }
         if subdir.len() > 0 {
             return .Err("no skills (SKILL.md) found under '$subdir' in the repository")
         }
@@ -612,8 +638,9 @@ priv fn skills_install_extracted(extracted: str, subdir: str, dest_root: str, fo
 
 /// Install skills from a GitHub repository (#203): download the repository archive for the
 /// `@ref` (default `HEAD`), extract it with tar, and install every skill found (within `subdir`
-/// when given) into `<dest_root>/<name>/`. Returns a one-line summary.
-pub fn skills_install_repo(dest_root: str, src: RepoSource, force: bool) -> Result<str, str>
+/// when given, or only the skill named `only`) into `<dest_root>/<name>/`. Returns a one-line
+/// summary.
+pub fn skills_install_repo(dest_root: str, src: RepoSource, force: bool, only: str) -> Result<str, str>
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let label: str = "sk-repo"
     let tmp_dir = skills_temp_dir(label)
@@ -631,7 +658,7 @@ pub fn skills_install_repo(dest_root: str, src: RepoSource, force: bool) -> Resu
     } else if !skills_extract_archive(archive.clone(), join_path(tmp_dir.clone(), "src".clone())) {
         .Err("could not extract the repository archive (tar is required)".clone())
     } else {
-        match skills_install_extracted(join_path(tmp_dir.clone(), "src".clone()), src.subdir.clone(), dest_root.clone(), force) {
+        match skills_install_extracted(join_path(tmp_dir.clone(), "src".clone()), src.subdir.clone(), dest_root.clone(), force, only.clone()) {
             .Ok(names) => {
                 let out: str = "installed "
                 std.text.push_u64(mut out, names.len())
@@ -660,12 +687,14 @@ pub fn skills_install_repo(dest_root: str, src: RepoSource, force: bool) -> Resu
 }
 
 /// Options of a skill install (#203).
-@derive(Copy)
 pub struct SkillInstallOptions {
     /// Install into the user-level `~/.claude/skills` instead of the workspace's `.claude/skills`.
     pub user_scope: bool = false
     /// Replace an existing skill with the same name instead of refusing.
     pub force: bool = false
+    /// Install only the skill with this name (its directory or frontmatter `name`); every
+    /// skill of the repository is installed when empty.
+    pub skill: str = ""
 }
 
 /// Install a skill from any supported source (#203): `blood` (the official Blood skill), a local
@@ -690,7 +719,7 @@ pub fn skills_install_source(workspace: str, home: str, src: str, opts: SkillIns
         .Err(_) => (),
     }
     match skills_repo_parse(s.clone()) {
-        .Some(repo) => skills_install_repo(dest_root, repo, opts.force),
+        .Some(repo) => skills_install_repo(dest_root, repo, opts.force, opts.skill.clone()),
         .None => .Err("skill source not found: '$s' (use a local directory, owner/repo, a github.com URL or blood)"),
     }
 }
