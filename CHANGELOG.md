@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.40] - 2027-01-01
+
+### Fixed
+
+- type and queue prompts while a turn runs; copy-mode selection and two-press Ctrl+C quit (#195, #196) (#197)
+
 ## [v0.2.39] - 2027-01-01
 
 ### Changed
