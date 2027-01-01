@@ -13,6 +13,13 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.35] - 2027-01-01
+
+### Fixed
+
+- Ctrl+C copies the selected transcript text instead of quitting (#172)
+- keep the session API key across endpoint switches — fixes HTTP 401 x-api-key header is required (#170)
+
 ## [v0.2.34] - 2027-01-01
 
 ### Added

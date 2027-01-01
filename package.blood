@@ -1,6 +1,6 @@
 Package {
     name: "plasma"
-    version: "0.2.34"
+    version: "0.2.35"
     entry: "plasma.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
