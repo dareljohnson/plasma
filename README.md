@@ -55,6 +55,16 @@ copies it; with no selection a second `Ctrl+C` quits, and `/copy-mode` selects l
 keyboard), and `Ctrl+V` pastes text or a clipboard image. You can keep typing while a turn is
 running — `Enter` queues the message and it is sent when the turn ends.
 
+### Copy and paste
+
+| Action | How |
+|---|---|
+| Copy a transcript area | drag over the text — the selection is highlighted and copied to the OS clipboard when you release the button; `Ctrl+C` copies the highlighted selection again, `Esc` or a click clears it |
+| Copy lines from the keyboard | `/copy-mode` — `Up`/`Down` extend or shrink the selection a line (`PageUp`/`PageDown` ten lines), `Enter` copies, `Esc` or `Ctrl+C` cancels |
+| Copy everything | `/copy` copies the whole transcript; `/copy-image [n]` copies an attached image back to the clipboard |
+| Paste | `Ctrl+V` (or the terminal's own paste) inserts clipboard text into the prompt or the focused `/config`, `/key` or `/model` edit field, and attaches a clipboard image to the next prompt; `/paste-image` does the image part explicitly |
+| Leave with Ctrl+C | with no selection the first `Ctrl+C` only asks to press again — two `Ctrl+C` in a row quit; `/quit` always works |
+
 Everything — slash commands, dialogs, keys and what is saved where — is documented in
 [docs/tui.md](docs/tui.md).
 
