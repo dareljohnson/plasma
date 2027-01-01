@@ -5220,7 +5220,44 @@ priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, st
 }
 
 /// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
+/// Single-instance entry point of the interactive TUI (#221): one interactive Plasma per user.
+/// The TUI holds an exclusive, non-blocking advisory lock on `<global dir>/plasma.lock` for as
+/// long as it runs, so a second launch (e.g. double-clicking the Start icon while the first
+/// window is still opening) exits at once instead of opening a second Plasma terminal. The OS
+/// drops the lock when the process ends, so a crash never leaves a stale lock behind.
 pub fn tui_run(mut rt: Runtime) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
+             terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let lock_dir = rt.settings.global_dir.clone()
+    if lock_dir.len() == 0 {
+        return tui_run_locked(mut rt)
+    }
+    let ready: bool = match try { std.sys.Fs.make_dir_all(lock_dir.clone())? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !ready {
+        return tui_run_locked(mut rt)
+    }
+    let lock_path = join_path(lock_dir, "plasma.lock".clone())
+    let res: Result<u8, std.sys.IoError> = try {
+        std.sys.Fs.with_lock(lock_path.clone(), .ExclusiveNonBlocking, { => tui_run_locked(mut rt) })?
+    }
+    match move res {
+        .Ok(code) => code,
+        .Err(e) => {
+            if e.kind is .WouldBlock {
+                std.sys.Stdio.eprintln("plasma: another Plasma window is already open — close it first (or use `plasma -p` for a one-shot run)")
+                0
+            } else {
+                std.sys.Stdio.eprintln("plasma: could not open the single-instance lock $lock_path: $e")
+                1
+            }
+        },
+    }
+}
+
+priv fn tui_run_locked(mut rt: Runtime) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let config = tui.RunConfig { title: "Plasma" }

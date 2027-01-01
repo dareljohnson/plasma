@@ -3071,3 +3071,33 @@ test "transcript puts one blank line of space between chat turns (#206)" {
     assert hist[4] == "● Read"
     assert hist[5] == "ok read_file · ok"
 }
+
+priv fn tui_lock_try(path: str) -> u8 needs { std.sys.Fs } {
+    let r: Result<u8, std.sys.IoError> = try { std.sys.Fs.with_lock(path.clone(), .ExclusiveNonBlocking, { => 1u8 })? }
+    match move r {
+        .Ok(_) => 4u8,
+        .Err(e) => if e.kind is .WouldBlock { 2u8 } else { 3u8 },
+    }
+}
+
+test "the TUI instance lock refuses a second holder until the first lets go (#221)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_lock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let lock = join_path(ws, "plasma.lock".clone())
+        // free: taken and released again
+        assert tui_lock_try(lock.clone()) == 4
+        // held: a second non-blocking attempt reports WouldBlock while the holder runs
+        let outer: Result<u8, std.sys.IoError> = try { std.sys.Fs.with_lock(lock.clone(), .ExclusiveNonBlocking, { => tui_lock_try(lock.clone()) })? }
+        match move outer {
+            .Ok(v) => assert v == 2,
+            .Err(e) => {
+                assert false
+                let _ = e
+            },
+        }
+        // released: free again
+        assert tui_lock_try(lock.clone()) == 4
+    }
+}

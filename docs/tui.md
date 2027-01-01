@@ -6,6 +6,12 @@ startup banner (the Plasma wordmark with “written in Blood”, the alpha notic
 points at `/config`, where endpoint, API endpoint URL, model, API key, agent mode and thinking
 level can all be set from inside the app.
 
+One interactive Plasma runs per user: the TUI holds an exclusive lock on `<global dir>/plasma.lock`
+for as long as it is open, so a second launch (for example double-clicking the Start icon while the
+first window is still opening) prints `plasma: another Plasma window is already open` and exits
+instead of opening a second terminal (#221). The lock is released when the window closes or the
+process ends; `plasma -p` and the other subcommands are not limited.
+
 ## Keys
 
 | Key | Action |
