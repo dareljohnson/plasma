@@ -2091,3 +2091,101 @@ test "runtime --resume restores the saved messages and the recorded token usage 
         assert rt.state.usage.output_tokens == 50
     }
 }
+
+test "tui cd resolves relative, absolute, home and parent paths (#165)" {
+    let flavor = std.path.host_flavor()
+    let ws = if flavor is .Windows { "C:\\work\\proj".clone() } else { "/work/proj".clone() }
+    let home = if flavor is .Windows { "C:\\Users\\me".clone() } else { "/home/me".clone() }
+    let rel = tui_cd_resolve(ws.clone(), home.clone(), "sub".clone())
+    assert rel == std.path.normalize_in(std.path.host_flavor(), std.path.join_in(flavor, ws.clone(), "sub".clone()))
+    let up = tui_cd_resolve(ws.clone(), home.clone(), "..".clone())
+    assert up == std.path.normalize_in(std.path.host_flavor(), std.path.join_in(flavor, ws.clone(), "..".clone()))
+    assert tui_cd_resolve(ws.clone(), home.clone(), "~".clone()) == std.path.normalize_in(std.path.host_flavor(), home.clone())
+    let tilde = tui_cd_resolve(ws.clone(), home.clone(), "~/x".clone())
+    assert tilde == std.path.normalize_in(std.path.host_flavor(), join_path(home.clone(), "x".clone()))
+    let abs = if flavor is .Windows { "C:\\somewhere\\else".clone() } else { "/somewhere/else".clone() }
+    assert tui_cd_resolve(ws.clone(), home.clone(), abs.clone()) == std.path.normalize_in(std.path.host_flavor(), abs.clone())
+}
+
+test "tui /cd changes the workspace, creates a session there and echoes the new cwd (#165)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_cd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.path(t)
+        let ws = join_path(root.clone(), "project".clone())
+        let target = join_path(root.clone(), "other".clone())
+        let _ = try { std.sys.Fs.make_dir_all(ws.clone())? }
+        let _ = try { std.sys.Fs.make_dir_all(target.clone())? }
+        let src = join_path(ws.clone(), "src".clone())
+        let _ = try { std.sys.Fs.make_dir_all(src.clone())? }
+        let root_norm = std.path.normalize_in(std.path.host_flavor(), root.clone())
+        let target_norm = std.path.normalize_in(std.path.host_flavor(), target.clone())
+        let rt = fake_runtime(ws.clone(), .Ask)
+        let state = tui_state_new()
+        // /cd without a path opens the directory navigator: parent first, then subdirectories
+        tui_command(mut state, mut rt, "/cd".clone())
+        assert state.modal == 5
+        assert state.pick_kind == 5
+        assert tui_pick_title(5) == "Change directory"
+        assert state.pick_values.len() == 2
+        assert std.path.normalize_in(std.path.host_flavor(), state.pick_values[0].clone()) == root_norm
+        assert std.path.normalize_in(std.path.host_flavor(), state.pick_values[1].clone()) == std.path.normalize_in(std.path.host_flavor(), src.clone())
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert state.modal == 0
+        // /cd <absolute path> switches workspace, project dir and creates a session there
+        let cmdline: str = "/cd "
+        cmdline.push(target.clone())
+        tui_command(mut state, mut rt, cmdline)
+        assert rt.workspace == target_norm
+        assert rt.settings.cwd == target_norm
+        let proj = join_path(target_norm.clone(), ".plasma".clone())
+        assert rt.settings.project_dir == proj
+        assert tui_is_dir(proj.clone())
+        assert session_list(proj.clone()).len() == 1
+        let text: str = ""
+        for l in state.lines {
+            text.push(l.clone())
+            text.push("\n")
+        }
+        assert text.contains("cwd: ")
+        assert text.contains(target_norm.clone())
+        // relative path: ".." goes back up to the root
+        tui_command(mut state, mut rt, "/cd ..".clone())
+        assert rt.workspace == root_norm
+        // a path that is not a directory opens the dialog of similar directories around it
+        let missing_cmd: str = "/cd "
+        missing_cmd.push(join_path(root.clone(), "nope".clone()))
+        tui_command(mut state, mut rt, missing_cmd)
+        assert state.modal == 5
+        assert state.pick_kind == 5
+        // the ancestor (root) plus its subdirectories (other, project)
+        assert state.pick_values.len() == 3
+        assert std.path.normalize_in(std.path.host_flavor(), state.pick_values[0].clone()) == root_norm
+        // choosing a directory in the picker changes into it and refreshes the picker on it
+        let other_idx: u64 = 0
+        let pick_n: u64 = state.pick_values.len()
+        let found_other: bool = false
+        for i in 0..pick_n {
+            if state.pick_values[i].ends_with("other".clone()) {
+                other_idx = i
+                found_other = true
+            }
+        }
+        assert found_other
+        state.pick_index = other_idx
+        let step = tui_pick_key(mut state, terminal.KEY_ENTER)
+        match step {
+            .PickValue { kind, value } => {
+                assert kind == 5
+                tui_cd_pick(mut state, mut rt, value.clone())
+            },
+            _ => assert false,
+        }
+        assert rt.workspace == target_norm
+        assert state.modal == 5
+        assert state.pick_kind == 5
+        // "other" has no subdirectories: the picker shows just its parent (root)
+        assert state.pick_values.len() == 1
+        assert std.path.normalize_in(std.path.host_flavor(), state.pick_values[0].clone()) == root_norm
+    }
+}

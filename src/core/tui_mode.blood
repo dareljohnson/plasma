@@ -94,6 +94,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript and start a new session".clone() },
         TuiCommand { name: "/sessions".clone(), args: "".clone(), desc: "list saved sessions".clone() },
         TuiCommand { name: "/resume".clone(), args: "[id|latest]".clone(), desc: "resume a saved session (pick one from a list without an argument)".clone() },
+        TuiCommand { name: "/cd".clone(), args: "[path]".clone(), desc: "change the workspace directory (a dialog of similar directories opens without a path or when it is not found)".clone() },
         TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
         TuiCommand { name: "/quit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
         TuiCommand { name: "/exit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
@@ -3199,7 +3200,7 @@ pub fn tui_models_key(mut s: TuiState, code: u32) -> TuiStep {
 }
 
 /// Title of the picker dialog (modal 5) for `kind`: 1 Endpoint, 2 Thinking, 3 Agent mode,
-/// 4 Sessions.
+/// 4 Sessions, 5 Change directory.
 pub fn tui_pick_title(kind: u8) -> str {
     if kind == 1 {
         "Endpoint".clone()
@@ -3207,9 +3208,213 @@ pub fn tui_pick_title(kind: u8) -> str {
         "Thinking".clone()
     } else if kind == 4 {
         "Sessions".clone()
+    } else if kind == 5 {
+        "Change directory".clone()
     } else {
         "Agent mode".clone()
     }
+}
+
+/// Home directory from the environment (`USERPROFILE`, else `HOME`) for `~` paths (#165).
+priv fn tui_home_dir() -> str needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    match env.get("USERPROFILE") {
+        .Some(v) => v.clone(),
+        .None => match env.get("HOME") {
+            .Some(v) => v.clone(),
+            .None => ".".clone(),
+        },
+    }
+}
+
+/// Resolve a `/cd` argument to a normalised absolute path (#165): `~` / `~/…` expand to `home`,
+/// a relative path joins `workspace`, an absolute path is kept, and a Windows root-relative
+/// path (`\development\…`) takes the workspace drive; `.`/`..` and separators are folded.
+pub fn tui_cd_resolve(workspace: str, home: str, arg: str) -> str {
+    let flavor = std.path.host_flavor()
+    let p = arg.trim().clone()
+    if p.len() == 0 {
+        return std.path.normalize_in(flavor, workspace.clone())
+    }
+    if p == "~" {
+        return std.path.normalize_in(flavor, home.clone())
+    }
+    if p.starts_with("~/") || p.starts_with("~\\") {
+        let rest: str = p[2..p.len()].clone()
+        return std.path.normalize_in(flavor, join_path(home.clone(), rest))
+    }
+    if std.path.is_abs_in(flavor, p.clone()) {
+        return std.path.normalize_in(flavor, p)
+    }
+    if flavor is .Windows && (p.starts_with("\\") || p.starts_with("/")) && workspace.len() >= 2 && workspace.byte(1) == 58 {
+        let drive: str = workspace[0..2].clone()
+        drive.push(p.clone())
+        return std.path.normalize_in(flavor, drive)
+    }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, workspace.clone(), p))
+}
+
+/// True when `path` is an existing directory (#165).
+priv fn tui_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.list(path)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Subdirectory paths of `dir`, sorted, hidden entries skipped — the `/cd` picker rows (#165).
+pub fn tui_cd_subdirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = match try { std.sys.Fs.list(dir.clone())? } {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    let flavor = std.path.host_flavor()
+    for e in entries {
+        // hidden entries and dot-directories (.git, .plasma, ...) stay out of the navigator
+        if e.kind is .Dir && !e.hidden && !e.name.starts_with(".") {
+            out.push(std.path.join_in(flavor, dir, e.name.clone()))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Directories suggested for a `/cd` argument that is not a directory itself (#165): the
+/// nearest existing ancestor of the target, then that ancestor's subdirectories, sorted — for
+/// example `/cd \development\Code-Work` suggests `\development`, `\development\dotnet`, ….
+pub fn tui_cd_similar(workspace: str, home: str, arg: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let target = tui_cd_resolve(workspace, home, arg)
+    let flavor = std.path.host_flavor()
+    let base = target.clone()
+    let found = tui_is_dir(base.clone())
+    let depth: u64 = 0
+    while !found && depth < 12 {
+        match std.path.parent_view_in(flavor, base.clone()) {
+            .Some(p) => {
+                let parent: str = p.to_owned()
+                if parent == base {
+                    break
+                }
+                base = parent
+                found = tui_is_dir(base.clone())
+            },
+            .None => break,
+        }
+        depth += 1
+    }
+    if !found {
+        return out
+    }
+    out.push(base.clone())
+    for sub in tui_cd_subdirs(base.clone()) {
+        out.push(sub.clone())
+    }
+    out
+}
+
+/// Open the `/cd` picker (modal 5, kind 5) on `dir` (#165): its parent directory first (to go
+/// up), then its subdirectories, sorted. Enter changes into the highlighted directory and keeps
+/// the picker open on it; Esc closes it.
+pub fn tui_cd_open_picker(mut s: TuiState, dir: str) needs { std.sys.Fs } {
+    let values: Vec<str> = []
+    let flavor = std.path.host_flavor()
+    match std.path.parent_view_in(flavor, dir.clone()) {
+        .Some(parent) => {
+            let p: str = parent.to_owned()
+            if p != dir {
+                values.push(p)
+            }
+        },
+        .None => (),
+    }
+    for sub in tui_cd_subdirs(dir.clone()) {
+        values.push(sub.clone())
+    }
+    if values.len() == 0 {
+        s.lines.push("no directories to show here".clone())
+        return
+    }
+    s.modal = 5
+    s.pick_kind = 5
+    s.pick_values = values
+    s.pick_index = 0
+}
+
+/// Switch the runtime to workspace `dir` (#165): settings, project dir (.plasma), checkpoints
+/// and the system prompt follow the new directory and a fresh session is created there (the
+/// conversation context stays). Echoes `cwd: <dir>`.
+pub fn tui_change_dir(mut s: TuiState, mut rt: Runtime, dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let new_ws = dir.clone()
+    let project_dir = join_path(new_ws.clone(), ".plasma".clone())
+    match try { std.sys.Fs.make_dir_all(project_dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => {
+            let msg: str = "could not create "
+            msg.push(project_dir.clone())
+            s.lines.push(msg)
+            return
+        },
+    }
+    rt.workspace = new_ws.clone()
+    rt.settings.cwd = new_ws.clone()
+    rt.settings.project_dir = project_dir.clone()
+    rt.checkpoints = checkpoint_store(project_dir.clone())
+    rt.system_prompt = context_system_prompt(new_ws.clone())
+    rt.turn_seq = 0
+    let now = std.perf.now_ns()
+    let id = session_new_id(now)
+    session_create(project_dir, SessionHeader {
+        id: id.clone(),
+        cwd: new_ws.clone(),
+        provider: rt.settings.kind.name(),
+        model: rt.model.clone(),
+        now_ns: now,
+    })
+    rt.session_id = id
+    let msg: str = "cwd: "
+    msg.push(new_ws.clone())
+    s.lines.push(msg)
+}
+
+/// `/cd <path>` (#165): change the workspace to the directory `path` names; when it is not a
+/// directory, open the dialog of similar directories around it (the nearest existing ancestor
+/// and its subdirectories) instead.
+pub fn tui_cd_path(mut s: TuiState, mut rt: Runtime, arg: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let home = tui_home_dir()
+    let target = tui_cd_resolve(rt.workspace.clone(), home.clone(), arg.clone())
+    if tui_is_dir(target.clone()) {
+        tui_change_dir(mut s, mut rt, target)
+        return
+    }
+    let similar = tui_cd_similar(rt.workspace.clone(), home.clone(), arg.clone())
+    if similar.len() == 0 {
+        let msg: str = "not a directory: "
+        msg.push(arg.clone())
+        s.lines.push(msg)
+        return
+    }
+    s.modal = 5
+    s.pick_kind = 5
+    s.pick_values = similar.clone()
+    s.pick_index = 0
+}
+
+/// A directory chosen in the `/cd` picker (#165): change into it and keep the picker open on
+/// the new directory so the user can keep navigating; Esc closes it.
+priv fn tui_cd_pick(mut s: TuiState, mut rt: Runtime, dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !tui_is_dir(dir.clone()) {
+        let msg: str = "not a directory: "
+        msg.push(dir.clone())
+        s.lines.push(msg)
+        return
+    }
+    tui_change_dir(mut s, mut rt, dir)
+    tui_cd_open_picker(mut s, rt.workspace.clone())
 }
 
 /// One row of the session list / picker: `<id>  <model>  <title>` (#162).
@@ -3875,6 +4080,18 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         }
         return
     }
+    if cmd == "/cd" {
+        // Change the workspace directory (#165); everything after "/cd " is the path (it may
+        // contain spaces). No path opens the directory navigator on the current workspace.
+        let trimmed = line.trim()
+        let arg: str = if trimmed.len() > 3 { trimmed[3..trimmed.len()].clone().trim().clone() } else { "".clone() }
+        if arg.len() > 0 {
+            tui_cd_path(mut s, mut rt, arg.clone())
+        } else {
+            tui_cd_open_picker(mut s, rt.workspace.clone())
+        }
+        return
+    }
     if cmd == "/model" {
         if parts.len() >= 2 {
             rt.model = parts[1].clone()
@@ -4106,6 +4323,8 @@ pub fn tui_run(mut rt: Runtime) -> u8
                     std.sync.Shared.with_mutex(ui, { mut u => tui_set_thinking(mut u.state, mut rt, value.clone()) })
                 } else if kind == 4 {
                     std.sync.Shared.with_mutex(ui, { mut u => tui_resume_pick(mut u.state, mut rt, value.clone()) })
+                } else if kind == 5 {
+                    std.sync.Shared.with_mutex(ui, { mut u => tui_cd_pick(mut u.state, mut rt, value.clone()) })
                 } else {
                     std.sync.Shared.with_mutex(ui, { mut u => tui_set_mode(mut u.state, mut rt, value.clone()) })
                 }
