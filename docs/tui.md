@@ -253,7 +253,8 @@ indentation exactly as written — tabs expand to the next 4-column tab stop —
 indented line continues on the next row under the same hanging indent, so Blood source stays
 aligned; indented prose, nested list items and indented quotes also keep their leading
 whitespace. Chat turns and tool steps are
-separated by one blank line: a `you> …` turn, an assistant text block, a thinking block, a
+separated by one blank line: a `you> …` turn, an echoed slash command `> /command` (the first
+one of a session included), an assistant text block, a thinking block, a
 `● …` tool heading and the result of a tool that never ran (denied) each start a new block after a
 blank line. The transcript keeps following the tail as new output arrives; scrolling up with the
 wheel, PageUp or the scrollbar stops the follow until you return to the bottom — `End` (or

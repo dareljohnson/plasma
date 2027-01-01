@@ -1805,6 +1805,44 @@ test "an installed update asks before restarting: Enter restarts, Esc keeps work
     assert s3.input.len() == 0
 }
 
+test "a slash command echo gets one blank line of space above it, like a prompt (#268)" {
+    let state = tui_state_new()
+    // startup transcript ends with the loaded summary (a non-blank line)
+    state.lines.push("   Plasma v0.2.56 — an AI coding agent in your terminal".clone())
+    state.lines.push("loaded: 0 instructions · 0 memory rules · 0 skills · 0 MCP servers · 12 tools".clone())
+    tui_echo_command(mut state, "/status".clone())
+    assert state.lines.len() == 4
+    assert state.lines[2] == ""
+    assert state.lines[3] == "> /status"
+    // the next command is separated the same way — exactly one blank line, never two
+    tui_echo_command(mut state, "/help".clone())
+    assert state.lines.len() == 6
+    assert state.lines[4] == ""
+    assert state.lines[5] == "> /help"
+    // a command echoed right after a blank line does not add a second blank
+    state.lines.push("".clone())
+    tui_echo_command(mut state, "/cost".clone())
+    assert state.lines.len() == 8
+    assert state.lines[6] == ""
+    assert state.lines[7] == "> /cost"
+    // plain prompts keep the same rule (tui_echo_user)
+    let s2 = tui_state_new()
+    s2.lines.push("loaded: 0 instructions".clone())
+    tui_echo_user(mut s2, "hello".clone(), 0)
+    assert s2.lines.len() == 3
+    assert s2.lines[1] == ""
+    assert s2.lines[2] == "you> hello"
+    // a draw shows the blank row between the startup line and the first command
+    let app = tui.TestApp.new<TuiMsg>(90, 24)
+    let s3 = tui_state_new()
+    s3.lines.push("loaded: 0 instructions".clone())
+    tui_echo_command(mut s3, "/status".clone())
+    app.draw { mut v => tui_draw(s3.clone(), mut v) }
+    let rows = app.text()
+    assert rows.contains("> /status")
+    assert rows.contains("loaded: 0 instructions")
+}
+
 test "numbered diff reads the edited file: context lines, removed then added, write_file added" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("plasma_diff")?

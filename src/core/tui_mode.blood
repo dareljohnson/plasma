@@ -489,6 +489,17 @@ pub fn tui_echo_user(mut s: TuiState, text: str, attached: u64) {
     s.scroll_back = 0
 }
 
+/// Echo a submitted slash command into the transcript (#268): one blank line of space above
+/// it, like every other transcript block (a `you> …` prompt, an assistant reply, a tool
+/// heading), then the `> /command` line. The first command of a session no longer sits right
+/// under the startup `loaded:` summary.
+pub fn tui_echo_command(mut s: TuiState, text: str) {
+    tui_block_gap(mut s)
+    let echo: str = "> "
+    echo.push(text.clone())
+    s.lines.push(echo)
+}
+
 /// Insert a blank spacer line before a new transcript block (#206) — a user prompt, an
 /// assistant text block, a thinking block or a tool heading — when the line before it is not
 /// already blank. Turns and tool steps are then separated by one line of space.
@@ -6420,10 +6431,9 @@ priv fn tui_main_loop(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, mut rt: Runtim
                 }
                 if prompt.starts_with("/") {
                     let flags: (bool, bool) = std.sync.Shared.with_mutex(ui, { mut u => {
-                        // Echo the command line into the transcript, then run it.
-                        let echo: str = "> "
-                        echo.push(text.clone())
-                        u.state.lines.push(echo)
+                        // Echo the command line into the transcript (with one blank line of
+                        // space above it, #268), then run it.
+                        tui_echo_command(mut u.state, text.clone())
                         tui_command(mut u.state, mut rt, text.clone())
                         let want_update: bool = u.state.pending_update
                         u.state.pending_update = false
