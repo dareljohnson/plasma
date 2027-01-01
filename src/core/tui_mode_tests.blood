@@ -1990,22 +1990,57 @@ test "tui /sessions lists saved sessions and /resume restores one into the runti
         // give the runtime's own session (the newest id) a message so /resume latest can load it
         session_append(project_dir.clone(), before.clone(), Message.User { text: "current session line".clone() })
         let state = tui_state_new()
-        // /sessions opens the Sessions dialog listing the saved session, current one marked `* `
+        // /sessions opens the selectable sessions picker (#167): saved sessions newest first,
+        // the live session marked "(current)" and highlighted by default
         tui_command(mut state, mut rt, "/sessions".clone())
-        assert state.modal == 7
-        assert state.info_title == "Sessions"
+        assert state.modal == 5
+        assert state.pick_kind == 4
+        assert state.pick_values.len() == 2
         let all: str = ""
-        for l in state.info_lines {
-            all.push(l.clone())
+        for v in state.pick_values {
+            all.push(v.clone())
             all.push("\n")
         }
         assert all.contains(sid.clone())
         assert all.contains("fake-model")
         assert all.contains("first question")
-        let cur_mark: str = "* "
-        cur_mark.push(before.clone())
-        assert all.contains(cur_mark)
-        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        // the live session is highlighted by default and its row ends with "(current)"
+        let picked_row = state.pick_values[state.pick_index].clone()
+        assert picked_row.starts_with(before.clone())
+        assert picked_row.ends_with("  (current)".clone())
+        // the highlighted row is prefixed "> " and the hint names the Enter action
+        let dialog: str = ""
+        for l in tui_pick_lines(state.clone()) {
+            dialog.push(l.clone())
+            dialog.push("\n")
+        }
+        let sel_mark: str = "> "
+        sel_mark.push(picked_row.clone())
+        assert dialog.contains(sel_mark)
+        assert dialog.contains("Up/Down select | Enter resume | Esc close")
+        // choosing the saved session row and pressing Enter resumes it (kind 4 picker value)
+        let sid_idx: u64 = 0
+        let found_sid: bool = false
+        let sid_prefix: str = sid.clone()
+        for i in 0..state.pick_values.len() {
+            if state.pick_values[i].starts_with(sid_prefix) {
+                sid_idx = i
+                found_sid = true
+            }
+        }
+        assert found_sid
+        state.pick_index = sid_idx
+        let picked = tui_pick_key(mut state, terminal.KEY_ENTER)
+        match picked {
+            .PickValue { kind, value } => {
+                assert kind == 4
+                tui_resume_pick(mut state, mut rt, value.clone())
+            },
+            _ => assert false,
+        }
+        assert rt.session_id == sid
+        assert rt.state.messages.len() == 3
+        assert state.modal == 0
         // /resume <id> loads the messages, the session id and the usage, and replays the history
         let resume_cmd: str = "/resume "
         resume_cmd.push(sid.clone())

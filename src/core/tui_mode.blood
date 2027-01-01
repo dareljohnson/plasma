@@ -92,8 +92,8 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
         TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript and start a new session".clone() },
-        TuiCommand { name: "/sessions".clone(), args: "".clone(), desc: "list saved sessions".clone() },
-        TuiCommand { name: "/resume".clone(), args: "[id|latest]".clone(), desc: "resume a saved session (pick one from a list without an argument)".clone() },
+        TuiCommand { name: "/sessions".clone(), args: "".clone(), desc: "saved sessions — Up/Down select, Enter resumes the highlighted one".clone() },
+        TuiCommand { name: "/resume".clone(), args: "[id|latest]".clone(), desc: "resume a saved session by id or latest (opens the sessions list without an argument)".clone() },
         TuiCommand { name: "/cd".clone(), args: "[path]".clone(), desc: "change the workspace directory (a dialog of similar directories opens without a path or when it is not found)".clone() },
         TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
         TuiCommand { name: "/quit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
@@ -3600,8 +3600,40 @@ pub fn tui_pick_lines(s: TuiState) -> Vec<str> {
         out.push(row)
     }
     out.push("".clone())
-    out.push("Up/Down select | Enter apply | Esc close".clone())
+    if s.pick_kind == 4 {
+        out.push("Up/Down select | Enter resume | Esc close".clone())
+    } else if s.pick_kind == 5 {
+        out.push("Up/Down select | Enter open | Esc close".clone())
+    } else {
+        out.push("Up/Down select | Enter apply | Esc close".clone())
+    }
     out
+}
+
+/// Open the sessions picker (modal 5, kind 4) for `/sessions` and `/resume` (#162, #167): the
+/// saved sessions newest first, the live session row marked "(current)" and highlighted by
+/// default; the highlighted row is prefixed `> ` and drawn in the accent colour, Up/Down moves
+/// it and Enter resumes the highlighted session.
+priv fn tui_sessions_picker(mut s: TuiState, mut rt: Runtime) needs { std.sys.Fs } {
+    let list = session_list(rt.settings.project_dir.clone())
+    if list.len() == 0 {
+        s.lines.push("no saved sessions yet — every turn is saved under .plasma/sessions/".clone())
+        return
+    }
+    let values: Vec<str> = []
+    let current: str = ""
+    for i in 0..list.len() {
+        let row = tui_session_row(list[i].clone())
+        if list[i].id == rt.session_id {
+            row.push("  (current)")
+            current = row.clone()
+        }
+        values.push(row.clone())
+    }
+    s.modal = 5
+    s.pick_kind = 4
+    s.pick_values = values.clone()
+    s.pick_index = tui_index_of(values, current)
 }
 
 /// Keys while the picker dialog (modal 5) is open: Up/Down choose, Enter applies the value
@@ -4037,46 +4069,16 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         return
     }
     if cmd == "/sessions" {
-        // List the saved sessions newest first; the live session is marked with `* `.
-        let list = session_list(rt.settings.project_dir.clone())
-        let lines: Vec<str> = []
-        if list.len() == 0 {
-            lines.push("no saved sessions yet — every turn is saved under .plasma/sessions/".clone())
-        } else {
-            for i in 0..list.len() {
-                let row: str = if list[i].id == rt.session_id { "* ".clone() } else { "  ".clone() }
-                row.push(tui_session_row(list[i].clone()))
-                lines.push(row)
-            }
-            lines.push("".clone())
-            lines.push("/resume <id> resumes one (or /resume to pick from a list); the current session is marked *".clone())
-        }
-        tui_info_open(mut s, "Sessions".clone(), lines)
+        // Selectable list of saved sessions (#167): the picker dialog — Up/Down moves the
+        // highlighted row, Enter resumes it, Esc closes.
+        tui_sessions_picker(mut s, mut rt)
         return
     }
     if cmd == "/resume" {
         if parts.len() >= 2 && parts[1].trim().len() > 0 {
             tui_resume_session(mut s, mut rt, parts[1].trim().clone())
         } else {
-            // No argument: open the picker dialog with the saved sessions (newest first).
-            let list = session_list(rt.settings.project_dir.clone())
-            if list.len() == 0 {
-                s.lines.push("no saved sessions yet — every turn is saved under .plasma/sessions/".clone())
-                return
-            }
-            let values: Vec<str> = []
-            let current: str = ""
-            for i in 0..list.len() {
-                let row = tui_session_row(list[i].clone())
-                values.push(row.clone())
-                if list[i].id == rt.session_id {
-                    current = row.clone()
-                }
-            }
-            s.modal = 5
-            s.pick_kind = 4
-            s.pick_values = values.clone()
-            s.pick_index = tui_index_of(values, current)
+            tui_sessions_picker(mut s, mut rt)
         }
         return
     }
