@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.57] - 2027-01-01
+
+### Fixed
+
+- one blank line of space above an echoed slash command (#268)
+
 ## [v0.2.56] - 2027-01-01
 
 ### Fixed
