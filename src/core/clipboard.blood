@@ -159,8 +159,19 @@ pub fn clipboard_save_image_png(dest: str) -> bool needs { std.sys.Process } {
             .None => false,
         }
     } else if os == 1 {
-        // pngpaste (brew install pngpaste) reads the clipboard image on macOS.
-        match clipboard_run(["pngpaste".clone(), dest.clone()], 5_000) {
+        // pngpaste (brew install pngpaste) reads the clipboard image on macOS; without it the
+        // PNG flavour is written with osascript (#234).
+        let via_pngpaste: bool = match clipboard_run(["pngpaste".clone(), dest.clone()], 5_000) {
+            .Some(o) => clipboard_ok(o),
+            .None => false,
+        }
+        if via_pngpaste {
+            return true
+        }
+        let script: str = "set pngData to (the clipboard as «class PNGf»)\nset f to open for access (POSIX file "
+        script.push(clipboard_dq(dest.clone()))
+        script.push(") with write permission\nwrite pngData to f\nclose access f")
+        match clipboard_run(["osascript".clone(), "-e".clone(), script], 8_000) {
             .Some(o) => clipboard_ok(o),
             .None => false,
         }
@@ -205,4 +216,79 @@ pub fn clipboard_copy_image_png(src: str) -> bool needs { std.sys.Process } {
             .None => false,
         }
     }
+}
+
+/// Local paths of the files on the OS clipboard when it holds a copied file list (Explorer
+/// "Copy", Finder, file managers): one path per line as text; empty when the clipboard holds no
+/// files (#234). On Linux the `text/uri-list` (`file://…` lines) is converted to paths.
+pub fn clipboard_image_file_paths() -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let os = clipboard_os()
+    let text: str = if os == 0 {
+        let script: str = "Add-Type -AssemblyName System.Windows.Forms; $$d = [System.Windows.Forms.Clipboard]::GetFileDropList(); if ($$d) { foreach ($$f in $$d) { [Console]::Out.WriteLine($$f) } }"
+        match clipboard_run(["powershell.exe".clone(), "-NoProfile".clone(), "-STA".clone(), "-Command".clone(), script], 8_000) {
+            .Some(o) => if clipboard_ok(o) {
+                o.stdout.clone()
+            } else {
+                "".clone()
+            },
+            .None => "".clone(),
+        }
+    } else if os == 1 {
+        let script: str = "try\nPOSIX path of (the clipboard as «class furl»)\nend try"
+        match clipboard_run(["osascript".clone(), "-e".clone(), script], 3_000) {
+            .Some(o) => {
+                let a = o.stdout.trim().clone()
+                if a == "missing value" {
+                    "".clone()
+                } else {
+                    a
+                }
+            },
+            .None => "".clone(),
+        }
+    } else {
+        match clipboard_run(["wl-paste".clone(), "--type".clone(), "text/uri-list".clone()], 3_000) {
+            .Some(o) => if clipboard_ok(o) {
+                o.stdout.clone()
+            } else {
+                match clipboard_run(["xclip".clone(), "-selection".clone(), "clipboard".clone(), "-t".clone(), "text/uri-list".clone(), "-o".clone()], 3_000) {
+                    .Some(o2) => if clipboard_ok(o2) {
+                        o2.stdout.clone()
+                    } else {
+                        "".clone()
+                    },
+                    .None => "".clone(),
+                }
+            },
+            .None => "".clone(),
+        }
+    }
+    for l in text.lines() {
+        let p = clipboard_uri_to_path(l.trim().clone())
+        if p.len() > 0 {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Local path of a pasted `file://` URI or a plain path (#234): `file:///home/u/a.png` →
+/// `/home/u/a.png`, `file:///C:/a.png` → `C:/a.png`; `%20` and `%23` are decoded.
+pub fn clipboard_uri_to_path(s: str) -> str {
+    let t = s.trim()
+    if t.len() == 0 {
+        return "".clone()
+    }
+    let p: str = if t.starts_with("file://") {
+        let rest = t[7..t.len()].clone()
+        if rest.len() >= 3 && rest.byte(0) == '/' && rest.byte(2) == ':' {
+            rest[1..rest.len()].clone()
+        } else {
+            rest
+        }
+    } else {
+        t.clone()
+    }
+    p.replace("%20", " ").replace("%23", "#")
 }

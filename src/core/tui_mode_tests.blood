@@ -3163,3 +3163,106 @@ test "the TUI instance lock refuses a second holder until the first lets go (#22
         assert tui_lock_try(lock.clone()) == 4
     }
 }
+
+test "image media types, pasted image paths and OSC 1337 images (#234)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_imgpaste")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]
+        assert tui_image_media_for_bytes(png.view_of()) == "image/png"
+        let jpg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0]
+        assert tui_image_media_for_bytes(jpg.view_of()) == "image/jpeg"
+        assert tui_image_media_for_bytes([0x00, 0x01, 0x02]) == ""
+        assert tui_image_media_for_path("C:/x/SHOT.PNG".clone()) == "image/png"
+        assert tui_image_media_for_path("a.jpeg".clone()) == "image/jpeg"
+        assert tui_image_media_for_path("a.gif".clone()) == "image/gif"
+        assert tui_image_media_for_path("a.webp".clone()) == "image/webp"
+        assert tui_image_media_for_path("notes.txt".clone()) == ""
+        // file:// URIs become local paths
+        assert clipboard_uri_to_path("file:///home/u/a%20b.png".clone()) == "/home/u/a b.png"
+        assert clipboard_uri_to_path("file:///C:/Users/u/a.png".clone()) == "C:/Users/u/a.png"
+        assert clipboard_uri_to_path("C:/plain/path.png".clone()) == "C:/plain/path.png"
+        // pasted text: image path(s) attach, ordinary text or other files do not
+        let pic = join_path(ws.clone(), "pic.png".clone())
+        let _ = try { std.sys.Fs.write(pic.clone(), png.clone())? }
+        let txt = join_path(ws.clone(), "notes.txt".clone())
+        let _ = try { std.sys.Fs.write(txt.clone(), std.bytes.of_str("hi"))? }
+        let one = tui_paste_image_paths(ws.clone(), pic.clone())
+        assert one.len() == 1 && one[0] == pic
+        let quoted = tui_paste_image_paths(ws.clone(), "\"pic.png\"".clone())
+        assert quoted.len() == 1 && quoted[0] == pic
+        let uri: str = "file://"
+        uri.push(pic.clone())
+        let from_uri = tui_paste_image_paths(ws.clone(), uri.clone())
+        assert from_uri.len() == 1
+        assert tui_paste_image_paths(ws.clone(), "look at pic.png".clone()).len() == 0
+        assert tui_paste_image_paths(ws.clone(), txt.clone()).len() == 0
+        assert tui_paste_image_paths(ws.clone(), "missing.png".clone()).len() == 0
+        let both: str = "\"pic.png\"\n\"pic.png\"".clone()
+        assert tui_paste_image_paths(ws.clone(), both).len() == 2
+        // OSC 1337 inline file (iTerm2 paste): base64 payload decoded, BEL or ST terminated
+        let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+        let seq: str = "\u{1b}]1337;File=inline=1;name=cGlj:".clone()
+        seq.push(b64.clone())
+        seq.push("\u{7}")
+        match tui_osc1337_image(std.bytes.of_str(seq.clone())) {
+            .Some(img) => {
+                assert img.1 == "image/png"
+                assert img.0 == png
+            },
+            .None => assert false,
+        }
+        let st: str = "\u{1b}]1337;File=inline=1:".clone()
+        st.push(b64.clone())
+        st.push("\u{1b}\\")
+        assert tui_osc1337_image(std.bytes.of_str(st)).is_some()
+        // not an image (magic bytes unknown) or not OSC 1337: ignored
+        let notimg: str = "\u{1b}]1337;File=inline=1:".clone()
+        let nb: Vec<u8> = [0x41, 0x42, 0x43]
+        notimg.push(std.enc.base64_str(nb.view_of(), std.enc.Base64.Standard))
+        notimg.push("\u{7}")
+        assert tui_osc1337_image(std.bytes.of_str(notimg)).is_none()
+        assert tui_osc1337_image(std.bytes.of_str("\u{1b}[200~hello".clone())).is_none()
+    }
+}
+
+test "attaching an image file or bytes saves it, queues it for vision and labels it (#234)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_imgattach")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]
+        let src = join_path(ws.clone(), "shot.png".clone())
+        let _ = try { std.sys.Fs.write(src.clone(), png.clone())? }
+        let rt = fake_runtime(ws.clone(), .Ask)
+        let state = tui_state_new()
+        assert tui_attach_image_file(mut state, mut rt, src.clone())
+        assert rt.pending_images.len() == 1
+        assert rt.pending_images[0].media_type == "image/png"
+        assert rt.pending_images[0].data_b64.len() > 0
+        let saved = join_path(join_path(join_path(ws.clone(), ".plasma".clone()), "paste".clone()), "image-1.png".clone())
+        assert state.images.len() == 1 && state.images[0] == saved
+        assert state.lines[state.lines.len() - 1] == "[image #1] ${saved}"
+        assert (std.sys.Fs.exists(saved.clone()) ?? false)
+        // bytes with another type take their own extension; numbering continues
+        let jpg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0]
+        assert tui_image_ext("image/jpeg".clone()) == "jpg"
+        assert tui_image_media_for_bytes(jpg.view_of()) == "image/jpeg"
+        assert tui_attach_image_bytes(mut state, mut rt, jpg, "image/jpeg".clone())
+        assert rt.pending_images.len() == 2
+        assert rt.pending_images[1].media_type == "image/jpeg"
+        // each extension has its own numbering: the first .jpg is image-1.jpg
+        assert state.images[1].ends_with("image-1.jpg")
+        // not an image: refused and nothing queued
+        let txt = join_path(ws.clone(), "notes.txt".clone())
+        let _ = try { std.sys.Fs.write(txt.clone(), std.bytes.of_str("hi"))? }
+        assert !tui_attach_image_file(mut state, mut rt, txt)
+        assert !tui_attach_image_file(mut state, mut rt, join_path(ws.clone(), "missing.png".clone()))
+        assert rt.pending_images.len() == 2
+        // a right-button press is never consumed by scrolling or selection: it bubbles to paste
+        let s2 = tui_state_new()
+        assert !tui_mouse_apply(mut s2, terminal.MOUSE_PRESS, 2, 5, 3, 100, 30)
+        assert tui_mouse_select(mut s2, terminal.MOUSE_PRESS, 2, 5, 3, 100, 30) is .None
+    }
+}
