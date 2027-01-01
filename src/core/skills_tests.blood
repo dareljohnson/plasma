@@ -132,3 +132,158 @@ test "skills install copies a directory and refuses invalid or overwritten skill
         assert prompt.contains("- code-review (project): Review a diff")
     }
 }
+
+test "skills_repo_parse reads owner/repo, @ref, :subdir and github URLs (#203)" {
+    let .Some(a) = skills_repo_parse("anthropics/skills".clone()) else {
+        assert false
+        return
+    }
+    assert a.owner == "anthropics"
+    assert a.repo == "skills"
+    assert a.git_ref == "HEAD"
+    assert a.subdir == ""
+    assert skills_repo_archive_url(a) == "https://github.com/anthropics/skills/archive/HEAD.tar.gz"
+    let .Some(b) = skills_repo_parse("owner/repo@v1.2".clone()) else {
+        assert false
+        return
+    }
+    assert b.git_ref == "v1.2"
+    assert skills_repo_archive_url(b) == "https://github.com/owner/repo/archive/v1.2.tar.gz"
+    let .Some(c) = skills_repo_parse("owner/repo:skills/pdf".clone()) else {
+        assert false
+        return
+    }
+    assert c.subdir == "skills/pdf"
+    assert c.git_ref == "HEAD"
+    let .Some(d) = skills_repo_parse("owner/repo@main:skills/pdf".clone()) else {
+        assert false
+        return
+    }
+    assert d.git_ref == "main"
+    assert d.subdir == "skills/pdf"
+    let .Some(e) = skills_repo_parse("owner/repo/skills/pdf".clone()) else {
+        assert false
+        return
+    }
+    assert e.subdir == "skills/pdf"
+    assert e.git_ref == "HEAD"
+    let .Some(f) = skills_repo_parse("https://github.com/anthropics/skills".clone()) else {
+        assert false
+        return
+    }
+    assert f.owner == "anthropics"
+    assert f.repo == "skills"
+    assert f.git_ref == "HEAD"
+    let .Some(g) = skills_repo_parse("https://github.com/anthropics/skills/tree/main/document-skills/pdf".clone()) else {
+        assert false
+        return
+    }
+    assert g.git_ref == "main"
+    assert g.subdir == "document-skills/pdf"
+    let .Some(h) = skills_repo_parse("https://github.com/owner/repo.git".clone()) else {
+        assert false
+        return
+    }
+    assert h.repo == "repo"
+    // not repository references
+    assert skills_repo_parse("blood".clone()) is .None
+    assert skills_repo_parse("./local/skill".clone()) is .None
+    assert skills_repo_parse("/abs/path/skill".clone()) is .None
+    assert skills_repo_parse("C:\\skills\\x".clone()) is .None
+    assert skills_repo_parse("C:/skills/x".clone()) is .None
+    assert skills_repo_parse("https://github.com/onlyowner".clone()) is .None
+    assert skills_repo_parse("https://github.com/owner/repo/blob/main/x".clone()) is .None
+    assert skills_repo_parse("justoneword".clone()) is .None
+    assert skills_repo_parse("bad owner/repo".clone()) is .None
+}
+
+test "skills install from a repository archive: every skill, subdir filter, force (#203)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_skillsrepo")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.path(t)
+        let ws = join_path(root.clone(), "ws")
+        let home = join_path(root.clone(), "home")
+        // a GitHub-style tree: repo-main/skills/{alpha,beta}/SKILL.md, repo-main/top/SKILL.md, README
+        let repo = join_path(root.clone(), "repo-main")
+        sk_write(repo.clone(), "skills/alpha/SKILL.md", sk_md("alpha".clone(), "Alpha skill".clone(), "Body A".clone()))
+        sk_write(repo.clone(), "skills/alpha/references/notes.md", "notes\n")
+        sk_write(repo.clone(), "skills/beta/SKILL.md", sk_md("beta".clone(), "Beta skill".clone(), "Body B".clone()))
+        sk_write(repo.clone(), "top/SKILL.md", sk_md("top".clone(), "Top skill".clone(), "Body T".clone()))
+        sk_write(repo.clone(), "README.md", "readme\n")
+        // pack it as the repository tarball
+        let archive = join_path(root.clone(), "repo.tar.gz")
+        let cmd = std.sys.argv_command(["tar".clone(), "-czf".clone(), archive.clone(), "-C".clone(), root.clone(), "repo-main".clone()])
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Capture
+        cmd.timeout_ns = 60_000_000_000
+        match try { std.sys.Process.run_status(cmd)? } {
+            .Ok(o) => match o.status {
+                .Code { code } => assert code == 0,
+                _ => assert false,
+            },
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let extracted = join_path(root.clone(), "extracted")
+        assert skills_extract_archive(archive.clone(), extracted.clone())
+        // all three SKILL.md skills install into the project root
+        let res = skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), false)
+        match res {
+            .Ok(names) => {
+                assert names.len() == 3
+                assert names.contains("alpha".clone())
+                assert names.contains("beta".clone())
+                assert names.contains("top".clone())
+            },
+            .Err(_) => assert false,
+        }
+        let installed_md = join_path(join_path(join_path(skills_project_root(ws.clone()), "alpha".clone()), "references".clone()), "notes.md".clone())
+        assert (fs_read_text_opt(installed_md) ?? "").contains("notes")
+        // without force an existing skill is refused
+        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("already exists"),
+        }
+        // the subdir filter installs only the skills under that path, into the user root
+        let res2 = skills_install_extracted(extracted.clone(), "skills/beta".clone(), skills_user_root(home.clone()), false)
+        match res2 {
+            .Ok(names2) => {
+                assert names2.len() == 1
+                assert names2[0] == "beta"
+            },
+            .Err(_) => assert false,
+        }
+        let user_beta = join_path(join_path(skills_user_root(home.clone()), "beta".clone()), "SKILL.md".clone())
+        assert (fs_read_text_opt(user_beta) ?? "").contains("Beta skill")
+        let home_alpha = join_path(join_path(skills_user_root(home.clone()), "alpha".clone()), "SKILL.md".clone())
+        assert fs_read_text_opt(home_alpha) is .None
+        // a subdir with no skills says so
+        match skills_install_extracted(extracted.clone(), "nope".clone(), skills_project_root(ws.clone()), true) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("no skills (SKILL.md) found under 'nope'"),
+        }
+        // force replaces the existing copies
+        match skills_install_extracted(extracted.clone(), "".clone(), skills_project_root(ws.clone()), true) {
+            .Ok(names3) => assert names3.len() == 3,
+            .Err(_) => assert false,
+        }
+        // the unified source: a local directory with user_scope goes to the user root
+        let localsrc = join_path(root.clone(), "localskill")
+        sk_write(localsrc.clone(), "SKILL.md", sk_md("local-one".clone(), "Local skill".clone(), "Body L".clone()))
+        let res3 = skills_install_source(ws.clone(), home.clone(), localsrc.clone(), SkillInstallOptions { user_scope: true })
+        match res3 {
+            .Ok(msg) => assert msg.contains("installed skill local-one"),
+            .Err(_) => assert false,
+        }
+        let user_local = join_path(join_path(skills_user_root(home.clone()), "local-one".clone()), "SKILL.md".clone())
+        assert fs_read_text_opt(user_local) is .Some(_)
+        // an unknown source is an error that names the supported forms
+        match skills_install_source(ws.clone(), home.clone(), "no-such-skill-source".clone(), SkillInstallOptions { user_scope: false, force: false }) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("skill source not found"),
+        }
+    }
+}

@@ -2941,3 +2941,50 @@ test "tui /mcp add --transport http --scope user saves a remote server in the pr
         assert errs.contains("unknown option '--bogus'")
     }
 }
+
+test "tui /skills install installs a local skill directory and reports usage errors (#203)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_skillsui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.path(t)
+        let ws = join_path(root.clone(), "ws")
+        let rt = fake_runtime(ws.clone(), .Ask)
+        let src = join_path(root.clone(), "srcskill")
+        sk_write(src.clone(), "SKILL.md", sk_md("ui-skill".clone(), "UI skill".clone(), "Body U".clone()))
+        let state = tui_state_new()
+        let cmdline: str = "/skills install "
+        cmdline.push(src.clone())
+        tui_command(mut state, mut rt, cmdline)
+        let all: str = ""
+        for l in state.lines {
+            all.push(l.clone())
+            all.push("\n")
+        }
+        assert all.contains("installed skill ui-skill")
+        let installed = join_path(join_path(skills_project_root(ws.clone()), "ui-skill".clone()), "SKILL.md".clone())
+        assert (fs_read_text_opt(installed) ?? "").contains("UI skill")
+        // /skills lists the installed skill in its dialog
+        tui_command(mut state, mut rt, "/skills".clone())
+        assert state.modal == 7
+        assert state.info_title == "Skills"
+        let shown: str = ""
+        for l in state.info_lines {
+            shown.push(l.clone())
+            shown.push("\n")
+        }
+        assert shown.contains("ui-skill [project] UI skill")
+        state.modal = 0
+        // option errors and missing source show usage without installing anything
+        tui_command(mut state, mut rt, "/skills install".clone())
+        tui_command(mut state, mut rt, "/skills install --bogus x".clone())
+        tui_command(mut state, mut rt, "/skills install --scope nowhere x".clone())
+        let errs: str = ""
+        for l in state.lines {
+            errs.push(l.clone())
+            errs.push("\n")
+        }
+        assert errs.contains("usage: /skills install")
+        assert errs.contains("unknown option '--bogus'")
+        assert errs.contains("unknown scope 'nowhere'")
+    }
+}

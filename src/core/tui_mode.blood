@@ -4980,6 +4980,85 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         return
     }
     if cmd == "/skills" {
+        // /skills             — list the discovered skills
+        // /skills install <source> [--force] [--user] — install a skill (#203): a local
+        // directory, a GitHub repository (owner/repo[@ref][:subdir] or github.com URL) or blood
+        let words = tui_split_quoted(line.clone())
+        let sub: str = if words.len() >= 2 { words[1].clone() } else { "list".clone() }
+        if sub == "install" {
+            let usage: str = "usage: /skills install <owner/repo[@ref][:subdir] | github.com URL | directory | blood> [--force] [--user]"
+            let home = skills_home(std.sys.Env.snapshot())
+            let force: bool = false
+            let user_scope: bool = false
+            let pos: Vec<str> = []
+            let k: u64 = 2
+            while k < words.len() {
+                let w = words[k].clone()
+                if w == "--force" {
+                    force = true
+                    k += 1
+                    continue
+                }
+                if w == "--user" {
+                    user_scope = true
+                    k += 1
+                    continue
+                }
+                if w == "--scope" {
+                    if k + 1 >= words.len() {
+                        s.lines.push(usage.clone())
+                        return
+                    }
+                    let v = std.text.lower(words[k + 1].clone())
+                    if v == "user" || v == "global" {
+                        user_scope = true
+                    } else if v == "project" || v == "local" {
+                        user_scope = false
+                    } else {
+                        s.lines.push("unknown scope '${v}' (use project or user)".clone())
+                        return
+                    }
+                    k += 2
+                    continue
+                }
+                if w.starts_with("--scope=") {
+                    let v = std.text.lower(w[8..w.len()].clone())
+                    if v == "user" || v == "global" {
+                        user_scope = true
+                    } else if v == "project" || v == "local" {
+                        user_scope = false
+                    } else {
+                        s.lines.push("unknown scope '${v}' (use project or user)".clone())
+                        return
+                    }
+                    k += 1
+                    continue
+                }
+                if w.starts_with("--") {
+                    let m: str = "unknown option '"
+                    m.push(w.clone())
+                    m.push("' — ")
+                    m.push(usage.clone())
+                    s.lines.push(m)
+                    return
+                }
+                pos.push(w.clone())
+                k += 1
+            }
+            if pos.len() != 1 {
+                s.lines.push(usage.clone())
+                return
+            }
+            match skills_install_source(rt.workspace.clone(), home, pos[0].clone(), SkillInstallOptions { user_scope, force }) {
+                .Ok(msg) => s.lines.push(msg),
+                .Err(e) => {
+                    let m: str = "skills install: "
+                    m.push(e.clone())
+                    s.lines.push(m)
+                },
+            }
+            return
+        }
         let home = skills_home(std.sys.Env.snapshot())
         let text = skills_listing(skills_discover(rt.workspace.clone(), home))
         let lines: Vec<str> = []
