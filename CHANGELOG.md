@@ -13,6 +13,16 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.34] - 2027-01-01
+
+### Added
+
+- /cd slash command with a directory navigator and similar-directories dialog (#165)
+
+### Fixed
+
+- /sessions opens the selectable sessions picker (highlighted row, Enter resume, per-kind hint) (#167)
+
 ## [v0.2.33] - 2027-01-01
 
 ### Added
