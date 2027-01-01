@@ -149,6 +149,23 @@ priv fn session_append_usage(project_dir: str, id: str, usage: Usage) -> () need
     let _ = session_append_line(project_dir, id, line)
 }
 
+/// Sum of the usage records of a saved session: restores the token counters (and so `/cost`)
+/// when the session is resumed (#162).
+priv fn session_usage(project_dir: str, id: str) -> Usage needs { std.sys.Fs } {
+    let out = usage_zero()
+    let path = session_path(project_dir, id)
+    let text = fs_read_text_opt(path) ?? ""
+    for line in text.lines() {
+        let ty = tool_arg_str(line, "type") ?? ""
+        if ty == "usage" {
+            let i = tool_arg_u64(line, "input_tokens") ?? 0
+            let o = tool_arg_u64(line, "output_tokens") ?? 0
+            out = usage_add(out, Usage { input_tokens: i, output_tokens: o })
+        }
+    }
+    out
+}
+
 /// Load a session transcript (messages as stored, already masked).
 priv fn session_load(project_dir: str, id: str) -> Vec<Message> needs { std.sys.Fs } {
     let out: Vec<Message> = []

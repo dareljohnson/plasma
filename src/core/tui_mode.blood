@@ -91,7 +91,9 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
-        TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript".clone() },
+        TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript and start a new session".clone() },
+        TuiCommand { name: "/sessions".clone(), args: "".clone(), desc: "list saved sessions".clone() },
+        TuiCommand { name: "/resume".clone(), args: "[id|latest]".clone(), desc: "resume a saved session (pick one from a list without an argument)".clone() },
         TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
         TuiCommand { name: "/quit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
         TuiCommand { name: "/exit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
@@ -3196,15 +3198,165 @@ pub fn tui_models_key(mut s: TuiState, code: u32) -> TuiStep {
     .Idle
 }
 
-/// Title of the picker dialog (modal 5) for `kind`: 1 Endpoint, 2 Thinking, 3 Agent mode.
+/// Title of the picker dialog (modal 5) for `kind`: 1 Endpoint, 2 Thinking, 3 Agent mode,
+/// 4 Sessions.
 pub fn tui_pick_title(kind: u8) -> str {
     if kind == 1 {
         "Endpoint".clone()
     } else if kind == 2 {
         "Thinking".clone()
+    } else if kind == 4 {
+        "Sessions".clone()
     } else {
         "Agent mode".clone()
     }
+}
+
+/// One row of the session list / picker: `<id>  <model>  <title>` (#162).
+pub fn tui_session_row(info: SessionInfo) -> str {
+    let row: str = info.id.clone()
+    row.push("  ")
+    row.push(info.model.clone())
+    row.push("  ")
+    row.push(info.title.clone())
+    row
+}
+
+/// Transcript lines replaying saved `messages` (#162): user prompts as `you> …`, assistant text
+/// as it was shown (markdown), each tool call as its `●` heading (plus the `  L $ command`
+/// line for run_shell) and each tool result as `ok name · preview` / `x name · preview`.
+pub fn tui_history_lines(messages: Vec<Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages {
+        match m {
+            .User { text, images } => {
+                let _ = images
+                let lines = text.lines()
+                if lines.len() == 0 {
+                    out.push("you> ".clone())
+                }
+                for i in 0..lines.len() {
+                    if i == 0 {
+                        let l: str = "you> "
+                        l.push(lines[i].clone())
+                        out.push(l)
+                    } else {
+                        let l: str = "  "
+                        l.push(lines[i].clone())
+                        out.push(l)
+                    }
+                }
+            },
+            .Assistant { text, tool_calls, .. } => {
+                for line in text.lines() {
+                    out.push(line.clone())
+                }
+                for c in tool_calls {
+                    out.push(tui_tool_heading(c.clone()))
+                    for extra in tui_tool_command_lines(c.clone()) {
+                        out.push(extra.clone())
+                    }
+                }
+            },
+            .Tool { call_id, name, content, is_error } => {
+                let _ = call_id
+                let l: str = if is_error { "x ".clone() } else { "ok ".clone() }
+                l.push(name.clone())
+                let lines = content.lines()
+                if lines.len() > 0 {
+                    let flat = tui_truncate_one_line(lines[0].clone(), 60)
+                    if flat.len() > 0 {
+                        l.push(" · ")
+                        l.push(flat)
+                    }
+                }
+                out.push(l)
+            },
+        }
+    }
+    out
+}
+
+/// Push the "resumed session <id> (N messages)" marker and the replayed history of the
+/// runtime's current messages into the transcript (#162).
+pub fn tui_push_history(mut s: TuiState, rt: Runtime) {
+    let marker: str = "resumed session "
+    marker.push(rt.session_id.clone())
+    marker.push(" (")
+    std.text.push_u64(mut marker, rt.state.messages.len())
+    marker.push(" messages)")
+    s.lines.push(marker)
+    for l in tui_history_lines(rt.state.messages.clone()) {
+        s.lines.push(l.clone())
+    }
+}
+
+/// The session in-TUI `/resume latest` should use: the newest saved session that is not the
+/// live one and has messages (a fresh session starts empty and is always the newest id) (#162).
+priv fn tui_resume_latest_other(project_dir: str, current_id: str) -> Option<str> needs { std.sys.Fs } {
+    let list = session_list(project_dir.clone())
+    for i in 0..list.len() {
+        if list[i].id != current_id && session_load(project_dir, list[i].id.clone()).len() > 0 {
+            return .Some(list[i].id.clone())
+        }
+    }
+    .None
+}
+
+/// Resume a saved session in place (#162): load its messages into the runtime, switch the live
+/// session id to it (later turns append to the same file), restore its token usage and replay
+/// the conversation into the transcript. `which` is a session id or "latest".
+pub fn tui_resume_session(mut s: TuiState, mut rt: Runtime, which: str) needs { std.sys.Fs } {
+    let target: Option<str> = if which.trim() == "latest" {
+        tui_resume_latest_other(rt.settings.project_dir.clone(), rt.session_id.clone())
+    } else {
+        .Some(which.trim().clone())
+    }
+    let sid = match target {
+        .Some(v) => v,
+        .None => {
+            s.lines.push("no saved sessions to resume".clone())
+            return
+        },
+    }
+    let loaded = session_load(rt.settings.project_dir.clone(), sid.clone())
+    if loaded.len() == 0 {
+        let msg: str = "could not resume session '"
+        msg.push(sid.clone())
+        msg.push("': unknown or empty session")
+        s.lines.push(msg)
+        return
+    }
+    rt.state.messages = loaded.clone()
+    rt.state.usage = session_usage(rt.settings.project_dir.clone(), sid.clone())
+    rt.state.turns = 0
+    rt.turn_seq = 0
+    rt.session_id = sid.clone()
+    // Fresh screen: banner, then the resumed conversation.
+    s.lines = []
+    s.sel_anchor_line = -1
+    s.sel_head_line = -1
+    s.scroll_back = 0
+    tui_push_start_lines(mut s, rt)
+    tui_push_history(mut s, rt)
+}
+
+/// Resume the session named by the first token of a `/resume` picker row
+/// (`<id>  <model>  <title>`, #162).
+priv fn tui_resume_pick(mut s: TuiState, mut rt: Runtime, row: str) needs { std.sys.Fs } {
+    let parts = row.split(" ")
+    let id: str = ""
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.len() > 0 {
+            id = p.clone()
+            break
+        }
+    }
+    if id.len() == 0 {
+        return
+    }
+    tui_resume_session(mut s, mut rt, id)
 }
 
 priv fn tui_index_of(values: Vec<str>, value: str) -> u64 {
@@ -3679,6 +3831,50 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         tui_push_start_lines(mut s, rt)
         return
     }
+    if cmd == "/sessions" {
+        // List the saved sessions newest first; the live session is marked with `* `.
+        let list = session_list(rt.settings.project_dir.clone())
+        let lines: Vec<str> = []
+        if list.len() == 0 {
+            lines.push("no saved sessions yet — every turn is saved under .plasma/sessions/".clone())
+        } else {
+            for i in 0..list.len() {
+                let row: str = if list[i].id == rt.session_id { "* ".clone() } else { "  ".clone() }
+                row.push(tui_session_row(list[i].clone()))
+                lines.push(row)
+            }
+            lines.push("".clone())
+            lines.push("/resume <id> resumes one (or /resume to pick from a list); the current session is marked *".clone())
+        }
+        tui_info_open(mut s, "Sessions".clone(), lines)
+        return
+    }
+    if cmd == "/resume" {
+        if parts.len() >= 2 && parts[1].trim().len() > 0 {
+            tui_resume_session(mut s, mut rt, parts[1].trim().clone())
+        } else {
+            // No argument: open the picker dialog with the saved sessions (newest first).
+            let list = session_list(rt.settings.project_dir.clone())
+            if list.len() == 0 {
+                s.lines.push("no saved sessions yet — every turn is saved under .plasma/sessions/".clone())
+                return
+            }
+            let values: Vec<str> = []
+            let current: str = ""
+            for i in 0..list.len() {
+                let row = tui_session_row(list[i].clone())
+                values.push(row.clone())
+                if list[i].id == rt.session_id {
+                    current = row.clone()
+                }
+            }
+            s.modal = 5
+            s.pick_kind = 4
+            s.pick_values = values.clone()
+            s.pick_index = tui_index_of(values, current)
+        }
+        return
+    }
     if cmd == "/model" {
         if parts.len() >= 2 {
             rt.model = parts[1].clone()
@@ -3845,6 +4041,10 @@ pub fn tui_run(mut rt: Runtime) -> u8
     state.key_env = rt.settings.key_env.clone()
     state.thinking = rt.settings.thinking.name().clone()
     tui_push_start_lines(mut state, rt)
+    if rt.state.messages.len() > 0 {
+        // Started with --resume: show the resumed conversation (#162).
+        tui_push_history(mut state, rt)
+    }
     let ui = std.sync.Shared.new_mutex<TuiUi>(TuiUi { state, r, h, wake })
     let quit: bool = false
     while !quit {
@@ -3904,6 +4104,8 @@ pub fn tui_run(mut rt: Runtime) -> u8
                     std.sync.Shared.with_mutex(ui, { mut u => tui_apply_endpoint(mut u.state, mut rt, value.clone()) })
                 } else if kind == 2 {
                     std.sync.Shared.with_mutex(ui, { mut u => tui_set_thinking(mut u.state, mut rt, value.clone()) })
+                } else if kind == 4 {
+                    std.sync.Shared.with_mutex(ui, { mut u => tui_resume_pick(mut u.state, mut rt, value.clone()) })
                 } else {
                     std.sync.Shared.with_mutex(ui, { mut u => tui_set_mode(mut u.state, mut rt, value.clone()) })
                 }

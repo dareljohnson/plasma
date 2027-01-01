@@ -1965,3 +1965,129 @@ test "diff rows count as one display row even on a narrow terminal (#152 + #153)
     s2.lines.push(plain.clone())
     assert tui_display_rows(s2.clone(), 40) > 1
 }
+
+test "tui /sessions lists saved sessions and /resume restores one into the runtime (#162)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Ask)
+        let project_dir = rt.settings.project_dir.clone()
+        // a saved session: header + user/assistant/tool messages + a usage record
+        let sid: str = "s0000abcd-0001"
+        session_create(project_dir.clone(), SessionHeader {
+            id: sid.clone(),
+            cwd: ws.clone(),
+            provider: "fake",
+            model: "fake-model".clone(),
+            now_ns: 1_798_000_000_000_000_000,
+        })
+        session_append(project_dir.clone(), sid.clone(), Message.User { text: "first question".clone() })
+        session_append(project_dir.clone(), sid.clone(), Message.Assistant { text: "the answer".clone(), tool_calls: [ToolCall { id: "c1".clone(), name: "read_file".clone(), arguments: "{\"path\":\"a.txt\"}".clone() }] })
+        session_append(project_dir.clone(), sid.clone(), Message.Tool { call_id: "c1".clone(), name: "read_file".clone(), content: "1: hello".clone(), is_error: false })
+        session_append_usage(project_dir.clone(), sid.clone(), Usage { input_tokens: 100, output_tokens: 20 })
+        let before = rt.session_id.clone()
+        // give the runtime's own session (the newest id) a message so /resume latest can load it
+        session_append(project_dir.clone(), before.clone(), Message.User { text: "current session line".clone() })
+        let state = tui_state_new()
+        // /sessions opens the Sessions dialog listing the saved session, current one marked `* `
+        tui_command(mut state, mut rt, "/sessions".clone())
+        assert state.modal == 7
+        assert state.info_title == "Sessions"
+        let all: str = ""
+        for l in state.info_lines {
+            all.push(l.clone())
+            all.push("\n")
+        }
+        assert all.contains(sid.clone())
+        assert all.contains("fake-model")
+        assert all.contains("first question")
+        let cur_mark: str = "* "
+        cur_mark.push(before.clone())
+        assert all.contains(cur_mark)
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        // /resume <id> loads the messages, the session id and the usage, and replays the history
+        let resume_cmd: str = "/resume "
+        resume_cmd.push(sid.clone())
+        tui_command(mut state, mut rt, resume_cmd)
+        assert rt.session_id == sid
+        assert rt.state.messages.len() == 3
+        assert rt.state.usage.input_tokens == 100
+        assert rt.state.usage.output_tokens == 20
+        let transcript: str = ""
+        for l in state.lines {
+            transcript.push(l.clone())
+            transcript.push("\n")
+        }
+        let marker: str = "resumed session "
+        marker.push(sid.clone())
+        marker.push(" (3 messages)")
+        assert transcript.contains(marker)
+        assert transcript.contains("you> first question")
+        assert transcript.contains("the answer")
+        assert transcript.contains("● Read(a.txt)")
+        assert transcript.contains("ok read_file · 1: hello")
+        // /resume latest picks the newest session (ids sort by time, so the runtime's own one)
+        tui_command(mut state, mut rt, "/resume latest".clone())
+        assert rt.session_id == before
+        assert rt.state.messages.len() == 1
+        let latest_transcript: str = ""
+        for l in state.lines {
+            latest_transcript.push(l.clone())
+            latest_transcript.push("\n")
+        }
+        assert latest_transcript.contains("you> current session line")
+        // an unknown id leaves the session as it was and says so
+        tui_command(mut state, mut rt, "/resume nope".clone())
+        assert rt.session_id == before
+        let refused: str = ""
+        for l in state.lines {
+            refused.push(l.clone())
+            refused.push("\n")
+        }
+        assert refused.contains("could not resume session 'nope'")
+        // /resume without an argument opens the picker with the session rows, current highlighted
+        tui_command(mut state, mut rt, "/resume".clone())
+        assert state.modal == 5
+        assert state.pick_kind == 4
+        assert tui_pick_title(4) == "Sessions"
+        assert state.pick_values.len() == 2
+        assert state.pick_values[state.pick_index].starts_with(before.clone())
+        // replaying messages directly: user, assistant text and a tool result line
+        let lines = tui_history_lines([Message.User { text: "hi".clone() }, Message.Assistant { text: "hello".clone(), tool_calls: [] }])
+        assert lines[0] == "you> hi"
+        assert lines[1] == "hello"
+    }
+}
+
+test "runtime --resume restores the saved messages and the recorded token usage (#162)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_rt162")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let settings = rt38_settings(ws.clone())
+        let project_dir = settings.project_dir.clone()
+        let sid: str = "s0000beef-0002"
+        session_create(project_dir.clone(), SessionHeader {
+            id: sid.clone(),
+            cwd: ws.clone(),
+            provider: "openai".clone(),
+            model: "gpt-x".clone(),
+            now_ns: 1_798_000_000_000_000_000,
+        })
+        session_append(project_dir.clone(), sid.clone(), Message.User { text: "remember BANANA".clone() })
+        session_append(project_dir.clone(), sid.clone(), Message.Assistant { text: "OK".clone(), tool_calls: [] })
+        session_append_usage(project_dir.clone(), sid.clone(), Usage { input_tokens: 1000, output_tokens: 50 })
+        settings.resume = .Some(sid.clone())
+        settings.model = "gpt-x".clone()
+        let built: Result<Runtime, ProviderError> = try { runtime_new(settings.clone())? }
+        let .Ok(rt) = built else {
+            assert false
+            return
+        }
+        assert rt.session_id == sid
+        assert rt.state.messages.len() == 2
+        assert rt.state.usage.input_tokens == 1000
+        assert rt.state.usage.output_tokens == 50
+    }
+}
