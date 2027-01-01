@@ -100,6 +100,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
         TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript and start a new session".clone() },
+        TuiCommand { name: "/compact".clone(), args: "[instructions]".clone(), desc: "summarize the conversation now to free context, optionally focused by <instructions>".clone() },
         TuiCommand { name: "/sessions".clone(), args: "".clone(), desc: "saved sessions — Up/Down select, Enter resumes the highlighted one".clone() },
         TuiCommand { name: "/resume".clone(), args: "[id|latest]".clone(), desc: "resume a saved session by id or latest (opens the sessions list without an argument)".clone() },
         TuiCommand { name: "/cd".clone(), args: "[path]".clone(), desc: "change the workspace directory (a dialog of similar directories opens without a path or when it is not found)".clone() },
@@ -1086,6 +1087,12 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
             s.activity_tokens = total.output_tokens
             s.activity_stream_chars = 0
         },
+        .Compacted { duration_ms, before, after, est_before, est_after } => {
+            s.streaming = false
+            s.thinking_open = false
+            tui_block_gap(mut s)
+            s.lines.push(tui_compacted_line(before, after, est_before, est_after, duration_ms))
+        },
         _ => (),
     }
 }
@@ -1668,6 +1675,44 @@ pub fn tui_format_duration(secs: u64) -> str {
     out.push("h ")
     std.text.push_u64(mut out, (secs % 3600) / 60)
     out.push("m")
+    out
+}
+
+/// Elapsed time of a compaction for the transcript notice (#244): `850ms`, `1.2s`, `12s`.
+pub fn tui_compact_elapsed(ms: u64) -> str {
+    let out: str = ""
+    if ms < 1000 {
+        std.text.push_u64(mut out, ms)
+        out.push("ms")
+        return out
+    }
+    let tenths = (ms % 1000) / 100
+    if tenths > 0 && ms < 10_000 {
+        std.text.push_u64(mut out, ms / 1000)
+        out.push(".")
+        std.text.push_u64(mut out, tenths)
+        out.push("s")
+        return out
+    }
+    std.text.push_u64(mut out, ms / 1000)
+    out.push("s")
+    out
+}
+
+/// Transcript notice for a compaction (#244): message counts, estimated tokens and elapsed time,
+/// e.g. `✻ compacted conversation: 18 → 7 messages (~24k → ~6k tokens, 1.2s)`.
+pub fn tui_compacted_line(before: u64, after: u64, est_before: u64, est_after: u64, duration_ms: u64) -> str {
+    let out: str = "✻ compacted conversation: "
+    std.text.push_u64(mut out, before)
+    out.push(" → ")
+    std.text.push_u64(mut out, after)
+    out.push(" messages (~")
+    out.push(tui_format_tokens(est_before))
+    out.push(" → ~")
+    out.push(tui_format_tokens(est_after))
+    out.push(" tokens, ")
+    out.push(tui_compact_elapsed(duration_ms))
+    out.push(")")
     out
 }
 
@@ -4957,6 +5002,49 @@ priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) {
     }
 }
 
+/// `/compact [instructions]` (#244): summarize the conversation now through the provider (a
+/// tools-free request, like automatic compaction) and report the result in the transcript.
+priv fn tui_compact(mut s: TuiState, mut rt: Runtime, instructions: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    let keep = compact_keep_verbatim()
+    if rt.state.messages.len() <= keep {
+        let m: str = "nothing to compact: the transcript has "
+        std.text.push_u64(mut m, rt.state.messages.len())
+        m.push(" messages (the last ")
+        std.text.push_u64(mut m, keep)
+        m.push(" are always kept verbatim)")
+        s.lines.push(m)
+        return
+    }
+    let before = rt.state.messages.len()
+    let est_before = compact_estimate(rt.state.messages.clone())
+    let t0 = std.sys.Clock.now()
+    let csettings = rt.settings.clone()
+    let res = compact_transcript(
+        rt.state.messages.clone(),
+        { req, on_text => try { provider_stream_for_activity(csettings.clone(), req.clone(), on_text, { => true }, { _t => () })? } },
+        rt.model.clone(),
+        keep,
+        instructions,
+    )
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000
+    match move res {
+        .Ok(newer) => {
+            let after = newer.len()
+            let est_after = compact_estimate(newer.clone())
+            rt.state.messages = newer
+            let perf = perf_log_new(std.sys.Env.snapshot(), rt.settings.global_dir.clone())
+            perf_log_compaction(perf, rt.session_id.clone(), rt.turn_seq, ms, before, after)
+            s.lines.push(tui_compacted_line(before, after, est_before, est_after, ms))
+        },
+        .Err(e) => {
+            let m: str = "error: compaction failed: "
+            m.push(e.message.clone())
+            s.lines.push(m)
+        },
+    }
+}
+
 priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     let parts = line.split(" ")
@@ -5211,6 +5299,14 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         let env = std.sys.Env.snapshot()
         let lines: Vec<str> = cost_report_lines(rt.state.usage, rt.model.clone(), env)
         tui_info_open(mut s, "Cost".clone(), lines)
+        return
+    }
+    if cmd == "/compact" {
+        // Manual compaction (#244): summarize the transcript now (all but the last six messages),
+        // optionally focused by instructions: /compact keep the parser decisions
+        let trimmed = line.trim()
+        let instructions: str = if trimmed.len() > 8 { trimmed[8..trimmed.len()].clone().trim().clone() } else { "".clone() }
+        tui_compact(mut s, mut rt, instructions)
         return
     }
     if cmd == "/perf" {

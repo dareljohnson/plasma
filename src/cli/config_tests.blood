@@ -315,3 +315,41 @@ test "a saved profile endpoint URL overrides the kindi, ollama and openrouter de
     assert config_endpoint_default_url("openrouter".clone(), .None, .Some(global.clone())) == "https://openrouter.ai/api/v1"
     assert config_endpoint_default_url("nope".clone(), .None, .None) == ""
 }
+
+test "auto_compact defaults on and honours config and env" {
+    let local = "[endpoints.local]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9999/v1\"\nmodel = \"local-model\"\n"
+    // default: on
+    let d = config_resolve(CliOptions { endpoint: .Some("local"), ..no_cli() }, test_env([])?, .Some(local.clone()), .None, "C:/ws")?
+    assert d.auto_compact
+    // project config turns it off
+    let off = "auto_compact = false\nendpoint = \"local\"\n\n"
+    off.push(local.clone())
+    let p = config_resolve(CliOptions { endpoint: .Some("local"), ..no_cli() }, test_env([])?, .Some(off.clone()), .None, "C:/ws")?
+    assert !p.auto_compact
+    // the env flag wins over the config file, both ways
+    let e0 = config_resolve(CliOptions { endpoint: .Some("local"), ..no_cli() }, test_env([("PLASMA_AUTO_COMPACT", "0")])?, .Some(local.clone()), .None, "C:/ws")?
+    assert !e0.auto_compact
+    let e1 = config_resolve(CliOptions { endpoint: .Some("local"), ..no_cli() }, test_env([("PLASMA_AUTO_COMPACT", "yes")])?, .Some(off.clone()), .None, "C:/ws")?
+    assert e1.auto_compact
+    // an unrecognised env value falls back to the config file
+    let bad = config_resolve(CliOptions { endpoint: .Some("local"), ..no_cli() }, test_env([("PLASMA_AUTO_COMPACT", "maybe")])?, .Some(off.clone()), .None, "C:/ws")?
+    assert !bad.auto_compact
+    assert !config_auto_compact(test_env([("PLASMA_AUTO_COMPACT", "off")])?, .Some(true), .None)
+    assert config_auto_compact(test_env([])?, .None, .None)
+}
+
+test "default context window follows the model family" {
+    assert config_default_context_window("claude-sonnet-5-6".clone()) == 200_000
+    assert config_default_context_window("Claude-Opus-5-6".clone()) == 200_000
+    assert config_default_context_window("gemini-2.5-pro".clone()) == 1_000_000
+    assert config_default_context_window("gpt-6.3-astra".clone()) == 128_000
+    assert config_default_context_window("".clone()) == 128_000
+    // config_resolve uses the model family when no window is configured …
+    let project = "endpoint = \"local\"\n\n[endpoints.local]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9999/v1\"\nmodel = \"claude-sonnet-5-6\"\n"
+    let s = config_resolve(CliOptions { endpoint: .Some("local"), ..no_cli() }, test_env([])?, .Some(project.clone()), .None, "C:/ws")?
+    assert s.context_window == 200_000
+    // … and an explicit context_window still wins.
+    let explicit = "context_window = 50000\nendpoint = \"local\"\n\n[endpoints.local]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9999/v1\"\nmodel = \"claude-sonnet-5-6\"\n"
+    let s2 = config_resolve(CliOptions { endpoint: .Some("local"), ..no_cli() }, test_env([])?, .Some(explicit), .None, "C:/ws")?
+    assert s2.context_window == 50000
+}

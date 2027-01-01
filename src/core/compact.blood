@@ -23,11 +23,27 @@ priv fn compact_estimate(messages: Vec<Message>) -> u64 {
     chars / 4 + 1
 }
 
+/// Messages kept verbatim after a compaction (#244): the summary plus this many recent messages
+/// continue the conversation.
+priv fn compact_keep_verbatim() -> u64 {
+    6
+}
+
+/// Tokens the next request will carry (#244): the larger of the chars/4 estimate and the
+/// provider-reported size of the last response (input + output tokens, 0 when unknown).
+priv fn compact_pressure(est: u64, last_reported: u64) -> u64 {
+    if last_reported > est { last_reported } else { est }
+}
+
+/// True when the pressure plus a 20 % reserve exceeds `context_window` (#244).
+priv fn compact_needed_pressure(pressure: u64, context_window: u64) -> bool {
+    let reserve = context_window / 5
+    pressure + reserve > context_window
+}
+
 /// True when the transcript plus a 20 % reserve exceeds `context_window`.
 priv fn compact_needed(messages: Vec<Message>, context_window: u64) -> bool {
-    let est = compact_estimate(messages)
-    let reserve = context_window / 5
-    est + reserve > context_window
+    compact_needed_pressure(compact_estimate(messages), context_window)
 }
 
 /// Split into the older messages to summarize and the last `keep` messages to keep verbatim.
@@ -87,12 +103,14 @@ priv fn compact_transcript_text(messages: Vec<Message>) -> str {
 }
 
 /// Summarize the older messages via `stream` (a tools-free provider call) and return the new
-/// transcript: one summary message followed by the last `keep` messages.
+/// transcript: one summary message followed by the last `keep` messages. `instructions` (the
+/// `/compact <instructions>` argument, empty for automatic compaction) focuses the summary (#244).
 priv fn compact_transcript(
     messages: Vec<Message>,
     stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
     model: str,
     keep: u64,
+    instructions: str,
 ) -> Result<Vec<Message>, ProviderError> {
     if messages.len() <= keep {
         return .Ok(messages.clone())
@@ -101,7 +119,13 @@ priv fn compact_transcript(
     let old = split.0
     let recent = split.1
     let transcript = compact_transcript_text(old)
-    let user_text: str = "Summarize the earlier part of this coding-agent conversation in compact bullet points. Keep file paths, decisions, commands run, errors and pending work; drop chit-chat. Do not call tools.\n\n"
+    let user_text: str = "Summarize the earlier part of this coding-agent conversation so the agent can continue with limited context. Use these sections: Goal; Decisions; Files changed; Commands run and results; Open issues; Next steps. Keep file paths, exact commands, errors and pending work; drop chit-chat. Do not call tools.\n\n"
+    let focus = instructions.trim()
+    if focus.len() > 0 {
+        user_text.push("Focus: ")
+        user_text.push(focus)
+        user_text.push("\n\n")
+    }
     user_text.push(transcript)
     let req = ChatRequest {
         model: model.clone(),

@@ -25,6 +25,7 @@ pub struct ConfigDoc {
     max_turns: Option<u64>
     context_window: Option<u64>
     thinking: Option<str>
+    auto_compact: Option<bool>
 }
 
 /// Fully resolved settings for one Plasma run. `api_key` is never rendered.
@@ -40,6 +41,8 @@ pub struct Settings {
     pub thinking: ThinkingMode = .Off
     pub max_turns: u64
     pub context_window: u64
+    /// Compact the transcript automatically when it approaches the context window (#244).
+    pub auto_compact: bool = true
     pub output_format: OutputFormat
     pub cwd: str
     pub print: Option<str>
@@ -64,6 +67,7 @@ priv fn config_doc_empty() -> ConfigDoc {
         max_turns: .None,
         context_window: .None,
         thinking: .None,
+        auto_compact: .None,
     }
 }
 
@@ -168,6 +172,7 @@ pub fn config_load_doc(text: str) -> ConfigDoc fails { ConfigError } {
         max_turns: config_doc_int_u64(doc, "max_turns"),
         context_window: config_doc_int_u64(doc, "context_window"),
         thinking: doc.get_str("thinking"),
+        auto_compact: doc.get_bool("auto_compact"),
     }
 }
 
@@ -197,6 +202,40 @@ priv fn config_env_u64(env: std.sys.EnvMap, name: str) -> Option<u64> fails { Co
 /// `--max-turns` flag, `PLASMA_MAX_TURNS` or `max_turns` in config.toml.
 pub fn config_default_max_turns() -> u64 {
     200
+}
+
+/// Default context window (tokens) for `model` when neither PLASMA_CONTEXT_WINDOW nor
+/// `context_window` in config.toml is set (#244): 200k for Claude models, 1M for Gemini
+/// models, 128k for everything else.
+pub fn config_default_context_window(model: str) -> u64 {
+    let m = model.trim()
+    if m.starts_with("claude") || m.starts_with("Claude") {
+        return 200_000
+    }
+    if m.starts_with("gemini") || m.starts_with("Gemini") {
+        return 1_000_000
+    }
+    128_000
+}
+
+/// Whether the transcript is compacted automatically when it approaches the context window
+/// (#244): PLASMA_AUTO_COMPACT (0/off/false/no turns it off; 1/on/true/yes turns it on)
+/// overrides `auto_compact` in config.toml (project, then global); the default is on. Manual
+/// `/compact` always works.
+pub fn config_auto_compact(env: std.sys.EnvMap, project: Option<bool>, global: Option<bool>) -> bool {
+    match env.get("PLASMA_AUTO_COMPACT") {
+        .Some(v) => {
+            let flag = update_lower(v.trim().clone())
+            if flag == "0" || flag == "off" || flag == "false" || flag == "no" {
+                return false
+            }
+            if flag == "1" || flag == "on" || flag == "true" || flag == "yes" {
+                return true
+            }
+        },
+        .None => (),
+    }
+    or_opt(project, global) ?? true
 }
 
 pub fn config_global_dir(env: std.sys.EnvMap) -> str {
@@ -354,7 +393,8 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
     }
 
     let max_turns: u64 = or_opt(cli.max_turns, or_opt(config_env_u64(env, "PLASMA_MAX_TURNS")?, or_opt(project.max_turns, global.max_turns))) ?? config_default_max_turns()
-    let context_window: u64 = or_opt(config_env_u64(env, "PLASMA_CONTEXT_WINDOW")?, or_opt(project.context_window, global.context_window)) ?? 128_000
+    let context_window: u64 = or_opt(config_env_u64(env, "PLASMA_CONTEXT_WINDOW")?, or_opt(project.context_window, global.context_window)) ?? config_default_context_window(model.clone())
+    let auto_compact: bool = config_auto_compact(env.clone(), project.auto_compact, global.auto_compact)
 
     let fmt_s: str = cli.output_format ?? "text"
     let output_format: OutputFormat = match OutputFormat.parse(fmt_s.trim()) {
@@ -374,6 +414,7 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
         thinking,
         max_turns,
         context_window,
+        auto_compact,
         output_format,
         cwd: cwd.clone(),
         print: cli.print,
@@ -415,7 +456,8 @@ priv fn config_interactive_defaults(env: std.sys.EnvMap, cwd: str, global_text: 
         auto_model: ep.auto_model,
         permission_mode: .Ask,
         max_turns: config_default_max_turns(),
-        context_window: 128_000,
+        context_window: config_default_context_window(ep.model.clone()),
+        auto_compact: config_auto_compact(env.clone(), .None, .None),
         output_format: .Text,
         cwd: cwd.clone(),
         print: .None,

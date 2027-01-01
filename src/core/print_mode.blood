@@ -89,6 +89,12 @@ priv fn print_execute(
                         line.push("\n")
                         err.push(line)
                     },
+                    .Compacted { duration_ms, before, after, est_before, est_after } => {
+                        // Automatic compaction notice on stderr (#244), like the tool lines.
+                        let line: str = tui_compacted_line(before, after, est_before, est_after, duration_ms)
+                        line.push("\n")
+                        err.push(line)
+                    },
                     _ => (),
                 }
             } },

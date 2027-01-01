@@ -56,6 +56,7 @@ complete, Enter to run the highlighted command).
 | `/memory` | | remembered rules (dialog) |
 | `/skills` | `[install\|add <source> [--skill <name>] [--force] [--user]]` | discovered skills (dialog); `/skills install owner/repo[:subdir]`, a github.com URL, a local directory or `blood` installs skills; `--skill <name>` picks one skill by name (see [Configuration](configuration.md#instructions-memory-and-skills)) |
 | `/clear` | | clear the transcript and start a new session |
+| `/compact` | `[instructions]` | summarize the conversation now to free context — all but the last six messages — optionally focused by instructions (e.g. `/compact keep the parser decisions`) |
 | `/sessions` | | saved sessions — Up/Down select, Enter resumes the highlighted one |
 | `/resume` | `[id\|latest]` | resume a saved session by id or latest (opens the sessions list without an argument) |
 | `/cd` | `[path]` | change the workspace directory (a dialog of similar directories opens without a path or when it is not found) |
@@ -65,6 +66,19 @@ complete, Enter to run the highlighted command).
 | `/restart` | | restart Plasma — close the TUI, relaunch the app with the same arguments and resume this session |
 | `/feedback` | `<message>` | send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a prefilled issue page opened in the browser); the latest crash log is attached when one exists, and with no message the crash log is sent alone |
 | `/quit`, `/exit` | | leave Plasma |
+
+### Context compaction
+
+When the conversation approaches the model's context window Plasma compacts it automatically.
+Between model requests — never mid-stream — it summarizes all but the last six messages
+through a tools-free model call and continues with the summary plus the recent messages. The
+prompt-size pressure is the larger of a chars/4 estimate and the provider-reported usage of
+the last response; compaction triggers when that plus a 20 % reserve exceeds the context
+window. The transcript shows a notice such as
+`✻ compacted conversation: 18 → 7 messages (~24k → ~6k tokens, 1.2s)` and the perf log records
+a `compaction` event. `/compact [instructions]` compacts on demand; the instructions focus the
+summary. Turn the automatic trigger off with `auto_compact = false` in config.toml or
+`PLASMA_AUTO_COMPACT=0` (see [Configuration](configuration.md)).
 
 ## Dialogs
 
