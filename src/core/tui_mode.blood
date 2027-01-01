@@ -2244,6 +2244,11 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     }
     if (mods & terminal.MOD_CTRL) != 0 {
         if code == 'c' || code == 'C' || code == 3 {
+            // Ctrl+C (and Ctrl+Shift+C) copies the selected transcript text instead of quitting
+            // (#172); with no selection it still quits.
+            if tui_sel_bounds(s).is_some() {
+                return .CopyText { text: tui_selection_text(s) }
+            }
             return .Quit
         }
         if code == 'v' || code == 'V' || code == 22 {
@@ -4082,6 +4087,8 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         })
         rt.session_id = id
         s.lines = []
+        s.sel_anchor_line = -1
+        s.sel_head_line = -1
         tui_push_start_lines(mut s, rt)
         return
     }
@@ -4352,12 +4359,12 @@ pub fn tui_run(mut rt: Runtime) -> u8
                 std.sync.Shared.with_mutex(ui, { mut u => tui_clipboard_paste(mut u.state, mut rt) })
             },
             .Some(.CopyText { text }) => {
-                // Mouse selection released: copy the selected text to the OS clipboard.
+                // Mouse selection released or Ctrl+C on a selection: copy the selected text to
+                // the OS clipboard. The selection stays highlighted so Ctrl+C copies it again
+                // and Esc (or a click) clears it (#172).
                 let n = text.len()
                 let ok = clipboard_write_text(text.clone())
                 std.sync.Shared.with_mutex(ui, { mut u => {
-                    u.state.sel_anchor_line = -1
-                    u.state.sel_head_line = -1
                     if ok {
                         let msg: str = "copied "
                         std.text.push_u64(mut msg, n)
