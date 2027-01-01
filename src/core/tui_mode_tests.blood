@@ -2311,3 +2311,11 @@ test "Ctrl+C copies a selected transcript range instead of quitting (#172)" {
     let cc2 = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
     assert cc2 is .Quit
 }
+
+test "tui slash command catalogue offers /update (#177)" {
+    let names: Vec<str> = []
+    for c in tui_commands() {
+        names.push(c.name.clone())
+    }
+    assert names.contains("/update".clone())
+}

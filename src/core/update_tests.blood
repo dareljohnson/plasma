@@ -278,3 +278,33 @@ test "update download stops after five redirects and reports plain HTTP errors" 
         }
     }
 }
+
+test "update_run_lines collects the messages instead of printing them (#177)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let target = update_target(up_env([])?)
+        let asset = update_asset_name("0.2.0".clone(), target.clone())
+        let base: str = "http://127.0.0.1:$port"
+        let newer = up_release_json("v0.2.0".clone(), asset.clone(), base.clone())
+        let older = up_release_json("v0.1.0".clone(), update_asset_name("0.1.0".clone(), target.clone()), base.clone())
+        let env = up_env([("PLASMA_GITHUB_API", base.clone())])?
+        let replies: Vec<UpReply> = [UpReply { body: newer }, UpReply { body: older }]
+        let (msg_new, msg_same, code_new, code_same): (str, str, u8, u8) = scope {
+            let srv = fork { up_serve(listener, replies) }
+            let lines_a: Vec<str> = []
+            let a = update_run_lines(env.clone(), true, "unused".clone(), "0.1.0".clone(), mut lines_a)
+            let lines_b: Vec<str> = []
+            let b = update_run_lines(env.clone(), false, "unused".clone(), "0.1.0".clone(), mut lines_b)
+            let _ = std.tasks.Task.join_ok(move srv)
+            let ma: str = if lines_a.len() > 0 { lines_a[0].clone() } else { "".clone() }
+            let mb: str = if lines_b.len() > 0 { lines_b[0].clone() } else { "".clone() }
+            (ma, mb, a, b)
+        }
+        assert code_new == 10
+        assert code_same == 0
+        assert msg_new.contains("latest release v0.2.0")
+        assert msg_same.contains("already up to date")
+    }
+}
