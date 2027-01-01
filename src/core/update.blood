@@ -540,14 +540,15 @@ priv fn update_refresh_icon(icon_src: str, current_path: str) needs { std.sys.Fs
     if !update_is_installed(current_path.clone()) {
         return
     }
-    let bytes = match try { std.sys.Fs.read(icon_src.clone())? } {
-        .Ok(b) => b,
-        .Err(_) => return,
-    }
     let target = update_icon_path(current_path.clone())
     if target.len() > 0 {
-        let ok = update_write_icon(target.clone(), bytes.clone())
-        let _ = ok
+        match try { std.sys.Fs.read(icon_src)? } {
+            .Ok(b) => {
+                let ok = update_write_icon(target.clone(), b)
+                let _ = ok
+            },
+            .Err(_) => (),
+        }
     }
     let dir = path_parent(current_path.clone())
     let low = update_lower(dir.clone())
@@ -557,10 +558,16 @@ priv fn update_refresh_icon(icon_src: str, current_path: str) needs { std.sys.Fs
             .Ok(entries) => {
                 for e in entries {
                     if e.kind is .Dir {
-                        let legacy = join_path(join_path(root.clone(), e.name.clone()), "plasma.ico".clone())
-                        if legacy != target && (std.sys.Fs.exists(legacy.clone()) ?? false) {
-                            let ok2 = update_write_icon(legacy, bytes.clone())
-                            let _ = ok2
+                        let legacy = join_path(join_path(root, e.name), "plasma.ico")
+                        if legacy != target && (std.sys.Fs.exists(legacy) ?? false) {
+                            // re-read the source so nothing is cloned inside the loop
+                            match try { std.sys.Fs.read(icon_src)? } {
+                                .Ok(b) => {
+                                    let ok2 = update_write_icon(legacy, b)
+                                    let _ = ok2
+                                },
+                                .Err(_) => (),
+                            }
                         }
                     }
                 }
