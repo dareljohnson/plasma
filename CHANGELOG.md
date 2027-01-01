@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.42] - 2027-01-01
+
+### Added
+
+- add remote MCP servers over Streamable HTTP from the prompt — /mcp add --transport http, --scope user, --header (#201)
+
 ## [v0.2.41] - 2027-01-01
 
 ### Changed
