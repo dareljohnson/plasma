@@ -3072,6 +3072,31 @@ test "transcript puts one blank line of space between chat turns (#206)" {
     assert hist[5] == "ok read_file · ok"
 }
 
+test "Esc interrupts a running turn; a command list is dismissed first (#223)" {
+    let state = tui_state_new()
+    state.busy = true
+    state.status = "thinking...".clone()
+    state.input = "/".clone()
+    tui_refresh_suggest(mut state)
+    assert state.suggest.len() > 0
+    // first Esc while the command list is open only dismisses the list
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert state.suggest.len() == 0
+    assert !state.cancel_requested
+    assert state.input == "/"
+    // the next Esc asks the stream to cancel the turn and keeps the typed text
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+    assert state.cancel_requested
+    assert state.status == "cancelling..."
+    assert state.input == "/"
+    // when idle, Esc only clears the prompt (no cancel)
+    let idle = tui_state_new()
+    idle.input = "hello".clone()
+    let _ = tui_key_step(mut idle, tui_key(terminal.KEY_ESCAPE))
+    assert !idle.cancel_requested
+    assert idle.input.len() == 0
+}
+
 priv fn tui_lock_try(path: str) -> u8 needs { std.sys.Fs } {
     let r: Result<u8, std.sys.IoError> = try { std.sys.Fs.with_lock(path.clone(), .ExclusiveNonBlocking, { => 1u8 })? }
     match move r {

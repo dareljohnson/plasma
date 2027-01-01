@@ -267,6 +267,9 @@ pub struct TuiState {
     pub queue: Vec<str>
     /// True after the first Ctrl+C with no selection: the next Ctrl+C quits (#196).
     pub quit_armed: bool
+    /// Esc pressed while a turn runs (#223): the stream's activity tick returns false and the
+    /// request is cancelled; cleared when the turn starts and when it ends.
+    pub cancel_requested: bool
     /// Keyboard copy selection (#196): Up/Down pick transcript lines, Enter copies, Esc cancels.
     pub sel_mode: bool
 }
@@ -384,6 +387,7 @@ pub fn tui_state_new() -> TuiState {
         restart: false,
         queue: [],
         quit_armed: false,
+        cancel_requested: false,
         sel_mode: false,
     }
 }
@@ -1698,12 +1702,15 @@ pub fn tui_activity_line(s: TuiState) -> str {
 }
 
 /// Quiet-slice tick during a streaming model call: advance the activity spinner and repaint.
-priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) needs { std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+/// Tick called by the model stream while it waits for data. Polls the keyboard (typing queues,
+/// #195), advances the activity line and repaints. Returns false when Esc asked to cancel the
+/// turn (#223) — the stream then fails with "request cancelled" and the turn ends as cancelled.
+priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) -> bool needs { std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     std.sync.Shared.with_mutex(ui, { mut u => {
-        // Read what the user types while the turn runs (#195): it edits the prompt and queues.
         let _ = tui_busy_input(mut u)
         tui_activity_advance(mut u.state, std.sys.Clock.now() / 1_000_000)
         tui_paint(mut u)
+        !u.state.cancel_requested
     } })
 }
 /// Inner text width of the prompt box at terminal width `cols` (#176): the root padding (1 col
@@ -2692,6 +2699,19 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         return .Idle
     }
     if code == terminal.KEY_ESCAPE {
+        if s.busy {
+            // Esc interrupts the running turn (#223): the next activity tick cancels the request
+            // and the turn ends with "cancelled", ready for the next prompt. With the command
+            // list open the first Esc only dismisses it.
+            if s.suggest.len() > 0 {
+                s.suggest = []
+                s.suggest_index = 0
+            } else {
+                s.cancel_requested = true
+                s.status = "cancelling...".clone()
+            }
+            return .Idle
+        }
         if s.suggest.len() > 0 {
             // Dismiss the command list only; the typed text stays (editing reopens the list).
             s.suggest = []
@@ -3323,6 +3343,7 @@ priv fn tui_turn_with(
           terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     std.sync.Shared.with_mutex(ui, { mut u => {
         u.state.busy = true
+        u.state.cancel_requested = false
         u.state.streaming = false
         u.state.status = "thinking...".clone()
         tui_activity_start(mut u.state, "Thinking".clone(), std.sys.Clock.now() / 1_000_000)
@@ -3363,6 +3384,7 @@ priv fn tui_turn_with(
     }
     std.sync.Shared.with_mutex(ui, { mut u => {
         u.state.busy = false
+        u.state.cancel_requested = false
         u.state.streaming = false
         u.state.status = status_text.clone()
         if err_line.len() > 0 {
