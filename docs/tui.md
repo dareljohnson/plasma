@@ -75,6 +75,10 @@ complete, Enter to run the highlighted command).
 - **Ask modal** — the `ask_user_question` tool: press the number of an option, `Esc` / `0`
   cancels.
 
+Dialogs widen with the terminal: up to 120 columns with a 2-column margin on wide terminals, so
+the longer slash-command rows (for example in `/help`, `/mcp` and `/cost`) stay readable, and
+they shrink to fit small terminals (#229).
+
 ## The `/config` view
 
 | Row | Enter |

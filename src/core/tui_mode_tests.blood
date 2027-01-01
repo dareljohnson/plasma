@@ -3071,3 +3071,40 @@ test "transcript puts one blank line of space between chat turns (#206)" {
     assert hist[4] == "● Read"
     assert hist[5] == "ok read_file · ok"
 }
+
+test "dialogs widen with the terminal up to 120 columns (#229)" {
+    assert tui_dialog_max_width(160) == 120
+    assert tui_dialog_max_width(130) == 120
+    assert tui_dialog_max_width(120) == 116
+    assert tui_dialog_max_width(100) == 96
+    assert tui_dialog_max_width(80) == 76
+    assert tui_dialog_max_width(30) == 28
+    assert tui_dialog_max_width(8) == 8
+    // the rendered dialog is wider than the old fixed 78 columns on a wide terminal
+    let state = tui_state_new()
+    state.modal = 3
+    let app = tui.TestApp.new<TuiMsg>(130, 30)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let top: str = ""
+    for r in 0..30 {
+        let row = app.row(r)
+        if row.contains("╭") {
+            top = row.trim().clone()
+        }
+    }
+    assert top.len() > 100
+    // and still fits a small terminal
+    let narrow = tui.TestApp.new<TuiMsg>(60, 30)
+    narrow.draw { mut v => tui_draw(state.clone(), mut v) }
+    let top2: str = ""
+    for r in 0..30 {
+        let row = narrow.row(r)
+        if row.contains("╭") {
+            top2 = row.trim().clone()
+        }
+    }
+    assert top2.len() >= 50
+    // box-drawing characters are 3 bytes each: 50..60 columns is 150..180 bytes
+    assert top2.len() >= 150
+    assert top2.len() <= 180
+}
