@@ -13,6 +13,16 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.43] - 2027-01-01
+
+### Added
+
+- install skills from GitHub repositories like plugins — /skills install owner/repo[:subdir], --user, --force (#203)
+
+### Fixed
+
+- one blank line of space between chat turns and tool steps (#206)
+
 ## [v0.2.42] - 2027-01-01
 
 ### Added
