@@ -76,6 +76,45 @@ priv fn config_doc_int_u64(doc: toml.Value, key: str) -> Option<u64> {
     .None
 }
 
+/// API key saved for endpoint `name` under `[api_keys]` in a config file text (#180).
+pub fn config_doc_api_key(text: Option<str>, name: str) -> Option<str> {
+    let t = match text {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if t.trim().len() == 0 {
+        return .None
+    }
+    let doc = match try { toml.parse(t.clone())? } {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    if doc.get_table("api_keys") is .Some(tbl) {
+        if tbl.get_str(name.clone()) is .Some(v) {
+            if v.len() > 0 {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// API key for an endpoint (#180): its environment variable first, then ANTHROPIC_AUTH_TOKEN
+/// for Anthropic, then the key saved under `[api_keys] <name>` in the global profile config.
+pub fn config_api_key_for(name: str, kind: ProviderKind, key_env: str, env: std.sys.EnvMap, global_text: Option<str>) -> Option<str> {
+    if key_env.len() > 0 {
+        if config_env_str(env.clone(), key_env) is .Some(k) {
+            return .Some(k)
+        }
+    }
+    if kind is .Anthropic {
+        if config_env_str(env, "ANTHROPIC_AUTH_TOKEN") is .Some(k) {
+            return .Some(k)
+        }
+    }
+    config_doc_api_key(global_text, name)
+}
+
 pub fn config_load_doc(text: str) -> ConfigDoc fails { ConfigError } {
     if text.trim().len() == 0 {
         return config_doc_empty()
@@ -201,7 +240,7 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
         .Some(t) => config_load_doc(t)?,
         .None => config_doc_empty(),
     }
-    let global = match global_text {
+    let global = match global_text.clone() {
         .Some(t) => config_load_doc(t)?,
         .None => config_doc_empty(),
     }
@@ -256,14 +295,7 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
     }
 
     let key_env: str = ep.key_env.clone()
-    let api_key: Option<str> = if key_env == "" {
-        .None
-    } else {
-        match config_env_str(env, key_env) {
-            .Some(k) => .Some(k),
-            .None => if kind is .Anthropic { config_env_str(env, "ANTHROPIC_AUTH_TOKEN") } else { .None },
-        }
-    }
+    let api_key: Option<str> = config_api_key_for(endpoint_name.clone(), kind, key_env.clone(), env.clone(), global_text.clone())
     let launcher_supplies_base: bool = if kind is .Anthropic { anthropic_base_env is .Some(_) } else { openai_base_env is .Some(_) }
     if !(kind is .Fake) && ep.key_required && !launcher_supplies_base && api_key.is_none() {
         fail ConfigError { message: "missing API key: set $$${key_env}" }
@@ -316,14 +348,14 @@ pub fn config_resolve(move cli: CliOptions, env: std.sys.EnvMap, project_text: O
 /// defaults chosen from the environment (endpoint, key when present, empty model) so the TUI can
 /// start and the user configures everything from inside it.
 pub fn config_resolve_interactive(move cli: CliOptions, env: std.sys.EnvMap, project_text: Option<str>, global_text: Option<str>, cwd: str) -> Settings {
-    let outcome: Result<Settings, ConfigError> = try { config_resolve(move cli, env, project_text, global_text, cwd.clone())? }
+    let outcome: Result<Settings, ConfigError> = try { config_resolve(move cli, env.clone(), project_text, global_text.clone(), cwd.clone())? }
     match outcome {
         .Ok(s) => s,
-        .Err(_) => config_interactive_defaults(env, cwd),
+        .Err(_) => config_interactive_defaults(env, cwd, global_text),
     }
 }
 
-priv fn config_interactive_defaults(env: std.sys.EnvMap, cwd: str) -> Settings {
+priv fn config_interactive_defaults(env: std.sys.EnvMap, cwd: str, global_text: Option<str>) -> Settings {
     let ep: Endpoint = if config_env_str(env, "OLLAMA_HOST") is .Some(_) {
         Endpoint { name: "ollama".clone(), kind: .OpenAi, base_url: config_ollama_base(config_env_str(env, "OLLAMA_HOST") ?? ""), key_env: "OLLAMA_API_KEY".clone(), key_required: false, model: "".clone(), auto_model: true, is_builtin: true }
     } else if config_env_str(env, "ANTHROPIC_API_KEY") is .Some(_) {
@@ -331,7 +363,7 @@ priv fn config_interactive_defaults(env: std.sys.EnvMap, cwd: str) -> Settings {
     } else {
         Endpoint { name: "openai".clone(), kind: .OpenAi, base_url: config_env_str(env, "OPENAI_BASE_URL") ?? "https://api.openai.com/v1".clone(), key_env: "OPENAI_API_KEY".clone(), key_required: true, model: "".clone(), auto_model: false, is_builtin: true }
     }
-    let api_key: Option<str> = if ep.key_env.len() > 0 { config_env_str(env, ep.key_env.clone()) } else { .None }
+    let api_key: Option<str> = config_api_key_for(ep.name.clone(), ep.kind, ep.key_env.clone(), env.clone(), global_text)
     Settings {
         endpoint_name: ep.name.clone(),
         kind: ep.kind,
@@ -367,7 +399,7 @@ pub fn config_switch_endpoint(settings: Settings, name: str, project_text: Optio
     out.kind = ep.kind
     out.base_url = ep.base_url.clone()
     out.key_env = ep.key_env.clone()
-    out.api_key = if ep.key_env.len() > 0 { config_env_str(env, ep.key_env.clone()) } else { .None }
+    out.api_key = config_api_key_for(ep.name.clone(), ep.kind, ep.key_env.clone(), env.clone(), global_text.clone())
     out.auto_model = ep.auto_model
     if ep.model.len() > 0 {
         out.model = ep.model.clone()

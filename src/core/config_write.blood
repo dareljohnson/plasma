@@ -148,3 +148,139 @@ pub fn config_project_set_mcp(project_dir: str, servers: Vec<McpServerSpec>) -> 
         .Err(_) => false,
     }
 }
+
+/// One `"name" = "value"` line of the `[api_keys]` table (#180).
+priv fn config_api_key_line(name: str, value: str) -> str {
+    let l: str = json_quote(name.clone())
+    l.push(" = ")
+    l.push(json_quote(value.clone()))
+    l
+}
+
+/// True when `line` assigns `name` (quoted or bare key) inside the `[api_keys]` table (#180).
+priv fn config_toml_api_key_match(line: str, name: str) -> bool {
+    let t = line.trim()
+    let quoted: str = json_quote(name.clone())
+    if t.starts_with(quoted.clone()) {
+        let rest = t[quoted.len()..t.len()].trim()
+        return rest.starts_with("=")
+    }
+    config_toml_line_key(line, name)
+}
+
+/// Set `name = "value"` in the `[api_keys]` table of a TOML text (#180): replaces the entry,
+/// inserts it into an existing `[api_keys]` table (right after the header) or appends a new
+/// `[api_keys]` table. All other content is kept.
+pub fn config_toml_set_api_key(text: str, name: str, value: str) -> str {
+    let lines = text.split("\n")
+    let nm: str = name.clone()
+    let new_line = config_api_key_line(name.clone(), value.clone())
+    let header: i64 = -1
+    let found: i64 = -1
+    let in_keys: bool = false
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("[") {
+            in_keys = t == "[api_keys]"
+            if in_keys {
+                header = i.to_i64()
+            }
+        } else if in_keys && found < 0 && config_toml_api_key_match(lines[i].clone(), nm) {
+            found = i.to_i64()
+        }
+    }
+    if found >= 0 {
+        let fi = found.to_u64()
+        let out: Vec<str> = []
+        for i in 0..lines.len() {
+            if i == fi {
+                out.push(new_line.clone())
+            } else {
+                out.push(lines[i].clone())
+            }
+        }
+        return std.text.join(out, "\n")
+    }
+    if header >= 0 {
+        let hi = header.to_u64()
+        let out: Vec<str> = []
+        for i in 0..lines.len() {
+            out.push(lines[i].clone())
+            if i == hi {
+                out.push(new_line.clone())
+            }
+        }
+        return std.text.join(out, "\n")
+    }
+    let n = lines.len()
+    while n > 0 && lines[n - 1].trim().len() == 0 {
+        n -= 1
+    }
+    let out: Vec<str> = []
+    for i in 0..n {
+        out.push(lines[i].clone())
+    }
+    if n > 0 {
+        out.push("".clone())
+    }
+    out.push("[api_keys]".clone())
+    out.push(new_line.clone())
+    let joined = std.text.join(out, "\n")
+    joined.push("\n")
+    joined
+}
+
+/// Remove `name` from the `[api_keys]` table of a TOML text (#180); other content is kept.
+pub fn config_toml_remove_api_key(text: str, name: str) -> str {
+    let lines = text.split("\n")
+    let out: Vec<str> = []
+    let nm: str = name.clone()
+    let in_keys: bool = false
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("[") {
+            in_keys = t == "[api_keys]"
+            out.push(lines[i].clone())
+        } else if in_keys && config_toml_api_key_match(lines[i].clone(), nm) {
+            // drop the saved key line
+        } else {
+            out.push(lines[i].clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Save the API key for endpoint `name` in the global profile `<global_dir>/config.toml`
+/// (#180). Returns false when the file cannot be written.
+pub fn config_global_set_api_key(global_dir: str, name: str, value: str) -> bool needs { std.sys.Fs } {
+    let path = join_path(global_dir.clone(), "config.toml".clone())
+    let current = fs_read_text_opt(path.clone()) ?? ""
+    let next = config_toml_set_api_key(current, name, value)
+    match try { std.sys.Fs.make_dir_all(global_dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    match try { std.sys.Fs.write(path, std.bytes.of_str(next))? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Remove the saved API key for endpoint `name` from the global profile config (#180).
+/// Returns false when the file cannot be written.
+pub fn config_global_remove_api_key(global_dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let path = join_path(global_dir.clone(), "config.toml".clone())
+    let current = fs_read_text_opt(path.clone()) ?? ""
+    let next = config_toml_remove_api_key(current, name)
+    match try { std.sys.Fs.write(path, std.bytes.of_str(next))? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// The API key saved in the global profile for endpoint `name`, if any (#180).
+pub fn config_global_api_key(global_dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = join_path(global_dir.clone(), "config.toml".clone())
+    let text = fs_read_text_opt(path.clone()) ?? ""
+    config_doc_api_key(.Some(text), name)
+}
