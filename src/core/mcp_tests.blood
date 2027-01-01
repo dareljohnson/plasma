@@ -172,7 +172,7 @@ test "mcp servers parse from [[mcp]], project overrides global, empty manager is
     assert merged.len() == 2
     assert merged[0].command == "proj-cmd"
     assert merged[1].name == "extra"
-    provide { std.sys.Host } {
+    provide { http.Client.Host, http.tls.Live } {
         let mgr = mcp_manager_new()
         assert mcp_manager_specs(mgr).len() == 0
         assert mcp_manager_status_text(mgr).contains("no MCP servers configured")
@@ -227,4 +227,234 @@ test "mcp initialize params are valid JSON with the clientInfo version" {
         return
     }
     assert valid
+}
+
+test "mcp http entries parse from [[mcp]] with transport, url and headers (#201)" {
+    let text = "[[mcp]]\nname = \"producthunt\"\ntransport = \"http\"\nurl = \"https://mcp.producthunt.com/mcp\"\nheaders = [\"Authorization: Bearer abc\", \"X-Test: 1\"]\n\n[[mcp]]\nname = \"local\"\ncommand = \"node\"\nargs = [\"s.js\"]\n\n[[mcp]]\nname = \"badurl\"\ntransport = \"http\"\nurl = \"ftp://x\"\n\n[[mcp]]\nname = \"badtr\"\ntransport = \"websocket\"\ncommand = \"x\"\n"
+    let parsed = parse_mcp_servers(text)
+    assert parsed.len() == 2
+    assert parsed[0].name == "producthunt"
+    assert parsed[0].transport is .Http
+    assert parsed[0].url == "https://mcp.producthunt.com/mcp"
+    assert parsed[0].headers.len() == 2
+    assert parsed[0].headers[0] == "Authorization: Bearer abc"
+    assert parsed[1].name == "local"
+    assert parsed[1].transport is .Stdio
+    assert parsed[1].command == "node"
+    // transport names round-trip; unknown names are rejected
+    match McpTransport.parse("http".clone()) {
+        .Some(.Http) => (),
+        _ => assert false,
+    }
+    match McpTransport.parse("streamable-http".clone()) {
+        .Some(.Http) => (),
+        _ => assert false,
+    }
+    match McpTransport.parse("stdio".clone()) {
+        .Some(.Stdio) => (),
+        _ => assert false,
+    }
+    assert McpTransport.parse("nope".clone()) is .None
+    assert McpTransport.name(.Http) == "http"
+    assert McpTransport.name(.Stdio) == "stdio"
+    // header lines parse as "Name: Value"
+    let hp = mcp_parse_header("Authorization: Bearer abc".clone())
+    let .Some(h) = hp else {
+        assert false
+        return
+    }
+    assert h.0 == "Authorization"
+    assert h.1 == "Bearer abc"
+    assert mcp_parse_header("no-colon".clone()) is .None
+    assert mcp_parse_header(": v".clone()) is .None
+    assert mcp_parse_header("Name:".clone()) is .None
+}
+
+test "mcp_with_spec replaces by name and mcp_without_spec removes (#201)" {
+    let base: Vec<McpServerSpec> = [McpServerSpec { name: "a".clone(), command: "a-cmd".clone(), args: [] }]
+    let added = mcp_with_spec(base.clone(), McpServerSpec { name: "b".clone(), command: "".clone(), args: [], transport: .Http, url: "https://x.test/mcp".clone() })
+    assert added.len() == 2
+    assert added[1].name == "b"
+    assert added[1].url == "https://x.test/mcp"
+    let replaced = mcp_with_spec(added.clone(), McpServerSpec { name: "b".clone(), command: "".clone(), args: [], transport: .Http, url: "https://y.test/mcp".clone() })
+    assert replaced.len() == 2
+    assert replaced[1].url == "https://y.test/mcp"
+    let gone = mcp_without_spec(replaced.clone(), "a".clone())
+    assert gone.len() == 1
+    assert gone[0].name == "b"
+}
+
+priv struct McpHttpReply {
+    pub status: u16 = 200,
+    pub content_type: str = "application/json",
+    pub body: str = "",
+    pub session_id: str = "",
+}
+
+priv fn mcp_test_content_length(head: str) -> u64 {
+    for line in head.lines() {
+        let l = line.trim()
+        if l.starts_with("content-length:") || l.starts_with("Content-Length:") {
+            let idx = l.find(":") ?? 0
+            let v = l[idx + 1..].trim()
+            return std.num.parse_u64(v.clone()) ?? 0
+        }
+    }
+    0
+}
+
+/// Loopback stand-in for an MCP Streamable HTTP server (#201): accept `replies.len()`
+/// connections, read each request (headers + body) and answer it; returns the request texts.
+priv fn mcp_http_serve(listener: std.os.Fd, replies: Vec<McpHttpReply>) -> Vec<str> needs { std.sys.Net } {
+    let recorded: Vec<str> = []
+    for i in 0..replies.len() {
+        let acc = try { std.sys.Net.accept(listener)? }
+        let conn = match move acc {
+            .Ok(c) => c,
+            .Err(_) => continue,
+        }
+        let buf = std.bytes.Bytes.new()
+        let need: u64 = 0
+        let have_headers = false
+        let rounds: u64 = 0
+        while rounds < 500 {
+            rounds += 1
+            let n = std.sys.Net.recv(conn, mut buf) ?? 0
+            if n == 0 {
+                break
+            }
+            if !have_headers {
+                let v = buf.view_of()
+                let p = std.bytes.find(v, 0, v.len(), b"\r\n\r\n")
+                if p < v.len() {
+                    let header_end = p + 4
+                    have_headers = true
+                    let head = buf.to_str_ascii() ?? ""
+                    need = header_end + mcp_test_content_length(head)
+                }
+            }
+            if have_headers && buf.len() >= need {
+                break
+            }
+        }
+        recorded.push(buf.to_str() ?? "")
+        let r = replies[i].clone()
+        let head: str = "HTTP/1.1 "
+        std.text.push_u64(mut head, r.status.to_u64())
+        head.push(" MCP\r\n")
+        if r.session_id.len() > 0 {
+            head.push("mcp-session-id: ")
+            head.push(r.session_id.clone())
+            head.push("\r\n")
+        }
+        if r.content_type.len() > 0 {
+            head.push("content-type: ")
+            head.push(r.content_type.clone())
+            head.push("\r\n")
+        }
+        head.push("content-length: ")
+        std.text.push_u64(mut head, r.body.len())
+        head.push("\r\nconnection: close\r\n\r\n")
+        let _ = try { std.sys.Net.send(conn, head)? }
+        if r.body.len() > 0 {
+            let _ = try { std.sys.Net.send(conn, r.body)? }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    recorded
+}
+
+test "mcp Streamable HTTP server: initialize with session id, tools/list and tools/call (#201)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/mcp"
+        let init_resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"remote\",\"version\":\"1\"}}}"
+        let list_resp = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\",\"description\":\"Search posts\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}]}}"
+        let call_resp = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"found 2 posts\"}],\"isError\":false}}"
+        let replies: Vec<McpHttpReply> = [
+            McpHttpReply { status: 200, content_type: "application/json", body: init_resp.clone(), session_id: "sess-abc".clone() },
+            McpHttpReply { status: 202, content_type: "", body: "" },
+            McpHttpReply { status: 200, content_type: "application/json", body: list_resp.clone() },
+            McpHttpReply { status: 200, content_type: "application/json", body: init_resp.clone(), session_id: "sess-def".clone() },
+            McpHttpReply { status: 202, content_type: "", body: "" },
+            McpHttpReply { status: 200, content_type: "application/json", body: call_resp.clone() },
+        ]
+        let (status_text, out, rec): (str, ToolOutcome, Vec<str>) = scope {
+            let srv = fork { mcp_http_serve(listener, replies) }
+            let mgr = mcp_manager_new()
+            let spec = McpServerSpec { name: "ph".clone(), command: "".clone(), args: [], transport: .Http, url: url.clone(), headers: ["Authorization: Bearer tok".clone()] }
+            mcp_manager_connect(mut mgr, spec.clone())
+            let out = mcp_manager_call(mgr, "mcp__ph__search".clone(), "{\"q\":\"plasma\"}".clone())
+            let rec = std.tasks.Task.join_ok(move srv)
+            (mcp_manager_status_text(mgr), out, rec)
+        }
+        assert status_text.contains("ph: connected (1 tools)")
+        assert !out.is_error
+        assert out.content == "found 2 posts"
+        assert rec.len() == 6
+        let r0 = std.text.lower(rec[0].clone())
+        assert r0.contains("post /mcp")
+        assert r0.contains("\"method\":\"initialize\"")
+        assert r0.contains("authorization: bearer tok")
+        assert r0.contains("accept: application/json, text/event-stream")
+        assert r0.contains("mcp-protocol-version: 2025-06-18")
+        let r1 = std.text.lower(rec[1].clone())
+        assert r1.contains("notifications/initialized")
+        let r2 = std.text.lower(rec[2].clone())
+        assert r2.contains("\"method\":\"tools/list\"")
+        assert r2.contains("mcp-session-id: sess-abc")
+        let r5 = std.text.lower(rec[5].clone())
+        assert r5.contains("\"method\":\"tools/call\"")
+        assert r5.contains("\"arguments\":{\"q\":\"plasma\"}")
+        assert r5.contains("mcp-session-id: sess-def")
+    }
+}
+
+test "mcp Streamable HTTP server: SSE responses deliver the JSON-RPC reply (#201)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/mcp"
+        let init_resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"remote\",\"version\":\"1\"}}}"
+        let list_resp = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\",\"description\":\"Search posts\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+        let sse: str = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\ndata: "
+        sse.push(list_resp.clone())
+        sse.push("\n\n")
+        let replies: Vec<McpHttpReply> = [
+            McpHttpReply { status: 200, content_type: "application/json", body: init_resp.clone(), session_id: "s1".clone() },
+            McpHttpReply { status: 202, content_type: "", body: "" },
+            McpHttpReply { status: 200, content_type: "text/event-stream", body: sse.clone() },
+        ]
+        let status_text: str = scope {
+            let srv = fork { mcp_http_serve(listener, replies) }
+            let mgr = mcp_manager_new()
+            mcp_manager_connect(mut mgr, McpServerSpec { name: "sse".clone(), command: "".clone(), args: [], transport: .Http, url: url.clone() })
+            let _ = std.tasks.Task.join_ok(move srv)
+            mcp_manager_status_text(mgr)
+        }
+        assert status_text.contains("sse: connected (1 tools)")
+    }
+}
+
+test "mcp HTTP errors are reported per server and never abort the run (#201)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/mcp"
+        let replies: Vec<McpHttpReply> = [McpHttpReply { status: 401, content_type: "text/plain", body: "unauthorized".clone() }]
+        let status_text: str = scope {
+            let srv = fork { mcp_http_serve(listener, replies) }
+            let mgr = mcp_manager_new()
+            mcp_manager_connect(mut mgr, McpServerSpec { name: "ph".clone(), command: "".clone(), args: [], transport: .Http, url: url.clone() })
+            let _ = std.tasks.Task.join_ok(move srv)
+            mcp_manager_status_text(mgr)
+        }
+        assert status_text.contains("ph: failed: MCP: HTTP 401: unauthorized")
+        // a failed server stays listed but its tools are not offered
+        assert status_text.contains("ph")
+    }
 }
