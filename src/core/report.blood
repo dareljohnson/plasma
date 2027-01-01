@@ -169,19 +169,23 @@ priv fn report_build(message: str, workspace: str, env: std.sys.EnvMap, timezone
     ReportInfo { title, body }
 }
 
-priv fn report_issue_payload(info: ReportInfo) -> str {
+priv fn report_issue_payload(info: ReportInfo, label: str) -> str {
     let out: str = "{\"title\":"
     out.push(json_quote(info.title))
     out.push(",\"body\":")
     out.push(json_quote(info.body))
-    out.push(",\"labels\":[\"auto-report\"]}")
+    out.push(",\"labels\":[")
+    out.push(json_quote(label))
+    out.push("]}")
     out
 }
 
-priv fn report_issue_url(repo: str, info: ReportInfo) -> str {
+priv fn report_issue_url(repo: str, label: str, info: ReportInfo) -> str {
     let out: str = "https://github.com/"
     out.push(repo)
-    out.push("/issues/new?labels=auto-report&title=")
+    out.push("/issues/new?labels=")
+    out.push(url_encode(label))
+    out.push("&title=")
     out.push(url_encode(info.title))
     out.push("&body=")
     out.push(url_encode(info.body))
@@ -273,8 +277,8 @@ priv fn report_token(env: std.sys.EnvMap) -> Option<str> {
 }
 
 /// Save the report under `<project_dir>/error-reports/`; returns the path ("" on failure).
-priv fn report_save(project_dir: str, info: ReportInfo) -> str needs { std.sys.Fs } {
-    let dir = join_path(project_dir.clone(), "error-reports")
+priv fn report_save(project_dir: str, dir_name: str, info: ReportInfo) -> str needs { std.sys.Fs } {
+    let dir = join_path(project_dir.clone(), dir_name)
     match try { std.sys.Fs.make_dir_all(dir.clone())? } {
         .Ok(_) => (),
         .Err(_) => return "",
@@ -293,13 +297,24 @@ priv fn report_save(project_dir: str, info: ReportInfo) -> str needs { std.sys.F
     }
 }
 
+/// Where a report issue goes: the project dir that keeps the saved copies, the folder name
+/// under it, the GitHub label on the issue, the API base and the repository ("error-reports" /
+/// "auto-report" for error reports, "feedback" / "feedback" for /feedback, #175).
+priv struct ReportTarget {
+    pub project_dir: str
+    pub dir_name: str
+    pub label: str
+    pub api_base: str
+    pub repo: str
+}
+
 /// Create the GitHub issue when `token` is set, else return a prefilled issue link plus the saved copy.
-priv fn report_submit(project_dir: str, api_base: str, repo: str, token: Option<str>, info: ReportInfo) -> ReportOutcome
+priv fn report_submit(target: ReportTarget, token: Option<str>, info: ReportInfo) -> ReportOutcome
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
-    let saved = report_save(project_dir, info.clone())
+    let saved = report_save(target.project_dir.clone(), target.dir_name.clone(), info.clone())
     if token is .Some(tok) {
-        let base_end = api_base.trim().len()
-        let base = api_base.trim()
+        let base_end = target.api_base.trim().len()
+        let base = target.api_base.trim()
         let url: str = ""
         url.push(base.clone())
         if base.ends_with("/") {
@@ -307,12 +322,12 @@ priv fn report_submit(project_dir: str, api_base: str, repo: str, token: Option<
             url = trimmed.to_owned()
         }
         url.push("/repos/")
-        url.push(repo.clone())
+        url.push(target.repo.clone())
         url.push("/issues")
         let cleartext = url.starts_with("http://")
         let req0 = http.ClientRequest.post(url)
             .with_timeout(http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 8_000, idle_ms: 5_000 })
-            .with_text_body(report_issue_payload(info.clone()))
+            .with_text_body(report_issue_payload(info.clone(), target.label.clone()))
         let req1 = match try { req0.with_header("content-type", "application/json")? } {
             .Ok(r) => r,
             .Err(_) => return .Failed { message: "could not build the request" },
@@ -348,11 +363,11 @@ priv fn report_submit(project_dir: str, api_base: str, repo: str, token: Option<
             if html.len() > 0 {
                 return .Created { url: html }
             }
-            return .Created { url: "https://github.com/$repo/issues" }
+            return .Created { url: "https://github.com/${target.repo}/issues" }
         }
         return .Failed { message: provider_http_error(status, text) }
     }
-    .NeedsUser { url: report_issue_url(repo, info), saved_path: saved }
+    .NeedsUser { url: report_issue_url(target.repo, target.label, info), saved_path: saved }
 }
 
 /// Best-effort error report: never fails the caller and never changes its exit code. Nothing is
@@ -368,7 +383,14 @@ priv fn report_failure(project_dir: str, workspace: str, message: str, env: std.
     let info = report_build(message, workspace, env, timezone, email, git_name)
     let api = report_env(env, "PLASMA_GITHUB_API")
     let api_base = if api.len() > 0 { api } else { "https://api.github.com".clone() }
-    let outcome = report_submit(project_dir, api_base, report_repo(env), report_token(env), info)
+    let target = ReportTarget {
+        project_dir: project_dir.clone(),
+        dir_name: "error-reports".clone(),
+        label: "auto-report".clone(),
+        api_base,
+        repo: report_repo(env.clone()),
+    }
+    let outcome = report_submit(target, report_token(env), info)
     match outcome {
         .Created { url } => {
             std.sys.Stdio.eprintln("plasma: error report filed: $url")
