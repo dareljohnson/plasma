@@ -13,6 +13,13 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.55] - 2027-01-01
+
+### Added
+
+- show what loaded at startup and add /status (#261)
+- jump to the end (and top) of the transcript with End / Home (#259)
+
 ## [v0.2.54] - 2027-01-01
 
 ### Fixed
