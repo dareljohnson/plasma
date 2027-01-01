@@ -337,9 +337,12 @@ pub struct TuiState {
     /// Next time (ms, Clock.now() / 1e6) the idle TUI polls GitHub Releases for a newer release;
     /// 0 = polling off (#237).
     pub update_next_ms: u64
-    /// Tag of a release that has been downloaded, verified and put in place; the TUI restarts
-    /// into it when idle (#237). Empty when no update is ready.
+    /// Tag of a release that has been downloaded, verified and put in place; the TUI asks
+    /// before restarting into it (#237, #265). Empty when no update is ready.
     pub update_ready_tag: str
+    /// True after the user answered "later" to the update-ready dialog (#265): it is not
+    /// shown again this session and `/restart` remains the way to switch.
+    pub update_dismissed: bool
 }
 
 /// Normalized transcript selection bounds: from (start) to (end), inclusive lines.
@@ -462,6 +465,7 @@ pub fn tui_state_new() -> TuiState {
         workspace: "".clone(),
         update_next_ms: 0,
         update_ready_tag: "".clone(),
+        update_dismissed: false,
     }
 }
 
@@ -1458,6 +1462,10 @@ pub fn tui_line_options(line: str, th: tui.Theme) -> tui.TextOptions {
     if line.starts_with("warning: ") || line.starts_with("No model configured") {
         return tui.TextOptions { foreground: th.warn.foreground }
     }
+    if line.starts_with("update: ") {
+        // #265: update notices (available / installed / progress) stand out in the warn colour.
+        return tui.TextOptions { foreground: th.warn.foreground }
+    }
     if line.starts_with("> ") {
         return tui.TextOptions { foreground: th.link.foreground, bold: true }
     }
@@ -2267,11 +2275,21 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             if s.update_ready_tag.len() > 0 {
                 v.span(" · update ready ".clone(), tui.Style { foreground: th.warn.foreground, bold: true })
                 v.span(tui_sanitize(s.update_ready_tag.clone()), tui.Style { foreground: th.warn.foreground })
+                v.span(" · /restart".clone(), tui.Style { foreground: th.warn.foreground })
             }
         }
         v.text("Enter send · Tab complete · Shift+Tab mode · /help · /quit · Ctrl-C twice quits", .{ foreground: th.quiet.foreground })
     }
-    if s.modal == 7 {
+    if s.modal == 8 {
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
+            v.text("Update ready — restart Plasma?".clone(), .{ foreground: th.accent.foreground, bold: true })
+            let l: str = "Update "
+            l.push(tui_sanitize(s.update_ready_tag.clone()))
+            l.push(" is installed. Restart now to use it?")
+            v.text(tui_sanitize(l), .{ foreground: th.text.foreground })
+            v.text("Enter — restart now  ·  Esc — later (/restart any time)".clone(), .{ foreground: th.quiet.foreground })
+        }
+    } else if s.modal == 7 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text(tui_sanitize(s.info_title.clone()), .{ foreground: th.accent.foreground, bold: true })
             let row = s.info_scroll
@@ -2821,6 +2839,9 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
     if s.modal == 7 {
         if s.info_title.starts_with("Tasks ·") && code != terminal.KEY_ESCAPE { return bg_key(mut s, code) }
         return tui_info_key(mut s, code)
+    }
+    if s.modal == 8 {
+        return tui_update_modal_key(mut s, code)
     }
     if s.modal != 0 {
         return .Idle
@@ -6029,10 +6050,45 @@ pub fn tui_update_poll_due(busy: bool, modal: u8, ready_tag: str, next_ms: u64, 
     !busy && modal == 0 && ready_tag.len() == 0 && next_ms > 0 && now_ms >= next_ms
 }
 
-/// #237: true when an applied update may restart the TUI now: an update is ready, no turn is
-/// running, no dialog is open and the prompt is empty (nothing typed is lost).
-pub fn tui_update_restart_now(ready_tag: str, busy: bool, modal: u8, input: str) -> bool {
-    ready_tag.len() > 0 && !busy && modal == 0 && input.len() == 0
+/// #265: true when the update-ready confirmation dialog (modal 8) should open: an update is
+/// installed, the session is idle (no turn running, no dialog open, no queued prompts, the
+/// prompt empty so nothing typed is lost) and the user has not answered "later" yet. Plasma
+/// never restarts on its own — Enter in the dialog restarts, Esc keeps working.
+priv fn tui_update_prompt_due(ready_tag: str, busy: bool, modal: u8, input: str, queued: u64, dismissed: bool) -> bool {
+    ready_tag.len() > 0 && !dismissed && !busy && modal == 0 && input.len() == 0 && queued == 0
+}
+
+/// Transcript notice #265: an available release is being downloaded in the background.
+pub fn tui_update_available_line(tag: str) -> str {
+    let l: str = "update: "
+    l.push(tag.clone())
+    l.push(" is available — downloading in the background; Plasma will ask before restarting")
+    l
+}
+
+/// Transcript notice #265: the release is installed; the user decides when to restart.
+pub fn tui_update_installed_line(tag: str) -> str {
+    let l: str = "update: "
+    l.push(tag.clone())
+    l.push(" installed — restart when you are ready (/restart, or press Enter when asked)")
+    l
+}
+
+/// Keys while the update-ready confirmation dialog (modal 8) is open (#265): Enter submits
+/// `/restart` (the app restarts and resumes the session), Esc keeps working and remembers the
+/// answer so the dialog does not come back this session.
+priv fn tui_update_modal_key(mut s: TuiState, code: u32) -> TuiStep {
+    if code == terminal.KEY_ENTER {
+        s.modal = 0
+        return .Submit { text: "/restart".clone() }
+    }
+    if code == terminal.KEY_ESCAPE {
+        s.modal = 0
+        s.update_dismissed = true
+        let l: str = "update: restart later with /restart when you are ready"
+        s.lines.push(l)
+    }
+    .Idle
 }
 
 /// A launch within this window of the previous one is the same double-click (#221, #238).
@@ -6395,32 +6451,41 @@ priv fn tui_main_loop(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, mut rt: Runtim
                 }
             },
         }
-        // #237: poll GitHub Releases while idle. A newer release on an installed copy is
-        // downloaded, SHA-256 verified and put in place; the session then restarts into it when
-        // idle (no turn, no dialog, empty prompt). Dev builds and PLASMA_AUTO_UPDATE=0 do nothing.
+        // #237/#265: poll GitHub Releases while idle. A newer release on an installed copy is
+        // announced, then downloaded, SHA-256 verified and put in place in the background. Plasma
+        // never restarts on its own: when the session is idle the update-ready dialog asks the
+        // user (Enter restarts, Esc keeps working; /restart switches any time). Dev builds and
+        // PLASMA_AUTO_UPDATE=0 do nothing.
         let now_ms = std.sys.Clock.now() / 1_000_000
         let due: bool = std.sync.Shared.with_mutex(ui, { u => tui_update_poll_due(u.state.busy, u.state.modal, u.state.update_ready_tag.clone(), u.state.update_next_ms, now_ms) })
         if due {
             let interval = update_poll_interval_s(std.sys.Env.snapshot())
             std.sync.Shared.with_mutex(ui, { mut u => { u.state.update_next_ms = now_ms + interval * 1000 } })
-            match update_poll_apply(std.sys.Env.snapshot()) {
+            let env_now = std.sys.Env.snapshot()
+            // Alert the user before the download starts (#265).
+            if update_poll_announce(env_now.clone()) is .Some(tag) {
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    u.state.lines.push(tui_update_available_line(tag.clone()))
+                    tui_paint(mut u)
+                } })
+            }
+            match update_poll_apply(env_now) {
                 .Some(tag) => {
                     std.sync.Shared.with_mutex(ui, { mut u => {
                         u.state.update_ready_tag = tag.clone()
-                        let l: str = "update: "
-                        l.push(tag.clone())
-                        l.push(" downloaded — restarting when idle")
-                        u.state.lines.push(l)
+                        u.state.lines.push(tui_update_installed_line(tag.clone()))
                         tui_paint(mut u)
                     } })
                 },
                 .None => (),
             }
         }
-        let restart_now: bool = std.sync.Shared.with_mutex(ui, { u => tui_update_restart_now(u.state.update_ready_tag.clone(), u.state.busy || !u.state.background_status.is_empty(), u.state.modal, u.state.input.clone()) })
-        if restart_now {
-            restart = true
-            quit = true
+        let ask_restart: bool = std.sync.Shared.with_mutex(ui, { u => tui_update_prompt_due(u.state.update_ready_tag.clone(), u.state.busy || !u.state.background_status.is_empty(), u.state.modal, u.state.input.clone(), u.state.queue.len(), u.state.update_dismissed) })
+        if ask_restart {
+            std.sync.Shared.with_mutex(ui, { mut u => {
+                u.state.modal = 8
+                tui_paint(mut u)
+            } })
         }
     }
     restart

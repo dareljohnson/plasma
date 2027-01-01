@@ -125,6 +125,10 @@ summary. Turn the automatic trigger off with `auto_compact = false` in config.to
   across sessions in the global profile's `permissions.txt`), `n` or `Esc` deny.
 - **Ask modal** — the `ask_user_question` tool: press the number of an option, `Esc` / `0`
   cancels.
+- **Update ready dialog** — when a background poll installed a newer release and the session is
+  idle: `Enter` restarts Plasma into the new binary (same as `/restart`), `Esc` keeps working
+  (the status bar keeps `update ready vX.Y.Z · /restart`; the dialog is not shown again this
+  session).
 
 Dialogs widen with the terminal: up to 120 columns with a 2-column margin on wide terminals, so
 the longer slash-command rows (for example in `/help`, `/mcp` and `/cost`) stay readable, and

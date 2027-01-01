@@ -506,12 +506,28 @@ test "update polling: interval, switches and the idle gates (#237)" {
     assert !tui_update_poll_due(false, 0, "v9.9.9".clone(), 1000, 1500)
     assert !tui_update_poll_due(false, 0, "".clone(), 0, 1500)
     assert !tui_update_poll_due(false, 0, "".clone(), 2000, 1500)
-    // restart only when the update is ready, idle, no dialog and the prompt is empty
-    assert tui_update_restart_now("v9.9.9".clone(), false, 0, "".clone())
-    assert !tui_update_restart_now("".clone(), false, 0, "".clone())
-    assert !tui_update_restart_now("v9.9.9".clone(), true, 0, "".clone())
-    assert !tui_update_restart_now("v9.9.9".clone(), false, 6, "".clone())
-    assert !tui_update_restart_now("v9.9.9".clone(), false, 0, "half typed".clone())
+    // #265: the update-ready dialog opens only when the update is installed, the session is
+    // idle, the prompt is empty, nothing is queued and the user has not answered "later"
+    assert tui_update_prompt_due("v9.9.9".clone(), false, 0, "".clone(), 0, false)
+    assert !tui_update_prompt_due("".clone(), false, 0, "".clone(), 0, false)
+    assert !tui_update_prompt_due("v9.9.9".clone(), true, 0, "".clone(), 0, false)
+    assert !tui_update_prompt_due("v9.9.9".clone(), false, 6, "".clone(), 0, false)
+    assert !tui_update_prompt_due("v9.9.9".clone(), false, 0, "half typed".clone(), 0, false)
+    assert !tui_update_prompt_due("v9.9.9".clone(), false, 0, "".clone(), 2, false)
+    assert !tui_update_prompt_due("v9.9.9".clone(), false, 0, "".clone(), 0, true)
+}
+
+test "update notices announce an available release and the install before any restart (#265)" {
+    let a = tui_update_available_line("v9.9.9".clone())
+    assert a.starts_with("update: v9.9.9 is available")
+    assert a.contains("ask before restarting")
+    let b = tui_update_installed_line("v9.9.9".clone())
+    assert b.starts_with("update: v9.9.9 installed")
+    assert b.contains("/restart")
+    // update notices are drawn in the warn colour
+    let th = tui.Theme.dark(std.sys.ColorDepth.Truecolor)
+    assert tui_line_options(a, th).foreground == th.warn.foreground
+    assert tui_line_options(b, th).foreground == th.warn.foreground
 }
 
 test "update polling: a newer release is reported from the releases API, failures are silent (#237)" {
