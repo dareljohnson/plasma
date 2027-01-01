@@ -19,6 +19,7 @@ Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 
 | Document | Contents |
 |---|---|
+| [Changelog](CHANGELOG.md) | Every published release and the changes it shipped (newest first) |
 | [Layout](docs/layout.md) | Repository layout: where the CLI, engine, providers, tools, assets and build files live |
 | [Updating and releases](docs/updating-and-releases.md) | `plasma update`, automatic update delivery, the release gate, grouping PRs and builds into a release, release numbers |
 | [Error reports](docs/error-reports.md) | Automatic GitHub issue reports when Plasma fails (PC info, redaction, tokens) |
