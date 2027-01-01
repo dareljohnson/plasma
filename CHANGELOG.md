@@ -13,6 +13,14 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.36] - 2027-01-01
+
+### Added
+
+- prompt text area grows with wrapped input, up to 3 lines (#176)
+- /feedback slash command sends user feedback to the developer as a GitHub issue (#175)
+- /update slash command runs the self-update and reports it in the transcript (#177)
+
 ## [v0.2.35] - 2027-01-01
 
 ### Fixed
