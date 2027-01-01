@@ -1,0 +1,120 @@
+namespace plasma
+
+priv fn cost_env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs)?
+}
+
+test "built-in model prices match by family prefix, case-insensitively (#157)" {
+    match cost_builtin_price("claude-sonnet-5-6".clone()) {
+        .Some(p) => {
+            assert p.input_nd_per_token == 3000
+            assert p.output_nd_per_token == 15000
+        },
+        .None => assert false,
+    }
+    match cost_builtin_price("GPT-4o-Mini".clone()) {
+        .Some(p) => {
+            assert p.input_nd_per_token == 150
+            assert p.output_nd_per_token == 600
+        },
+        .None => assert false,
+    }
+    match cost_builtin_price("gpt-4o".clone()) {
+        .Some(p) => assert p.input_nd_per_token == 2500,
+        .None => assert false,
+    }
+    match cost_builtin_price("claude-opus-5-6".clone()) {
+        .Some(p) => assert p.output_nd_per_token == 75000,
+        .None => assert false,
+    }
+    // an unknown model has no built-in price
+    match cost_builtin_price("gpt-6.3-astra".clone()) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}
+
+test "prices parse from USD per 1M tokens into nanodollars per token (#157)" {
+    assert cost_parse_price("3".clone()) is .Some(3000)
+    assert cost_parse_price("2.50".clone()) is .Some(2500)
+    assert cost_parse_price(" 0.15 ".clone()) is .Some(150)
+    assert cost_parse_price("0.075".clone()) is .Some(75)
+    assert cost_parse_price("10".clone()) is .Some(10000)
+    assert cost_parse_price("".clone()) is .None
+    assert cost_parse_price("abc".clone()) is .None
+    assert cost_parse_price("1.2.3".clone()) is .None
+    assert cost_parse_price("-1".clone()) is .None
+    assert cost_parse_price(".".clone()) is .None
+}
+
+test "estimated cost equals tokens times price and formats as dollars (#157)" {
+    let sonnet = cost_builtin_price("claude-sonnet-5-6".clone()) ?? ModelPrice {}
+    let u = Usage { input_tokens: 1_000_000, output_tokens: 1_000_000 }
+    // $3 + $15
+    assert cost_estimate_nd(u, sonnet) == 18_000_000_000
+    assert cost_format_usd(18_000_000_000) == "$18.00"
+    // 1292 x 3000 + 5 x 15000 = 3_951_000 nd = $0.003951 -> $0.004
+    let small = Usage { input_tokens: 1292, output_tokens: 5 }
+    assert cost_estimate_nd(small, sonnet) == 3_951_000
+    assert cost_format_usd(3_951_000) == "$0.004"
+    assert cost_format_usd(0) == "$0.00"
+    assert cost_format_usd(1) == "<$0.0001"
+    assert cost_format_usd(12_345_600_000) == "$12.3456"
+    assert cost_format_price(3000) == "$3.00"
+    assert cost_format_price(150) == "$0.15"
+    assert cost_format_price(75) == "$0.075"
+    assert cost_format_price(75000) == "$75.00"
+}
+
+test "PLASMA_PRICE_INPUT and PLASMA_PRICE_OUTPUT override the built-in price per side (#157)" {
+    let env = cost_env([("PLASMA_PRICE_INPUT", "2.5"), ("PLASMA_PRICE_OUTPUT", "10")])?
+    match cost_price_for("gpt-6.3-astra".clone(), env) {
+        .Some(p) => {
+            assert p.input_nd_per_token == 2500
+            assert p.output_nd_per_token == 10000
+        },
+        .None => assert false,
+    }
+    // only one side set: the other side comes from the built-in table
+    let env2 = cost_env([("PLASMA_PRICE_OUTPUT", "12")])?
+    match cost_price_for("claude-sonnet-5-6".clone(), env2) {
+        .Some(p) => {
+            assert p.input_nd_per_token == 3000
+            assert p.output_nd_per_token == 12000
+        },
+        .None => assert false,
+    }
+    // an invalid override is ignored
+    let env3 = cost_env([("PLASMA_PRICE_INPUT", "abc")])?
+    match cost_price_for("claude-sonnet-5-6".clone(), env3) {
+        .Some(p) => assert p.input_nd_per_token == 3000,
+        .None => assert false,
+    }
+    // an unknown model with no overrides stays unpriceable
+    let env4 = cost_env([])?
+    match cost_price_for("gpt-6.3-astra".clone(), env4) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}
+
+test "the /cost report shows tokens, the estimated cost and its price — or why it cannot (#157)" {
+    let env = cost_env([("PLASMA_PRICE_INPUT", "2"), ("PLASMA_PRICE_OUTPUT", "8")])?
+    let u = Usage { input_tokens: 1000, output_tokens: 500 }
+    let lines = cost_report_lines(u, "gpt-6.3-astra".clone(), env.clone())
+    assert lines.len() == 2
+    assert lines[0] == "tokens: input 1000, output 500"
+    // 1000 x 2000 + 500 x 8000 = 6_000_000 nd = $0.006
+    assert lines[1] == "estimated cost: $0.006 (gpt-6.3-astra: $2.00/1M input, $8.00/1M output)"
+    let unknown = cost_env([])?
+    let lines2 = cost_report_lines(u, "mystery-model".clone(), unknown.clone())
+    assert lines2.len() == 3
+    assert lines2[1] == "estimated cost: no price for model 'mystery-model'"
+    assert lines2[2].contains("PLASMA_PRICE_INPUT")
+    // zero usage with a known price: a zero estimate plus a note
+    let zero = Usage { input_tokens: 0, output_tokens: 0 }
+    let lines3 = cost_report_lines(zero, "claude-sonnet-5-6".clone(), unknown)
+    assert lines3[0] == "tokens: input 0, output 0"
+    assert lines3[1] == "estimated cost: $0.00 (claude-sonnet-5-6: $3.00/1M input, $15.00/1M output)"
+    assert lines3[2] == "no model calls yet in this session"
+}
