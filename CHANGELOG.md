@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.47] - 2027-01-01
+
+### Fixed
+
+- plan mode tells the model why, and no empty text blocks reach the API (#218)
+
 ## [v0.2.46] - 2027-01-01
 
 ### Added
