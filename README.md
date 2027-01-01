@@ -68,6 +68,23 @@ running — `Enter` queues the message and it is sent when the turn ends.
 Everything — slash commands, dialogs, keys and what is saved where — is documented in
 [docs/tui.md](docs/tui.md).
 
+### MCP servers
+
+Add MCP servers from the prompt with `/mcp add` — a local stdio command or a remote Streamable
+HTTP endpoint (a URL target is taken as HTTP even without the flag):
+
+```
+/mcp add fetch npx -y @modelcontextprotocol/server-fetch                              a local stdio server
+/mcp add --transport http --scope user producthunt https://mcp.producthunt.com/mcp    a remote server, saved in your profile
+```
+
+`--scope user` stores the entry in the global profile `config.toml` (the default is the workspace
+`.plasma/config.toml`); `--header "Name: Value"` adds an HTTP header such as an `Authorization`
+token (repeatable). `/mcp` shows each server's status and tool count, `/mcp remove <name>` deletes
+one, and a connected server's tools are offered to the model right away as
+`mcp__<server>__<tool>`. Full syntax and the `[[mcp]]` config format are in
+[docs/configuration.md](docs/configuration.md#mcp-servers).
+
 ## Configuration
 
 Flags, environment variables, a project config (`<workspace>/.plasma/config.toml`) and a global
