@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.41] - 2027-01-01
+
+### Changed
+
+- add a Copy and paste subsection to the Interactive TUI section (#195, #196) (#199)
+
 ## [v0.2.40] - 2027-01-01
 
 ### Fixed
