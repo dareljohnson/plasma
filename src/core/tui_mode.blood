@@ -1026,6 +1026,192 @@ priv fn tui_draw_banner_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme) 
     }
 }
 
+/// True for a diff code row that gets the #152 colour scheme: an added row (`  + …`) or a
+/// removed row (`  - …`), numbered or continuation or the plain fallback diff. The
+/// `  + … N more lines` tail and the `  L …` summary lines stay plain.
+pub fn tui_is_diff_code_line(line: str) -> bool {
+    if !(line.starts_with("  + ") || line.starts_with("  - ")) {
+        return false
+    }
+    if line.len() > 4 && line[4..line.len()].starts_with("…") {
+        return false
+    }
+    true
+}
+
+/// Byte offset where the code starts in a diff row: after `  + ` / `  - `, then the line-number
+/// gutter (`7  ` numbered, or a blank gutter of spaces on a continuation row).
+pub fn tui_diff_code_start(line: str) -> u64 {
+    if line.len() <= 4 {
+        return line.len()
+    }
+    let b4 = line.byte(4)
+    if b4 >= 48 && b4 <= 57 {
+        let k = 4
+        while k < line.len() && line.byte(k) >= 48 && line.byte(k) <= 57 {
+            k += 1
+        }
+        let off = k
+        if off < line.len() && line.byte(off) == 32 {
+            off += 1
+        }
+        if off < line.len() && line.byte(off) == 32 {
+            off += 1
+        }
+        return off
+    }
+    if b4 == 32 {
+        let k = 4
+        while k < line.len() && line.byte(k) == 32 {
+            k += 1
+        }
+        return k
+    }
+    4
+}
+
+/// Keywords coloured pink in diff rows (shared across the languages Plasma edits).
+priv fn tui_diff_is_keyword(w: str) -> bool {
+    let words: Vec<str> = [
+        "return".clone(), "def".clone(), "function".clone(), "const".clone(), "let".clone(), "var".clone(),
+        "if".clone(), "else".clone(), "elif".clone(), "for".clone(), "while".clone(), "class".clone(),
+        "import".clone(), "from".clone(), "export".clone(), "default".clone(), "new".clone(), "this".clone(),
+        "self".clone(), "async".clone(), "await".clone(), "try".clone(), "catch".clone(), "except".clone(),
+        "finally".clone(), "throw".clone(), "raise".clone(), "with".clone(), "as".clone(), "in".clone(),
+        "is".clone(), "not".clone(), "and".clone(), "or".clone(), "true".clone(), "false".clone(),
+        "null".clone(), "None".clone(), "nil".clone(), "struct".clone(), "enum".clone(), "interface".clone(),
+        "public".clone(), "private".clone(), "protected".clone(), "static".clone(), "void".clone(),
+        "int".clone(), "string".clone(), "bool".clone(), "float".clone(), "double".clone(), "long".clone(),
+        "char".clone(), "byte".clone(), "short".clone(), "unsigned".clone(), "signed".clone(), "final".clone(),
+        "abstract".clone(), "override".clone(), "virtual".clone(), "sealed".clone(), "readonly".clone(),
+        "params".clone(), "fn".clone(), "match".clone(), "use".clone(), "mod".clone(), "pub".clone(),
+        "impl".clone(), "trait".clone(), "loop".clone(), "break".clone(), "continue".clone(),
+        "switch".clone(), "case".clone(), "typeof".clone(), "instanceof".clone(), "extends".clone(),
+        "implements".clone(), "namespace".clone(), "using".clone(), "package".clone(), "delete".clone(),
+        "do".clone(), "yield".clone(), "lambda".clone(), "pass".clone(), "global".clone(), "assert".clone(),
+    ]
+    words.contains(w.clone())
+}
+
+/// Syntax-coloured spans for the code of a diff row (#152), Monokai-style: keywords pink,
+/// strings yellow, numbers purple, comments grey italic, everything else off-white — each on
+/// the row background `bg`. The caller is inside `v.rich`.
+priv fn tui_diff_code_spans(mut v: tui.View<TuiMsg>, code: str, bg: ui.tokens.PackedColor) {
+    let fg: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(248, 248, 242)
+    let kw_c: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(249, 38, 114)
+    let str_c: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(230, 219, 116)
+    let num_c: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(174, 129, 255)
+    let com_c: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(117, 113, 94)
+    let cs: Vec<std.text.Char> = []
+    for c in code.chars() {
+        cs.push(c)
+    }
+    let plain: str = ""
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        let next: std.text.Char = if i + 1 < cs.len() { cs[i + 1] } else { std.text.Char(0) }
+        if (c == '/' && next == '/') || (c == '-' && next == '-') || (c == '#' && (i == 0 || cs[i - 1] == ' ')) {
+            // line comment to the end of the row
+            if plain.len() > 0 {
+                v.span(tui_sanitize(plain.clone()), tui.Style { foreground: fg, background: bg })
+                plain = "".clone()
+            }
+            v.span(tui_sanitize(tui_chars_range(cs, i, cs.len())), tui.Style { foreground: com_c, italic: true, background: bg })
+            i = cs.len()
+        } else if c == '"' || c == '\'' || c == '`' {
+            if plain.len() > 0 {
+                v.span(tui_sanitize(plain.clone()), tui.Style { foreground: fg, background: bg })
+                plain = "".clone()
+            }
+            let s: str = ""
+            std.text.push_char(mut s, c)
+            let j = i + 1
+            let closed: bool = false
+            while j < cs.len() && !closed {
+                let d = cs[j]
+                std.text.push_char(mut s, d)
+                if d == c {
+                    closed = true
+                    j += 1
+                } else if d == '\\' && j + 1 < cs.len() {
+                    std.text.push_char(mut s, cs[j + 1])
+                    j += 2
+                } else {
+                    j += 1
+                }
+            }
+            v.span(tui_sanitize(s.clone()), tui.Style { foreground: str_c, background: bg })
+            i = j
+        } else if tui_md_is_ident_start(c) {
+            let w: str = ""
+            let j = i
+            while j < cs.len() && tui_md_is_ident_part(cs[j]) {
+                std.text.push_char(mut w, cs[j])
+                j += 1
+            }
+            if tui_diff_is_keyword(w.clone()) {
+                if plain.len() > 0 {
+                    v.span(tui_sanitize(plain.clone()), tui.Style { foreground: fg, background: bg })
+                    plain = "".clone()
+                }
+                v.span(tui_sanitize(w.clone()), tui.Style { foreground: kw_c, background: bg })
+            } else {
+                plain.push(w.clone())
+            }
+            i = j
+        } else if c >= '0' && c <= '9' {
+            if plain.len() > 0 {
+                v.span(tui_sanitize(plain.clone()), tui.Style { foreground: fg, background: bg })
+                plain = "".clone()
+            }
+            let n: str = ""
+            let j = i
+            while j < cs.len() {
+                let d = cs[j]
+                if (d >= '0' && d <= '9') || (d >= 'a' && d <= 'f') || (d >= 'A' && d <= 'F') || d == 'x' || d == 'X' || d == '.' || d == '_' {
+                    std.text.push_char(mut n, d)
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            v.span(tui_sanitize(n.clone()), tui.Style { foreground: num_c, background: bg })
+            i = j
+        } else {
+            std.text.push_char(mut plain, c)
+            i += 1
+        }
+    }
+    if plain.len() > 0 {
+        v.span(tui_sanitize(plain.clone()), tui.Style { foreground: fg, background: bg })
+    }
+}
+
+/// Draw one diff code row (#152) in the colour scheme of the reference diff: the whole row on a
+/// dark green (added) or dark red (removed) background, the `  + N` / `  - N` gutter (or the
+/// blank continuation gutter) in a bright accent, and the source code syntax-coloured.
+pub fn tui_draw_diff_line(mut v: tui.View<TuiMsg>, line: str) {
+    let added: bool = line.starts_with("  + ")
+    let bg: ui.tokens.PackedColor = if added {
+        ui.tokens.PackedColor.rgb(2, 40, 0)
+    } else {
+        ui.tokens.PackedColor.rgb(61, 1, 0)
+    }
+    let gutter_fg: ui.tokens.PackedColor = if added {
+        ui.tokens.PackedColor.rgb(120, 225, 120)
+    } else {
+        ui.tokens.PackedColor.rgb(225, 115, 115)
+    }
+    let start = tui_diff_code_start(line.clone())
+    let gutter = line[0..start].clone()
+    let code = line[start..line.len()].clone()
+    v.rich(tui.TextOptions { background: bg, width: .Fill }) { mut v =>
+        v.span(tui_sanitize(gutter.clone()), tui.Style { foreground: gutter_fg, background: bg })
+        tui_diff_code_spans(mut v, code, bg)
+    }
+}
+
 /// Text options for one transcript line, keyed off its role prefix (banner, user, tool, errors, hints).
 pub fn tui_line_options(line: str, th: tui.Theme) -> tui.TextOptions {
     if line.starts_with("█") || line.starts_with("╚") || line.starts_with(" ▀") {
@@ -1463,6 +1649,10 @@ priv fn tui_draw_item_span(s: TuiState, li: u64, width: u64, mut md: TuiMdState)
     if tui_is_banner_line(line) {
         return (1, 1)
     }
+    if tui_is_diff_code_line(line) {
+        // #152: a diff row is drawn on one row (clipped when the terminal is narrower)
+        return (1, 1)
+    }
     if tui_is_markdown_line(line) {
         if !md.in_code && tui_md_table_at(s.lines, li) {
             let count = tui_md_table_count(s.lines, li)
@@ -1585,6 +1775,11 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                                 }
                                 li += 1
                             }
+                        } else if tui_is_diff_code_line(line) {
+                            // #152: diff rows get the dark red / dark green colour scheme with
+                            // syntax-coloured source code
+                            tui_draw_diff_line(mut v, line)
+                            li += 1
                         } else {
                             // #153: long text wraps; every chunk keeps the line's style
                             let opts = tui_line_options(line, th)

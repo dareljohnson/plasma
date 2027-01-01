@@ -1907,3 +1907,59 @@ test "a table block counts its borders and rule in display rows (#153)" {
     state.lines.push("| 1 | 2 |".clone())
     assert tui_display_rows(state.clone(), 80) == 5
 }
+
+test "diff rows get the dark red / dark green colour scheme with syntax-coloured code (#152)" {
+    // classification and the code offset
+    assert tui_is_diff_code_line("  + 4  let x = 1".clone())
+    assert tui_is_diff_code_line("  - 4  let x = 1".clone())
+    assert tui_is_diff_code_line("  +    apply.</summary>".clone())
+    assert tui_is_diff_code_line("  - let a = 1".clone())
+    assert !tui_is_diff_code_line("  + … 5 more lines".clone())
+    assert !tui_is_diff_code_line("  L Added 2 lines".clone())
+    assert !tui_is_diff_code_line("● Update(a.blood)".clone())
+    assert !tui_is_diff_code_line("   12  context".clone())
+    assert tui_diff_code_start("  + 7      int x = 1;".clone()) == 7
+    assert tui_diff_code_start("  +    apply.</summary>".clone()) == 7
+    assert tui_diff_code_start("  - let a = 1".clone()) == 4
+    assert tui_diff_code_start("  + 12  const y = 2;".clone()) == 8
+    assert tui_diff_is_keyword("return".clone())
+    assert tui_diff_is_keyword("const".clone())
+    assert !tui_diff_is_keyword("alpha".clone())
+    // removed row: dark red background, red gutter, pink keyword, yellow string, purple number
+    let state = tui_state_new()
+    state.lines.push("  - 3  return \"old\" + 42".clone())
+    state.lines.push("  + 4  const x = 1.5".clone())
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let ansi = app.ansi_str()
+    assert ansi.contains("48;2;61;1;0")
+    assert ansi.contains("48;2;2;40;0")
+    assert ansi.contains("38;2;225;115;115")
+    assert ansi.contains("38;2;120;225;120")
+    assert ansi.contains("38;2;249;38;114")
+    assert ansi.contains("38;2;230;219;116")
+    assert ansi.contains("38;2;174;129;255")
+    assert app.text().contains("  - 3  return \"old\" + 42")
+    assert app.text().contains("  + 4  const x = 1.5")
+}
+
+test "diff rows count as one display row even on a narrow terminal (#152 + #153)" {
+    let state = tui_state_new()
+    let line: str = "  + 4  "
+    for _ in 0..20 {
+        line.push("word")
+        line.push(" ")
+    }
+    state.lines.push(line.clone())
+    assert tui_is_diff_code_line(line.clone())
+    assert tui_display_rows(state.clone(), 40) == 1
+    // plain long lines still wrap into several display rows
+    let s2 = tui_state_new()
+    let plain: str = ""
+    for _ in 0..20 {
+        plain.push("word")
+        plain.push(" ")
+    }
+    s2.lines.push(plain.clone())
+    assert tui_display_rows(s2.clone(), 40) > 1
+}
