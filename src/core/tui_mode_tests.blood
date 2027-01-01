@@ -3260,3 +3260,69 @@ test "attaching an image file or bytes saves it, queues it for vision and labels
         assert tui_mouse_select(mut s2, terminal.MOUSE_PRESS, 2, 5, 3, 100, 30) is .None
     }
 }
+
+test "API keys entered in the TUI can be saved to the profile from the dialog, the models view and /key --save (#239)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_keyui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Ask)
+        let gdir = rt.settings.global_dir.clone()
+        let ep = rt.settings.endpoint_name.clone()
+        // the key dialog: Enter is session-only, Ctrl+S saves to the profile
+        let state = tui_state_new()
+        state.modal = 6
+        state.key_buf = "sk-dialog-session".clone()
+        let st = tui_key_dialog_key(mut state, terminal.KEY_ENTER)
+        match st {
+            .SetKey { value, save } => {
+                assert value == "sk-dialog-session"
+                assert !save
+            },
+            _ => assert false,
+        }
+        assert config_global_api_key(gdir.clone(), ep.clone()) is .None
+        state.modal = 6
+        state.key_buf = "sk-dialog-saved".clone()
+        let st2 = tui_key_step(mut state, terminal.Event.Key { code: 's', mods: terminal.MOD_CTRL, kind: 0 })
+        match st2 {
+            .SetKey { value, save } => {
+                assert value == "sk-dialog-saved"
+                assert save
+            },
+            _ => assert false,
+        }
+        assert state.modal == 0
+        // applying with save writes [api_keys] for the endpoint and confirms the path
+        tui_apply_key(mut state, mut rt, "sk-dialog-saved".clone(), true)
+        assert state.key_saved
+        assert config_global_api_key(gdir.clone(), ep.clone()) == .Some("sk-dialog-saved".clone())
+        assert state.lines[state.lines.len() - 1].contains("API key saved for endpoint")
+        // /key --save <value> saves; plain /key <value> stays in memory; --save alone shows usage
+        let state2 = tui_state_new()
+        tui_command(mut state2, mut rt, "/key --save sk-flag-saved".clone())
+        assert config_global_api_key(gdir.clone(), ep.clone()) == .Some("sk-flag-saved".clone())
+        assert state2.key_saved
+        assert state2.lines[state2.lines.len() - 1].contains("API key saved for endpoint")
+        tui_command(mut state2, mut rt, "/key sk-session-only".clone())
+        assert config_global_api_key(gdir.clone(), ep.clone()) == .Some("sk-flag-saved".clone())
+        assert state2.lines[state2.lines.len() - 1].contains("this session only")
+        assert rt.settings.api_key == .Some("sk-session-only".clone())
+        tui_command(mut state2, mut rt, "/key --save".clone())
+        assert state2.lines[state2.lines.len() - 1].contains("usage: /key")
+        // the models view's API key row: Ctrl+S saves the typed key
+        let state3 = tui_state_new()
+        state3.modal = 4
+        state3.models_edit = 2
+        state3.models_buf = "sk-models-saved".clone()
+        let st3 = tui_key_step(mut state3, terminal.Event.Key { code: 's', mods: terminal.MOD_CTRL, kind: 0 })
+        match st3 {
+            .SetKey { value, save } => {
+                assert value == "sk-models-saved"
+                assert save
+            },
+            _ => assert false,
+        }
+        assert state3.models_edit == 0
+    }
+}
