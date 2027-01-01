@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.39] - 2027-01-01
+
+### Changed
+
+- update README and docs for the latest releases (#192)
+
 ## [v0.2.38] - 2027-01-01
 
 ### Added
