@@ -330,25 +330,33 @@ pub fn update_redirect_target(current: str, location: str) -> Option<str> {
 
 /// Download `url` to `dest`; `.None` on success, or the error message. Follows up to 5 redirects
 /// (GitHub release assets answer 302 with a `Location` on the release-assets host).
-priv fn update_download(url: str, dest: str) -> Option<str>
+/// One download failure: what went wrong, and whether trying again can help (#210).
+priv struct UpdateDownloadError {
+    pub message: str
+    pub retryable: bool = false
+}
+
+/// One download attempt: GET `url` (following up to five redirects) and write the body to `dest`.
+priv fn update_download_attempt(url: str, dest: str) -> Result<(), UpdateDownloadError>
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
     let current: str = url.clone()
     let hops: u64 = 0
     loop {
         let cleartext = current.starts_with("http://")
         if !cleartext && !current.starts_with("https://") {
-            return .Some("download failed: unsupported URL")
+            return .Err(UpdateDownloadError { message: "download failed: unsupported URL".clone() })
         }
         let req0 = http.ClientRequest.get(current.clone())
             .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 30_000 })
         let req = match try { req0.with_header("user-agent", "plasma/0.2.43")? } {
             .Ok(r) => r,
-            .Err(_) => return .Some("could not build the download request"),
+            .Err(_) => return .Err(UpdateDownloadError { message: "could not build the download request".clone() }),
         }
         let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext, max_body_bytes: .Some(67_108_864) }
         let resp = match try { http.HttpStream.open(req, cfg)? } {
             .Ok(r) => r,
-            .Err(_) => return .Some("could not reach $current"),
+            // the underlying client error is kept so a failed update says why (#210)
+            .Err(err) => return .Err(UpdateDownloadError { message: "could not reach $current: $err", retryable: true }),
         }
         let status = resp.status()
         if status != 200 {
@@ -356,13 +364,13 @@ priv fn update_download(url: str, dest: str) -> Option<str>
             let location: Option<str> = if redirected { resp.header("location") } else { .None }
             http.HttpStream.close(move resp)
             let .Some(raw_loc) = location else {
-                return .Some(provider_http_error(status, ""))
+                return .Err(UpdateDownloadError { message: provider_http_error(status, "") })
             }
             if hops >= 5 {
-                return .Some("download failed: too many redirects")
+                return .Err(UpdateDownloadError { message: "download failed: too many redirects".clone() })
             }
             let .Some(next) = update_redirect_target(current.clone(), raw_loc.clone()) else {
-                return .Some("download failed: invalid redirect location")
+                return .Err(UpdateDownloadError { message: "download failed: invalid redirect location".clone() })
             }
             current = next
             hops += 1
@@ -373,16 +381,40 @@ priv fn update_download(url: str, dest: str) -> Option<str>
         loop {
             let chunk = match try { resp.next_chunk()? } {
                 .Ok(c) => c,
-                .Err(_) => return .Some("download interrupted"),
+                .Err(err) => return .Err(UpdateDownloadError { message: "download interrupted: $err", retryable: true }),
             }
             let .Some(bytes) = chunk else { break }
             data.push_bytes(bytes)
         }
-        match try { std.sys.Fs.write(dest, std.bytes.Bytes.into_vec(move data))? } {
-            .Ok(_) => return .None,
-            .Err(_) => return .Some("could not save the download to $dest"),
+        match try { std.sys.Fs.write(dest.clone(), std.bytes.Bytes.into_vec(move data))? } {
+            .Ok(_) => return .Ok(()),
+            .Err(_) => return .Err(UpdateDownloadError { message: "could not save the download to $dest" }),
         }
     }
+}
+
+/// Download `url` to `dest`, following up to five redirects (#75). A connection failure or an
+/// interrupted transfer is retried (3 attempts with short pauses); plain HTTP errors are final
+/// (#210). `.None` on success, the message with the underlying cause otherwise.
+priv fn update_download(url: str, dest: str) -> Option<str>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+    let last: str = ""
+    for attempt in 0..3 {
+        match update_download_attempt(url, dest) {
+            .Ok(()) => return .None,
+            .Err(f) => {
+                last = f.message.clone()
+                if !f.retryable {
+                    return .Some(f.message.clone())
+                }
+                if attempt < 2 {
+                    // brief backoff before the next attempt: 250 ms, then 500 ms
+                    std.time.sleep(std.time.millis((250 + attempt * 250).to_i64()))
+                }
+            },
+        }
+    }
+    .Some(last)
 }
 
 /// Fetch `releases/latest`; `.None` when the repository has no releases yet.
@@ -462,34 +494,52 @@ priv fn update_extract(archive: str, dest_dir: str) -> Option<str> needs { std.s
 
 /// Replace `current_path` with `new_binary`. Windows moves the running exe to `<path>.old` first
 /// (and rolls back on failure); Unix renames atomically over the running binary.
-priv fn update_replace_binary(current_path: str, new_binary: str) -> bool needs { std.sys.Fs } {
+priv fn update_replace_binary(current_path: str, new_binary: str) -> Result<(), str> needs { std.sys.Fs } {
     if std.os.windows() {
         let old_path: str = current_path.clone()
         old_path.push(".old")
         if std.sys.Fs.exists(old_path.clone()) ?? false {
+            // remove a stale .old from an earlier update; when it is locked (an older plasma is
+            // still running from it) that is not fatal — a unique old name is used below (#210)
             match try { std.sys.Fs.remove(old_path.clone())? } {
                 .Ok(_) => (),
                 .Err(_) => (),
             }
         }
-        match try { std.sys.Fs.rename(current_path.clone(), old_path.clone())? } {
+        let aside: str = if (std.sys.Fs.exists(old_path.clone()) ?? false) {
+            let uniq: str = old_path.clone()
+            uniq.push(".")
+            std.text.push_u64(mut uniq, std.perf.now_ns())
+            uniq
+        } else {
+            old_path.clone()
+        }
+        match try { std.sys.Fs.rename(current_path.clone(), aside.clone())? } {
             .Ok(_) => (),
-            .Err(_) => return false,
+            .Err(e) => {
+                let m: str = "could not move $current_path aside to $aside: $e"
+                return .Err(m)
+            },
         }
         match try { std.sys.Fs.rename(new_binary.clone(), current_path.clone())? } {
-            .Ok(_) => true,
-            .Err(_) => {
-                match try { std.sys.Fs.rename(old_path, current_path)? } {
+            .Ok(_) => .Ok(()),
+            .Err(e) => {
+                // put the old binary back so the install keeps working
+                match try { std.sys.Fs.rename(aside.clone(), current_path.clone())? } {
                     .Ok(_) => (),
                     .Err(_) => (),
                 }
-                false
+                let m: str = "could not put the new binary in place at $current_path (the old binary was restored): $e"
+                .Err(m)
             },
         }
     } else {
         match try { std.sys.Fs.rename(new_binary.clone(), current_path.clone())? } {
-            .Ok(_) => true,
-            .Err(_) => false,
+            .Ok(_) => .Ok(()),
+            .Err(e) => {
+                let m: str = "could not move the new binary into place at $current_path: $e"
+                .Err(m)
+            },
         }
     }
 }
@@ -499,11 +549,44 @@ priv fn update_cleanup_old(self_path: str) needs { std.sys.Fs } {
     let old_path: str = self_path.clone()
     old_path.push(".old")
     if std.sys.Fs.exists(old_path.clone()) ?? false {
-        match try { std.sys.Fs.remove(old_path)? } {
+        match try { std.sys.Fs.remove(old_path.clone())? } {
             .Ok(_) => (),
             .Err(_) => (),
         }
     }
+    // unique old names from a replacement whose plain .old was locked (#210): <exe>.old.<n>
+    let dir = path_parent(self_path)
+    if dir.len() == 0 {
+        return
+    }
+    let prefix: str = update_file_name(self_path.clone())
+    prefix.push(".old.")
+    let entries = match try { std.sys.Fs.list(dir.clone())? } {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for e in entries {
+        if e.kind is .File && e.name.starts_with(prefix) {
+            let p = join_path(dir, e.name.clone())
+            match try { std.sys.Fs.remove(p)? } {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+/// File name part of `p` (after the last `/` or `\`); the whole string when it has no separator.
+priv fn update_file_name(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        let b = p.byte(i - 1)
+        if b == '/' || b == '\\' {
+            return p[i..p.len()].clone()
+        }
+        i -= 1
+    }
+    p.clone()
 }
 
 priv fn update_self_path() -> Option<str> needs { std.sys.Process } {
@@ -622,9 +705,13 @@ priv fn update_run_lines(env: std.sys.EnvMap, check_only: bool, current_path: st
         out.push("plasma: could not extract ${info.asset_name}")
         return 1
     }
-    if !update_replace_binary(current_path.clone(), new_bin) {
-        out.push("plasma: could not replace $current_path")
-        return 1
+    match update_replace_binary(current_path.clone(), new_bin) {
+        .Ok(_) => (),
+        .Err(detail) => {
+            let m: str = "plasma: could not replace $current_path: $detail"
+            out.push(m)
+            return 1
+        },
     }
     let done: str = "plasma: updated to ${info.tag} (restart to use it)"
     out.push(done)
