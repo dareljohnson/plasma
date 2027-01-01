@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.52] - 2027-01-01
+
+### Added
+
+- expose installed skills as slash commands with autocomplete and argument forwarding (#249)
+
 ## [v0.2.51] - 2027-01-01
 
 ### Added
