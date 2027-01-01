@@ -150,6 +150,20 @@ counted on the activity line (`· 1 queued`), and submitted in order as soon as 
 Bracketed paste, mouse-wheel scrolling and selection copy keep working during a turn too. The
 approval and ask dialogs still take their own keys (`y` / `a` / `n` / option number).
 
+## Agent modes
+
+`Shift+Tab` or `/mode` picks how much the agent may do without asking:
+
+| Mode | Status label | Behaviour |
+|---|---|---|
+| `ask` | manual | every write, shell command and MCP call asks first: `y` allow once, `a` always allow, `n` deny |
+| `accept-edits` | auto-edits | file edits run without asking; shell commands and MCP calls still ask |
+| `yolo` | auto | every tool call runs without asking |
+| `plan` | plan | read-only planning: `read_file`, `glob`, `grep`, `web_fetch`, `skill`, `task`, `ask_user_question`, `todo_write` and `memory` list work; `write_file`, `edit_file`, `run_shell`, memory add/remove and MCP calls are refused with a `plan mode: <tool> is disabled; present a plan instead of changing anything` error that is returned to the model. The system prompt tells the model it is in plan mode, so it investigates and then replies with a plan for you to approve instead of trying to change anything. |
+
+When the user denies a tool (`n` / Esc) the model is told `User denied this tool call.`; when the
+mode refuses it (plan mode), the model is told the reason instead.
+
 ## Activity line and transcript
 
 While a turn runs the activity line above the prompt shows a spinner glyph, a rotating verb, and

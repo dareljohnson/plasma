@@ -64,75 +64,94 @@ priv fn anthropic_request_body(move req: ChatRequest) -> str {
     out.push(",\"messages\":[")
     let first = true
     for m in move messages {
-        if !first {
-            out.push(",")
-        }
-        first = false
+        // Each message is built in `part` and emitted only when it has content (#218): the
+        // Anthropic API rejects empty text blocks ("text content blocks must be non-empty").
+        let part: str = ""
         match m {
             .User { text, images } => {
-                out.push("{\"role\":\"user\",\"content\":[")
-                for img in images {
-                    out.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
-                    out.push(json_quote(img.media_type.clone()))
-                    out.push(",\"data\":")
-                    out.push(json_quote(img.data_b64.clone()))
-                    out.push("}},")
+                if text.len() > 0 || images.len() > 0 {
+                    part.push("{\"role\":\"user\",\"content\":[")
+                    let wrote = false
+                    for img in images {
+                        if wrote {
+                            part.push(",")
+                        }
+                        part.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                        part.push(json_quote(img.media_type.clone()))
+                        part.push(",\"data\":")
+                        part.push(json_quote(img.data_b64.clone()))
+                        part.push("}}")
+                        wrote = true
+                    }
+                    if text.len() > 0 {
+                        if wrote {
+                            part.push(",")
+                        }
+                        part.push("{\"type\":\"text\",\"text\":")
+                        part.push(json_quote(text))
+                        part.push("}")
+                    }
+                    part.push("]}")
                 }
-                out.push("{\"type\":\"text\",\"text\":")
-                out.push(json_quote(text))
-                out.push("}]}")
             },
             .Assistant { text, tool_calls, thinking, thinking_signature } => {
-                out.push("{\"role\":\"assistant\",\"content\":[")
-                let wrote = false
-                if budget > 0 && (thinking.len() > 0 || thinking_signature.len() > 0) {
-                    out.push("{\"type\":\"thinking\",\"thinking\":")
-                    out.push(json_quote(thinking))
-                    out.push(",\"signature\":")
-                    out.push(json_quote(thinking_signature))
-                    out.push("}")
-                    wrote = true
-                }
-                if text.len() > 0 {
-                    if wrote {
-                        out.push(",")
+                // A turn with no text and no tool calls (empty or thinking-only) is left out.
+                if text.len() > 0 || tool_calls.len() > 0 {
+                    part.push("{\"role\":\"assistant\",\"content\":[")
+                    let wrote = false
+                    if budget > 0 && (thinking.len() > 0 || thinking_signature.len() > 0) {
+                        part.push("{\"type\":\"thinking\",\"thinking\":")
+                        part.push(json_quote(thinking))
+                        part.push(",\"signature\":")
+                        part.push(json_quote(thinking_signature))
+                        part.push("}")
+                        wrote = true
                     }
-                    out.push("{\"type\":\"text\",\"text\":")
-                    out.push(json_quote(text))
-                    out.push("}")
-                    wrote = true
-                }
-                for tc in move tool_calls {
-                    if wrote {
-                        out.push(",")
+                    if text.len() > 0 {
+                        if wrote {
+                            part.push(",")
+                        }
+                        part.push("{\"type\":\"text\",\"text\":")
+                        part.push(json_quote(text))
+                        part.push("}")
+                        wrote = true
                     }
-                    wrote = true
-                    out.push("{\"type\":\"tool_use\",\"id\":")
-                    out.push(json_quote(tc.id))
-                    out.push(",\"name\":")
-                    out.push(json_quote(tc.name))
-                    out.push(",\"input\":")
-                    out.push(raw_json_object(tc.arguments))
-                    out.push("}")
+                    for tc in move tool_calls {
+                        if wrote {
+                            part.push(",")
+                        }
+                        wrote = true
+                        part.push("{\"type\":\"tool_use\",\"id\":")
+                        part.push(json_quote(tc.id))
+                        part.push(",\"name\":")
+                        part.push(json_quote(tc.name))
+                        part.push(",\"input\":")
+                        part.push(raw_json_object(tc.arguments))
+                        part.push("}")
+                    }
+                    part.push("]}")
                 }
-                if !wrote {
-                    out.push("{\"type\":\"text\",\"text\":\"\"}")
-                }
-                out.push("]}")
             },
             .Tool { call_id, name, content, is_error } => {
                 let _ = name
-                out.push("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
-                out.push(json_quote(call_id))
-                out.push(",\"content\":")
-                out.push(json_quote(content))
+                part.push("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+                part.push(json_quote(call_id))
+                part.push(",\"content\":")
+                part.push(json_quote(content))
                 if is_error {
-                    out.push(",\"is_error\":true")
+                    part.push(",\"is_error\":true")
                 } else {
-                    out.push(",\"is_error\":false")
+                    part.push(",\"is_error\":false")
                 }
-                out.push("}]}")
+                part.push("}]}")
             },
+        }
+        if part.len() > 0 {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(part)
         }
     }
     out.push("]")
@@ -182,62 +201,80 @@ priv fn openai_request_body(move req: ChatRequest) -> str {
         first = false
     }
     for m in move messages {
-        if !first {
-            out.push(",")
-        }
-        first = false
+        // Empty messages and empty text parts are left out (#218), as on the Anthropic wire.
+        let part: str = ""
         match m {
             .User { text, images } => {
-                out.push("{\"role\":\"user\",\"content\":")
-                if images.len() == 0 {
-                    out.push(json_quote(text))
-                } else {
-                    out.push("[{\"type\":\"text\",\"text\":")
-                    out.push(json_quote(text))
-                    out.push("}")
-                    for img in images {
-                        out.push(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:")
-                        out.push(img.media_type.clone())
-                        out.push(";base64,")
-                        out.push(img.data_b64.clone())
-                        out.push("\"}}")
+                if text.len() > 0 || images.len() > 0 {
+                    part.push("{\"role\":\"user\",\"content\":")
+                    if images.len() == 0 {
+                        part.push(json_quote(text))
+                    } else {
+                        part.push("[")
+                        let wrote = false
+                        if text.len() > 0 {
+                            part.push("{\"type\":\"text\",\"text\":")
+                            part.push(json_quote(text))
+                            part.push("}")
+                            wrote = true
+                        }
+                        for img in images {
+                            if wrote {
+                                part.push(",")
+                            }
+                            part.push("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:")
+                            part.push(img.media_type.clone())
+                            part.push(";base64,")
+                            part.push(img.data_b64.clone())
+                            part.push("\"}}")
+                            wrote = true
+                        }
+                        part.push("]")
                     }
-                    out.push("]")
+                    part.push("}")
                 }
-                out.push("}")
             },
             .Assistant { text, tool_calls, .. } => {
-                out.push("{\"role\":\"assistant\",\"content\":")
-                out.push(json_quote(text))
-                if tool_calls.len() > 0 {
-                    out.push(",\"tool_calls\":[")
-                    let f = true
-                    for tc in move tool_calls {
-                        if !f {
-                            out.push(",")
+                if text.len() > 0 || tool_calls.len() > 0 {
+                    part.push("{\"role\":\"assistant\",\"content\":")
+                    part.push(json_quote(text))
+                    if tool_calls.len() > 0 {
+                        part.push(",\"tool_calls\":[")
+                        let f = true
+                        for tc in move tool_calls {
+                            if !f {
+                                part.push(",")
+                            }
+                            f = false
+                            part.push("{\"id\":")
+                            part.push(json_quote(tc.id))
+                            part.push(",\"type\":\"function\",\"function\":{\"name\":")
+                            part.push(json_quote(tc.name))
+                            part.push(",\"arguments\":")
+                            part.push(json_quote(raw_json_object(tc.arguments)))
+                            part.push("}}")
                         }
-                        f = false
-                        out.push("{\"id\":")
-                        out.push(json_quote(tc.id))
-                        out.push(",\"type\":\"function\",\"function\":{\"name\":")
-                        out.push(json_quote(tc.name))
-                        out.push(",\"arguments\":")
-                        out.push(json_quote(raw_json_object(tc.arguments)))
-                        out.push("}}")
+                        part.push("]")
                     }
-                    out.push("]")
+                    part.push("}")
                 }
-                out.push("}")
             },
             .Tool { call_id, name, content, is_error } => {
                 let _ = name
                 let _ = is_error
-                out.push("{\"role\":\"tool\",\"tool_call_id\":")
-                out.push(json_quote(call_id))
-                out.push(",\"content\":")
-                out.push(json_quote(content))
-                out.push("}")
+                part.push("{\"role\":\"tool\",\"tool_call_id\":")
+                part.push(json_quote(call_id))
+                part.push(",\"content\":")
+                part.push(json_quote(content))
+                part.push("}")
             },
+        }
+        if part.len() > 0 {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(part)
         }
     }
     out.push("]")
@@ -283,26 +320,37 @@ priv fn responses_request_body(move req: ChatRequest) -> str {
     for m in move messages {
         match m {
             .User { text, images } => {
-                if !first {
-                    out.push(",")
-                }
-                first = false
-                if images.len() == 0 {
-                    out.push("{\"role\":\"user\",\"content\":")
-                    out.push(json_quote(text))
-                    out.push("}")
-                } else {
-                    out.push("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":")
-                    out.push(json_quote(text))
-                    out.push("}")
-                    for img in images {
-                        out.push(",{\"type\":\"input_image\",\"image_url\":\"data:")
-                        out.push(img.media_type.clone())
-                        out.push(";base64,")
-                        out.push(img.data_b64.clone())
-                        out.push("\"}")
+                if text.len() > 0 || images.len() > 0 {
+                    if !first {
+                        out.push(",")
                     }
-                    out.push("]}")
+                    first = false
+                    if images.len() == 0 {
+                        out.push("{\"role\":\"user\",\"content\":")
+                        out.push(json_quote(text))
+                        out.push("}")
+                    } else {
+                        out.push("{\"role\":\"user\",\"content\":[")
+                        let wrote = false
+                        if text.len() > 0 {
+                            out.push("{\"type\":\"input_text\",\"text\":")
+                            out.push(json_quote(text))
+                            out.push("}")
+                            wrote = true
+                        }
+                        for img in images {
+                            if wrote {
+                                out.push(",")
+                            }
+                            out.push("{\"type\":\"input_image\",\"image_url\":\"data:")
+                            out.push(img.media_type.clone())
+                            out.push(";base64,")
+                            out.push(img.data_b64.clone())
+                            out.push("\"}")
+                            wrote = true
+                        }
+                        out.push("]}")
+                    }
                 }
             },
             .Assistant { text, tool_calls, .. } => {
@@ -405,6 +453,30 @@ priv fn j_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.js
     }
 }
 
+/// Detail text of a provider error event (#218): the provider's message, else its code or type,
+/// else the raw event (truncated) — never an empty "provider error: ".
+priv fn provider_error_detail(msg: str, kind: str, raw: str) -> str {
+    let out: str = msg.trim().clone()
+    if out.len() == 0 {
+        out = kind.trim().clone()
+    }
+    if out.len() == 0 {
+        let t = raw.trim()
+        if t.len() > 200 {
+            let cut = std.text.floor_char_boundary(t, 200)
+            let head: view str = t[0..cut]
+            out = head.to_owned()
+            out.push("…")
+        } else {
+            out = t.clone()
+        }
+    }
+    if out.len() == 0 {
+        out = "the provider reported an error without details".clone()
+    }
+    out
+}
+
 /// Apply the Anthropic SSE payload to `acc`. Returns a protocol error to fail with.
 priv fn anthropic_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), on_thinking: str -> (), mut emitted: bool) -> Option<ProviderError> fails { std.json.Bad } {
     let c = std.json.Cursor.new(data)
@@ -476,15 +548,16 @@ priv fn anthropic_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (),
     } else if ty == "message_stop" {
         acc.done = true
     } else if ty == "error" {
-        let msg: str = "provider error"
+        let msg: str = ""
         let ety: str = ""
         let e = c.opt_field("error")?
         if e is .Some(ec) {
             msg = j_str(ec, "message")?
             ety = j_str(ec, "type")?
         }
+        let detail = provider_error_detail(msg, ety, data.clone())
         let retryable = ety == "overloaded_error" || ety == "api_error" || ety == "rate_limit_error"
-        return .Some(ProviderError { message: "provider error: $msg", retryable })
+        return .Some(ProviderError { message: "provider error: $detail", retryable })
     }
     .None
 }
@@ -500,8 +573,11 @@ priv fn openai_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (), on
     if err is .Some(ec) {
         let msg = j_str(ec, "message")?
         let ety = j_str(ec, "type")?
+        let code = j_soft_str(ec, "code")
+        let kind: str = if code.len() > 0 { code } else { ety.clone() }
+        let detail = provider_error_detail(msg, kind, data.clone())
         let retryable = ety == "rate_limit_exceeded" || ety == "server_error" || ety == "overloaded_error" || ety == "api_error"
-        return .Some(ProviderError { message: "provider error: $msg", retryable })
+        return .Some(ProviderError { message: "provider error: $detail", retryable })
     }
     let usage = c.opt_field("usage")?
     if usage is .Some(uc) {
@@ -657,7 +733,9 @@ priv fn responses_apply_event(mut acc: StreamAcc, data: str, on_text: str -> (),
         return .Some(ProviderError { message: "provider error: $msg", retryable: false })
     } else if ty == "error" {
         let msg = j_str(c, "message")?
-        return .Some(ProviderError { message: "provider error: $msg", retryable: true })
+        let code = j_soft_str(c, "code")
+        let detail = provider_error_detail(msg, code, data.clone())
+        return .Some(ProviderError { message: "provider error: $detail", retryable: true })
     }
     .None
 }

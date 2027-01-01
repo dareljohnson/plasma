@@ -1009,3 +1009,101 @@ test "reasoning deltas reach the thinking callback on all three protocols" {
     assert r3.is_ok()
     assert thought3 == "plan"
 }
+
+test "anthropic body never sends empty text blocks (#218)" {
+    let img = ImagePart { media_type: "image/png", data_b64: "AAAA" }
+    let req = ChatRequest {
+        model: "claude-test",
+        system: "",
+        messages: [
+            Message.User { text: "", images: [] },
+            Message.User { text: "look", images: [img.clone()] },
+            Message.User { text: "", images: [img.clone()] },
+            Message.Assistant { text: "", tool_calls: [] },
+            Message.Assistant { text: "", tool_calls: [ToolCall { id: "t1", name: "read_file", arguments: "{\"path\":\"a\"}" }], thinking: "why", thinking_signature: "sig" },
+            Message.Tool { call_id: "t1", name: "read_file", content: "ok", is_error: false },
+            Message.Assistant { text: "", tool_calls: [], thinking: "only thinking", thinking_signature: "sig2" },
+            Message.User { text: "next" },
+        ],
+        tools: [],
+        max_tokens: 0,
+        thinking: .Low,
+    }
+    let body = anthropic_request_body(move req)
+    // no empty text block is ever sent
+    assert !body.contains("\"text\":\"\"")
+    // the empty user message and the empty / thinking-only assistant turns are dropped
+    assert body.split("\"role\":").len() - 1 == 5
+    assert !body.contains("only thinking")
+    // an image-only user message carries just its image block
+    assert body.contains("{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\"")
+    assert body.split("{\"type\":\"image\"").len() - 1 == 2
+    // a tool-call-only assistant turn keeps its thinking block and its tool_use
+    assert body.contains("{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"why\",\"signature\":\"sig\"},{\"type\":\"tool_use\"")
+    assert body.contains("{\"type\":\"text\",\"text\":\"look\"}")
+    assert body.contains("{\"type\":\"text\",\"text\":\"next\"}")
+}
+
+test "openai and responses bodies skip empty messages and empty text parts (#218)" {
+    let img = ImagePart { media_type: "image/png", data_b64: "AAAA" }
+    let msgs: Vec<Message> = [
+        Message.User { text: "", images: [] },
+        Message.User { text: "", images: [img.clone()] },
+        Message.Assistant { text: "", tool_calls: [] },
+        Message.User { text: "hi" },
+    ]
+    let oreq = ChatRequest { model: "gpt-test", system: "", messages: msgs.clone(), tools: [], max_tokens: 0 }
+    let ob = openai_request_body(move oreq)
+    assert !ob.contains("\"text\":\"\"")
+    assert !ob.contains("{\"role\":\"assistant\"")
+    assert ob.split("\"role\":\"user\"").len() - 1 == 2
+    assert ob.contains("{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]}")
+    assert ob.contains("{\"role\":\"user\",\"content\":\"hi\"}")
+    let rreq = ChatRequest { model: "gpt-test", system: "sys", messages: msgs, tools: [], max_tokens: 0 }
+    let rb = responses_request_body(move rreq)
+    assert !rb.contains("\"text\":\"\"")
+    assert !rb.contains("input_text")
+    assert rb.contains("{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAAA\"}]}")
+    assert rb.contains("{\"role\":\"user\",\"content\":\"hi\"}")
+}
+
+test "provider error events never produce an empty message (#218)" {
+    // Anthropic error event with an empty message falls back to the error type
+    let acc = stream_acc_new()
+    let emitted: bool = false
+    let r: Result<Option<ProviderError>, std.json.Bad> = try { anthropic_apply_event(mut acc, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"\"}}".clone(), { _t => () }, { _t => () }, mut emitted)? }
+    match r {
+        .Ok(.Some(e)) => {
+            assert e.message == "provider error: overloaded_error"
+            assert e.retryable
+        },
+        _ => assert false,
+    }
+    // OpenAI error object: the code when the message is empty
+    let acc2 = stream_acc_new()
+    let emitted2: bool = false
+    let r2: Result<Option<ProviderError>, std.json.Bad> = try { openai_apply_event(mut acc2, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"\"}}".clone(), { _t => () }, { _t => () }, mut emitted2)? }
+    match r2 {
+        .Ok(.Some(e)) => assert e.message == "provider error: context_length_exceeded",
+        _ => assert false,
+    }
+    // ... then the raw payload, so the message is never just "provider error: "
+    let acc3 = stream_acc_new()
+    let emitted3: bool = false
+    let r3: Result<Option<ProviderError>, std.json.Bad> = try { openai_apply_event(mut acc3, "{\"error\":{\"param\":\"tools\"}}".clone(), { _t => () }, { _t => () }, mut emitted3)? }
+    match r3 {
+        .Ok(.Some(e)) => {
+            assert e.message.len() > "provider error: ".len()
+            assert e.message.contains("param")
+        },
+        _ => assert false,
+    }
+    // Responses error event: the code when the message is empty
+    let acc4 = stream_acc_new()
+    let emitted4: bool = false
+    let r4: Result<Option<ProviderError>, std.json.Bad> = try { responses_apply_event(mut acc4, "{\"type\":\"error\",\"message\":\"\",\"code\":\"server_error\"}".clone(), { _t => () }, { _t => () }, mut emitted4)? }
+    match r4 {
+        .Ok(.Some(e)) => assert e.message == "provider error: server_error",
+        _ => assert false,
+    }
+}

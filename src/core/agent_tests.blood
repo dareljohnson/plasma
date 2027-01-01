@@ -156,3 +156,62 @@ test "agent reports cancellation when the stream is cancelled" {
         assert state.messages.len() == 1
     }
 }
+
+test "agent returns the policy reason when a tool call is denied by policy (#218)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let fake = fake_provider([
+            fake_tool_turn("Let me write it.", [tool_call("t1", "write_file", "{\"path\":\"a.txt\"}")]),
+            fake_text_turn("Understood, here is the plan."),
+        ])
+        let state = agent_state_new()
+        let ran: Vec<str> = []
+        let outcome = scope {
+            agent_run_turn(
+                mut state,
+                agent_cfg(10),
+                "build it",
+                { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+                { _req => .DeniedByPolicy { reason: "plan mode: write_file is disabled; present a plan instead of changing anything".clone() } },
+                { call, _s => {
+                    ran.push(call.name.clone())
+                    ToolOutcome { content: "should not run".clone(), is_error: false }
+                } },
+                { _ev => () },
+            )?
+        }
+        assert ran.len() == 0
+        assert outcome.stop_reason is .EndTurn
+        assert outcome.text == "Let me write it.Understood, here is the plan."
+        if state.messages[2] is .Tool { content, is_error, .. } {
+            assert is_error
+            assert content == "Error: plan mode: write_file is disabled; present a plan instead of changing anything"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "agent does not store an empty assistant turn (#218)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let fake = fake_provider([fake_text_turn("")])
+        let state = agent_state_new()
+        let outcome = scope {
+            agent_run_turn(
+                mut state,
+                agent_cfg(10),
+                "hello",
+                { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+                { _req => .AllowOnce },
+                { _c, _s => ToolOutcome { content: "".clone(), is_error: false } },
+                { _ev => () },
+            )?
+        }
+        assert outcome.text == ""
+        assert state.messages.len() == 1
+        if state.messages[0] is .User { text, .. } {
+            assert text == "hello"
+        } else {
+            assert false
+        }
+    }
+}

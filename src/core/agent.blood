@@ -36,11 +36,15 @@ pub enum AgentEvent {
 }
 
 /// What the approver answers for one tool call.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum ApprovalDecision {
     AllowOnce
     AllowSession
+    /// The user said no (`n`, Esc): the tool result is "User denied this tool call.".
     Deny
+    /// The permission policy refused the call (e.g. plan mode): `reason` is the tool result the
+    /// model sees, so it learns why the call is blocked instead of "User denied this tool call.".
+    DeniedByPolicy { reason: str }
 }
 
 /// Everything the approver needs to decide.
@@ -136,7 +140,11 @@ priv fn agent_run_turn(
         total.output_tokens += turn.usage.output_tokens
         state.usage = usage_add(state.usage, turn.usage)
         on_event(AgentEvent.Usage { turn: turn.usage, total })
-        state.messages.push(Message.Assistant { text: turn.text.clone(), tool_calls: turn.tool_calls.clone(), thinking: turn.thinking.clone(), thinking_signature: turn.thinking_signature.clone() })
+        // An empty turn (no text, no tool calls — e.g. a thinking-only reply) is not stored: an
+        // empty assistant message has no content block the Anthropic API accepts (#218).
+        if turn.text.len() > 0 || turn.tool_calls.len() > 0 {
+            state.messages.push(Message.Assistant { text: turn.text.clone(), tool_calls: turn.tool_calls.clone(), thinking: turn.thinking.clone(), thinking_signature: turn.thinking_signature.clone() })
+        }
         on_event(AgentEvent.AssistantMessage { text: turn.text.clone(), tool_calls: turn.tool_calls.clone() })
         if turn.text.len() > 0 {
             text.push(turn.text)
@@ -153,11 +161,13 @@ priv fn agent_run_turn(
                 preview: "",
             }
             let decision = approve(approval)
-            let outcome: ToolOutcome = if decision is .Deny {
-                ToolOutcome { content: "User denied this tool call.", is_error: true }
-            } else {
-                on_event(AgentEvent.ToolStarted { call: call.clone() })
-                run_tool(call.clone(), stream)
+            let outcome: ToolOutcome = match decision {
+                .Deny => ToolOutcome { content: "User denied this tool call.".clone(), is_error: true },
+                .DeniedByPolicy { reason } => ToolOutcome { content: reason.clone(), is_error: true },
+                _ => {
+                    on_event(AgentEvent.ToolStarted { call: call.clone() })
+                    run_tool(call.clone(), stream)
+                },
             }
             let content: str = if outcome.is_error {
                 let c: str = "Error: "

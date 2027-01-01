@@ -57,7 +57,7 @@ priv fn subagent_run(
             let call = ToolCall { id: "approval", name: req.tool.clone(), arguments: req.arguments.clone() }
             match permission_evaluate(sub_gate.clone(), call) {
                 .Allow => .AllowOnce,
-                .Deny { .. } => .Deny,
+                .Deny { reason } => .DeniedByPolicy { reason },
                 .Ask => .Deny,
             }
         } },

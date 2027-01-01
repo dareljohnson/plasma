@@ -112,9 +112,13 @@ priv fn runtime_run_with(
 ) -> TurnOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } fails { AgentError } {
     let project_dir = rt.settings.project_dir.clone()
     let session_id = rt.session_id.clone()
+    let system_text: str = rt.system_prompt.clone()
+    if rt.gate.mode is .Plan {
+        system_text.push(context_plan_mode_prompt())
+    }
     let cfg = AgentConfig {
         model: rt.model.clone(),
-        system: rt.system_prompt.clone(),
+        system: system_text,
         tools: rt.tools.clone(),
         max_tokens: 8192,
         max_turns: rt.settings.max_turns,
@@ -153,7 +157,7 @@ priv fn runtime_run_with(
                 let call = ToolCall { id: "approval", name: req.tool.clone(), arguments: req.arguments.clone() }
                 match permission_evaluate(gate.clone(), call.clone()) {
                     .Allow => .AllowOnce,
-                    .Deny { .. } => .Deny,
+                    .Deny { reason } => .DeniedByPolicy { reason },
                     .Ask => {
                         let decision = approve(req)
                         if decision is .AllowSession {

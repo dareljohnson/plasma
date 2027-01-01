@@ -10,6 +10,17 @@ priv fn context_base_prompt() -> str {
     out
 }
 
+/// Extra system prompt section for plan mode (#218): the model investigates and plans, it does
+/// not change the workspace — the permission gate refuses mutating tools and returns this reason.
+priv fn context_plan_mode_prompt() -> str {
+    let out: str = "\n# Plan mode\n"
+    out.push("Plan mode is active: you can read and investigate, but you must not change anything. The read-only tools work (read_file, glob, grep, web_fetch, skill, task, ask_user_question, todo_write and memory list); write_file, edit_file, run_shell, memory add/remove and MCP tools are refused with an error that says they are disabled in plan mode.\n")
+    out.push("- Do not call a tool that plan mode refuses, and do not retry it; a refusal means the change is not approved yet.\n")
+    out.push("- Investigate enough to be concrete, then reply with a plan the user can approve: the goal, the steps in order, the files each step would touch and how the result will be verified.\n")
+    out.push("- Ask the user to approve the plan. They leave plan mode (Shift+Tab) when they want you to carry it out.\n")
+    out
+}
+
 /// Cap appended context text.
 priv fn context_cap(text: str, limit: u64) -> str {
     if text.len() <= limit {
