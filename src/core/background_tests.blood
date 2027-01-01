@@ -48,6 +48,7 @@ test "background delegation returns immediately without consuming another model 
                 called = label == "audit" && prompt == "Inspect files"
                 tool_ok("Queued")
             } },
+            { _call => tool_err("no background shells in this test") },
         )?
         assert called && fake.requests.len() == 2
         assert outcome.text == "Delegating.Ready."

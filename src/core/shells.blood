@@ -1,0 +1,518 @@
+namespace plasma
+
+// Background shells (#271): `run_shell` with `run_in_background: true` starts a command that
+// keeps running while the agent continues. stdout and stderr are merged and captured up to a
+// cap, readable while the shell runs through `/shells`. A pool of worker tasks claims queued
+// shells from the board; the board mutex is never held across process I/O. The command goes
+// through the normal permission gate first: the agent loop approves the call before it reaches
+// the tool, exactly like a foreground `run_shell`. Background *agents* stay shell-less.
+
+/// Captured output kept per background shell (64 KiB, stdout and stderr merged in order).
+priv fn sh_output_cap() -> u64 {
+    65_536
+}
+
+/// Background shells that may run (or wait) at once — also the number of worker tasks.
+pub fn sh_max_active() -> u64 {
+    8
+}
+
+/// Finished shells kept in the registry; the oldest finished entry is dropped beyond this.
+priv fn sh_max_entries() -> u64 {
+    64
+}
+
+priv struct ShJob {
+    id: u64
+    /// The command line as received (executed as-is by the worker; never shown unredacted).
+    command: str
+    /// Display label for `/shells`: the call's description when given, else the redacted
+    /// command, one line and capped.
+    label: str
+    workspace: str
+    timeout_ms: u64 = 120_000
+    /// queued | running | exited | killed | timed out | failed
+    status: str = "queued"
+    /// exited: "exit 0" / "signal 9"; timed out: "limit 120s"; failed: the reason.
+    detail: str = ""
+    output: str = ""
+    truncated: bool = false
+    started_ms: u64 = 0
+    ended_ms: u64 = 0
+    killed: bool = false
+    notified: bool = false
+    pid: u32 = 0
+}
+
+priv struct ShellBoard {
+    jobs: Vec<ShJob> = []
+    next_id: u64 = 1
+    closing: bool = false
+}
+
+priv fn sh_active(j: ShJob) -> bool {
+    j.status == "queued" || j.status == "running"
+}
+
+/// Queue a background shell for the interactive session and return the tool result for the
+/// model: the shell id immediately, or an error when the command is empty or the limit is hit.
+priv fn sh_enqueue(mut b: ShellBoard, workspace: str, command: str, timeout_ms: u64, label: str) -> ToolOutcome {
+    let cmd = command.trim()
+    if cmd.len() == 0 {
+        return tool_err("run_shell: command is required")
+    }
+    let active: u64 = 0
+    for j in b.jobs {
+        if sh_active(j) {
+            active += 1
+        }
+    }
+    if active >= sh_max_active() {
+        let m: str = "run_shell: too many background shells are active ("
+        std.text.push_u64(mut m, sh_max_active())
+        m.push(" max) — wait for one to finish or /shells kill <id>")
+        return tool_err(m)
+    }
+    // Registry bound: drop the oldest finished shell to make room.
+    if b.jobs.len() >= sh_max_entries() {
+        let victim: u64 = 0
+        for j in b.jobs {
+            if victim == 0 && !sh_active(j) {
+                victim = j.id
+            }
+        }
+        if victim == 0 {
+            return tool_err("run_shell: the shell registry is full — /shells clear finished shells first")
+        }
+        let kept: Vec<ShJob> = []
+        for j in b.jobs {
+            if j.id != victim {
+                kept.push(j.clone())
+            }
+        }
+        b.jobs = kept
+    }
+    let id = b.next_id
+    b.next_id += 1
+    let tmo: u64 = if timeout_ms == 0 {
+        120_000
+    } else if timeout_ms > 600_000 {
+        600_000
+    } else {
+        timeout_ms
+    }
+    let display: str = if label.trim().len() > 0 {
+        tui_truncate_one_line(redact_text(label), 80)
+    } else {
+        tui_truncate_one_line(redact_text(cmd.clone()), 80)
+    }
+    b.jobs.push(ShJob { id, command: cmd.clone(), label: display, workspace: workspace.clone(), timeout_ms: tmo })
+    let ok: str = "Shell #$id started in the background. Use /shells $id to read its output or /shells kill $id to stop it."
+    tool_ok(ok)
+}
+
+/// Claim the oldest queued shell for a worker: it becomes running and its start time is set.
+priv fn sh_claim(mut b: ShellBoard, now_ms: u64) -> Option<ShJob> {
+    if b.closing {
+        return .None
+    }
+    for j in mut b.jobs {
+        if j.status == "queued" {
+            j.status = "running".clone()
+            j.started_ms = now_ms
+            return .Some(j.clone())
+        }
+    }
+    .None
+}
+
+/// True while a running shell has been flagged for killing by `/shells kill`.
+priv fn sh_want_kill(board: std.sync.Mutex<ShellBoard>, id: u64) -> bool {
+    board.with { b => {
+        let v: bool = false
+        for j in b.jobs {
+            if j.id == id && j.killed && j.status == "running" {
+                v = true
+            }
+        }
+        v
+    } }
+}
+
+/// Record the final state of a shell.
+priv fn sh_finish(board: std.sync.Mutex<ShellBoard>, id: u64, status: str, detail: str, ended_ms: u64) {
+    board.with { mut b => {
+        for j in mut b.jobs {
+            if j.id == id {
+                j.status = status.clone()
+                j.detail = detail.clone()
+                j.ended_ms = ended_ms
+            }
+        }
+    } }
+}
+
+/// Append captured output to the job's buffer, capped at 64 KiB; bytes past the cap are dropped
+/// and the job is marked truncated.
+priv fn sh_append_output(board: std.sync.Mutex<ShellBoard>, id: u64, text: str) {
+    if text.len() == 0 {
+        return
+    }
+    board.with { mut b => {
+        for j in mut b.jobs {
+            if j.id == id {
+                let room: u64 = if j.output.len() >= sh_output_cap() { 0 } else { sh_output_cap() - j.output.len() }
+                if room == 0 {
+                    j.truncated = true
+                } else if text.len() <= room {
+                    j.output.push(text.clone())
+                } else {
+                    let cut = std.text.floor_char_boundary(text.clone(), room)
+                    j.output.push(text[0..cut].clone())
+                    j.truncated = true
+                }
+            }
+        }
+    } }
+}
+
+/// Move whatever output is ready on the child's stdout pipe into the job's buffer (one
+/// non-blocking poll; the merged stream carries stdout and stderr in order).
+priv fn sh_pull(board: std.sync.Mutex<ShellBoard>, id: u64, mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut sent: u64) {
+    let r: Result<u64, std.sys.IoError> = try { std.sys.IoChild.read_stdout_within(mut child, mut pending, 0)? }
+    match r {
+        .Ok(n) => {
+            if n > 0 {
+                let v = pending.view_of()
+                let text = std.text.from_utf8_lossy(v[sent..v.len()])
+                sh_append_output(board, id, text)
+                sent = v.len()
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Run one claimed shell to completion, a timeout or a kill request. Output is drained into
+/// the registry while the process runs so `/shells <id>` stays live.
+priv fn sh_run(board: std.sync.Mutex<ShellBoard>, j: ShJob)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let cmd = std.sys.shell_command(j.command.clone())
+    cmd.cwd = j.workspace.clone()
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, opts)? }
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => {
+            sh_finish(board, j.id, "failed".clone(), "could not start: $e".clone(), std.sys.Clock.now() / 1_000_000)
+            return
+        },
+    }
+    let pid = std.sys.IoChild.pid(child)
+    board.with { mut b => {
+        for job in mut b.jobs {
+            if job.id == j.id {
+                job.pid = pid
+            }
+        }
+    } }
+    let pending = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let killed: bool = false
+    let timed_out: bool = false
+    let wait_error: str = ""
+    let t0 = std.sys.Clock.now()
+    loop {
+        // Wait up to 40 ms for the exit; ready stdout bytes are drained into the child's buffers.
+        let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { std.sys.IoChild.wait_within(mut child, 40_000_000)? }
+        match w {
+            .Ok(.Some(_)) => break,
+            .Ok(.None) => (),
+            .Err(e) => {
+                wait_error = "wait failed: $e"
+                break
+            },
+        }
+        sh_pull(board, j.id, mut child, mut pending, mut sent)
+        if sh_want_kill(board, j.id) {
+            killed = true
+            break
+        }
+        let now = std.sys.Clock.now()
+        if j.timeout_ms > 0 && now > t0 + j.timeout_ms * 1_000_000 {
+            timed_out = true
+            break
+        }
+    }
+    sh_pull(board, j.id, mut child, mut pending, mut sent)
+    let end_ms = std.sys.Clock.now() / 1_000_000
+    if killed || timed_out || wait_error.len() > 0 {
+        // abort closes the pipes, kills the process group (the process tree on Windows) and reaps.
+        std.sys.IoChild.abort(move child)
+        if killed {
+            sh_finish(board, j.id, "killed".clone(), "".clone(), end_ms)
+        } else if timed_out {
+            let d: str = "limit "
+            if j.timeout_ms % 1000 == 0 {
+                std.text.push_u64(mut d, j.timeout_ms / 1000)
+                d.push("s")
+            } else {
+                std.text.push_u64(mut d, j.timeout_ms)
+                d.push("ms")
+            }
+            sh_finish(board, j.id, "timed out".clone(), d, end_ms)
+        } else {
+            sh_finish(board, j.id, "failed".clone(), wait_error.clone(), end_ms)
+        }
+        return
+    }
+    // Exited on its own: close collects the remaining output and the exit status.
+    let closed: Result<std.sys.Output, std.sys.IoError> = try { std.sys.IoChild.close(move child)? }
+    match move closed {
+        .Ok(o) => {
+            if o.stdout.len() > 0 {
+                sh_append_output(board, j.id, o.stdout.clone())
+            }
+            let detail: str = match o.status {
+                .Code { code } => {
+                    let s: str = "exit "
+                    std.text.push_u64(mut s, code.to_u64())
+                    s
+                },
+                .Signal { number } => {
+                    let s: str = "signal "
+                    std.text.push_u64(mut s, number.to_u64())
+                    s
+                },
+                _ => "done".clone(),
+            }
+            sh_finish(board, j.id, "exited".clone(), detail, end_ms)
+        },
+        .Err(e) => sh_finish(board, j.id, "failed".clone(), "collect failed: $e".clone(), end_ms),
+    }
+}
+
+/// Background-shell worker (#271): claim a queued shell and run it; sleeps briefly when idle.
+priv fn sh_worker(board: std.sync.Mutex<ShellBoard>) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    loop {
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let (stop, job) = board.with { mut b => (b.closing, sh_claim(mut b, now_ms)) }
+        if stop {
+            break
+        }
+        match job {
+            .Some(j) => sh_run(board, j),
+            .None => turn_pause(30),
+        }
+    }
+}
+
+/// One `/shells` row: `#2 exited (exit 0) · 42s · label`.
+priv fn sh_row(j: ShJob, now_ms: u64) -> str {
+    let end = if j.ended_ms == 0 { now_ms } else { j.ended_ms }
+    let secs: u64 = if j.started_ms > 0 && end > j.started_ms { (end - j.started_ms) / 1000 } else { 0 }
+    let row: str = "#"
+    std.text.push_u64(mut row, j.id)
+    row.push(" ")
+    row.push(j.status.clone())
+    if j.detail.len() > 0 {
+        row.push(" (")
+        row.push(j.detail.clone())
+        row.push(")")
+    }
+    row.push(" · ")
+    std.text.push_u64(mut row, secs)
+    row.push("s · ")
+    row.push(j.label.clone())
+    row
+}
+
+/// Transcript notice for a finished shell (#271):
+/// `shell: #2 exited (exit 0) after 42s — /shells 2`.
+pub fn sh_notice(j: ShJob) -> str {
+    let secs: u64 = if j.started_ms > 0 && j.ended_ms > j.started_ms { (j.ended_ms - j.started_ms) / 1000 } else { 0 }
+    let n: str = "shell: #"
+    std.text.push_u64(mut n, j.id)
+    n.push(" ")
+    n.push(j.status.clone())
+    if j.detail.len() > 0 {
+        n.push(" (")
+        n.push(j.detail.clone())
+        n.push(")")
+    }
+    n.push(" after ")
+    std.text.push_u64(mut n, secs)
+    n.push("s — /shells ")
+    std.text.push_u64(mut n, j.id)
+    n
+}
+
+/// The last `max_lines` lines of `text`.
+priv fn sh_tail(text: str, max_lines: u64) -> str {
+    let lines = text.lines()
+    if lines.len() <= max_lines {
+        return text.clone()
+    }
+    let start = lines.len() - max_lines
+    let out: str = ""
+    let k: u64 = 0
+    for l in lines {
+        if k >= start {
+            if k > start {
+                out.push("\n")
+            }
+            out.push(l.clone())
+        }
+        k += 1
+    }
+    out
+}
+
+/// `/shells [id|kill id|clear]` — the background-shells command (#271).
+priv fn sh_command(board: std.sync.Mutex<ShellBoard>, text: str, now_ms: u64) -> str {
+    board.with { mut b => {
+        if text == "/shells clear" {
+            let kept: Vec<ShJob> = []
+            for j in b.jobs {
+                if sh_active(j) {
+                    kept.push(j.clone())
+                }
+            }
+            let removed = b.jobs.len() - kept.len()
+            b.jobs = kept
+            if removed == 0 {
+                return "no finished shells to clear".clone()
+            }
+            return "finished shells cleared".clone()
+        }
+        let parts = text.split(" ")
+        let kill = text.starts_with("/shells kill ")
+        let key: str = if kill {
+            parts.get_cloned(2) ?? "".clone()
+        } else {
+            parts.get_cloned(1) ?? "".clone()
+        }
+        if key.trim().len() == 0 {
+            let running: u64 = 0
+            let rows: str = ""
+            for j in b.jobs {
+                if j.status == "running" {
+                    running += 1
+                }
+                rows.push("\n")
+                rows.push(sh_row(j, now_ms))
+            }
+            let head: str = "/shells ID | /shells kill ID | /shells clear · "
+            std.text.push_u64(mut head, running)
+            head.push(" running · ")
+            std.text.push_u64(mut head, b.jobs.len())
+            head.push(" shells")
+            if b.jobs.len() == 0 {
+                head.push("\nno background shells in this session")
+            }
+            head.push(rows)
+            return head
+        }
+        let id = std.num.parse_u64(key.trim().clone()) ?? 0
+        let found: Option<ShJob> = .None
+        for j in b.jobs {
+            if j.id == id {
+                found = .Some(j.clone())
+            }
+        }
+        let .Some(j) = found else {
+            let m: str = "no shell #"
+            std.text.push_u64(mut m, id)
+            m.push(" in this session — /shells lists them")
+            return m
+        }
+        if kill {
+            if j.status == "running" {
+                for job in mut b.jobs {
+                    if job.id == id {
+                        job.killed = true
+                    }
+                }
+                let m: str = "killing shell #"
+                std.text.push_u64(mut m, id)
+                m.push(" — it will stop shortly")
+                return m
+            }
+            if j.status == "queued" {
+                for job in mut b.jobs {
+                    if job.id == id {
+                        job.status = "killed".clone()
+                        job.detail = "killed before it started".clone()
+                        job.ended_ms = now_ms
+                        job.killed = true
+                    }
+                }
+                let m: str = "shell #"
+                std.text.push_u64(mut m, id)
+                m.push(" cancelled before it started")
+                return m
+            }
+            let m: str = "shell #"
+            std.text.push_u64(mut m, id)
+            m.push(" is not running — ")
+            m.push(sh_row(j, now_ms))
+            return m
+        }
+        // /shells <id>: the status row and the captured output.
+        let out: str = sh_row(j.clone(), now_ms)
+        out.push("\n")
+        if j.output.len() == 0 {
+            if sh_active(j) {
+                out.push("(no output yet)")
+            } else {
+                out.push("(no output)")
+            }
+        } else {
+            out.push(sh_tail(j.output.clone(), 200))
+            if j.truncated {
+                out.push("\n... output truncated at 64 KiB")
+            }
+        }
+        out
+    } }
+}
+
+/// Push completion notices for finished background shells and refresh the status-bar count (#271).
+priv fn sh_notify(board: std.sync.Mutex<ShellBoard>, ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) {
+    let (status, notes) = board.with { mut b => {
+        let running: u64 = 0
+        let notes: Vec<str> = []
+        for j in mut b.jobs {
+            if j.status == "running" {
+                running += 1
+            }
+            if !sh_active(j) && !j.notified {
+                notes.push(sh_notice(j.clone()))
+                j.notified = true
+            }
+        }
+        let status: str = if running > 0 {
+            let s: str = " ⚙ "
+            std.text.push_u64(mut s, running)
+            if running == 1 {
+                s.push(" shell ")
+            } else {
+                s.push(" shells ")
+            }
+            s
+        } else {
+            "".clone()
+        }
+        (status, notes)
+    } }
+    std.sync.Shared.with_mutex(ui, { mut u => {
+        u.state.shell_status = status.clone()
+        if !notes.is_empty() {
+            u.state.streaming = false
+            u.state.thinking_open = false
+            for n in notes {
+                u.state.lines.push(n.clone())
+            }
+        }
+    } })
+}

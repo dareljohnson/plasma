@@ -29,7 +29,7 @@ priv fn turn_post(box: std.sync.Mutex<TurnMailbox>, ev: AgentEvent) needs { std.
     }
 }
 
-priv fn turn_worker(box: std.sync.Mutex<TurnMailbox>, board: std.sync.Mutex<BgBoard>, mut rt: Runtime, prompt: str) -> Result<TurnOutcome, AgentError>
+priv fn turn_worker(box: std.sync.Mutex<TurnMailbox>, board: std.sync.Mutex<BgBoard>, shells: std.sync.Mutex<ShellBoard>, mut rt: Runtime, prompt: str) -> Result<TurnOutcome, AgentError>
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
     let settings = rt.settings.clone()
     settings.model = rt.model.clone()
@@ -63,6 +63,13 @@ priv fn turn_worker(box: std.sync.Mutex<TurnMailbox>, board: std.sync.Mutex<BgBo
             answer
         } },
         { label, text => board.with { mut b => bg_enqueue(mut b, settings, gate, ws, label, text) } },
+        { call => {
+            // #271: run_shell with run_in_background starts a background shell for this session.
+            let command = tool_arg_str(call.arguments, "command") ?? ""
+            let timeout_ms = tool_arg_u64(call.arguments, "timeout_ms") ?? 120_000
+            let label = tool_arg_str(call.arguments, "description") ?? ""
+            shells.with { mut b => sh_enqueue(mut b, ws.clone(), command, timeout_ms, label) }
+        } },
     )? }
     box.with { mut m => m.done = true }
     res

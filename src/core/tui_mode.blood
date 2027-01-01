@@ -101,6 +101,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
         TuiCommand { name: "/background".clone(), args: "<prompt>".clone(), desc: "start an independent agent".clone() },
         TuiCommand { name: "/tasks".clone(), args: "[id|cancel id|retry id|clear|history]".clone(), desc: "inspect or manage background agents".clone() },
+        TuiCommand { name: "/shells".clone(), args: "[id|kill id|clear]".clone(), desc: "background shells (run_shell run_in_background): list them, show output, kill one or clear finished".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
         TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript and start a new session".clone() },
         TuiCommand { name: "/compact".clone(), args: "[instructions]".clone(), desc: "summarize the conversation now to free context, optionally focused by <instructions>".clone() },
@@ -245,6 +246,7 @@ pub struct TuiState {
     pub bg_index: u64 = 0
     pub bg_pending: Vec<str> = []
     pub background_status: str = ""
+    pub shell_status: str = ""
     pub busy: bool
     pub streaming: bool
     pub thinking_open: bool
@@ -1477,6 +1479,10 @@ pub fn tui_line_options(line: str, th: tui.Theme) -> tui.TextOptions {
         // #265: update notices (available / installed / progress) stand out in the warn colour.
         return tui.TextOptions { foreground: th.warn.foreground }
     }
+    if line.starts_with("shell: ") {
+        // #271: background shell completion notices.
+        return tui.TextOptions { foreground: th.warn.foreground }
+    }
     if line.starts_with("> ") {
         return tui.TextOptions { foreground: th.link.foreground, bold: true }
     }
@@ -2282,6 +2288,9 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             }
             if !s.background_status.is_empty() {
                 v.span(s.background_status.clone(), tui.Style { foreground: th.accent.foreground })
+            }
+            if !s.shell_status.is_empty() {
+                v.span(s.shell_status.clone(), tui.Style { foreground: th.accent.foreground })
             }
             if s.update_ready_tag.len() > 0 {
                 v.span(" · update ready ".clone(), tui.Style { foreground: th.warn.foreground, bold: true })
@@ -3829,6 +3838,7 @@ priv fn tui_wait_answer(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) -> AskAnswer
 /// Keep terminal ownership here while a scoped worker owns the foreground conversation.
 priv fn tui_turn_with(
     board: std.sync.Mutex<BgBoard>,
+    shells: std.sync.Mutex<ShellBoard>,
     ui: std.sync.Shared<std.sync.Mutex<TuiUi>>,
     mut rt: Runtime,
     prompt: str,
@@ -3850,7 +3860,7 @@ priv fn tui_turn_with(
         let worker = fork {
             provide { std.sys.Env.Fixed(env.clone()), http.tls.Live } {
                 let local = initial.clone()
-                let result = turn_worker(box, board, mut local, prompt)
+                let result = turn_worker(box, board, shells, mut local, prompt)
                 (local, result)
             }
         }
@@ -3872,6 +3882,7 @@ priv fn tui_turn_with(
                 box.with { mut m => m.answer = .Some(answer.clone()) }
             }
             bg_notify(board, ui)
+            sh_notify(shells, ui)
             let commands = std.sync.Shared.with_mutex(ui, { mut u => std.mem.replace(mut u.state.bg_pending, []) })
             for command in commands {
                 let message = bg_command(board, rt, command)
@@ -6220,6 +6231,7 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
     let ui = std.sync.Shared.new_mutex<TuiUi>(TuiUi { state, r, h, wake })
     let limit = bg_limit("PLASMA_BACKGROUND_LIMIT", 3, 12)
     let board = std.sync.Mutex.new(BgBoard { limit, turns: bg_limit("PLASMA_BACKGROUND_TURNS", 200, 2000) })
+    let shells = std.sync.Mutex.new(ShellBoard {})
     let env = std.sys.Env.snapshot()
     let restart = scope {
         let workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -6227,14 +6239,38 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
             let worker = fork { provide { std.sys.Env.Fixed(env.clone()) } { bg_worker(board) } }
             workers.push_linear(move worker)
         }
-        let restart = tui_main_loop(ui, mut rt, board)
+        // #271: the background-shell pool — one worker per allowed concurrent shell.
+        let shell_workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..sh_max_active() {
+            let worker = fork { provide { std.sys.Env.Fixed(env.clone()) } { sh_worker(shells) } }
+            shell_workers.push_linear(move worker)
+        }
+        let restart = tui_main_loop(ui, mut rt, board, shells)
         board.with { mut jobs => {
             jobs.closing = true
             for job in mut jobs.jobs { bg_cancel(mut job) }
         } }
+        // #271: stop the session's background shells on exit — no orphan commands keep running.
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        shells.with { mut s => {
+            s.closing = true
+            for j in mut s.jobs {
+                if j.status == "running" {
+                    j.killed = true
+                }
+                if j.status == "queued" {
+                    j.status = "killed".clone()
+                    j.detail = "killed on exit".clone()
+                    j.ended_ms = now_ms
+                    j.killed = true
+                }
+            }
+        } }
         std.Vec.drain_with(move workers, { move worker => std.tasks.Task.join_ok(move worker) })
+        std.Vec.drain_with(move shell_workers, { move worker => std.tasks.Task.join_ok(move worker) })
         restart
     }
+    let _ = std.sync.Mutex.into_inner(move shells)
     let _ = std.sync.Mutex.into_inner(move board)
     let exit_code: u8 = match std.sync.Shared.try_unwrap_mutex(move ui) {
         .Ok(u) => {
@@ -6264,13 +6300,14 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
     exit_code
 }
 
-priv fn tui_main_loop(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, mut rt: Runtime, board: std.sync.Mutex<BgBoard>) -> bool
+priv fn tui_main_loop(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, mut rt: Runtime, board: std.sync.Mutex<BgBoard>, shells: std.sync.Mutex<ShellBoard>) -> bool
     needs { std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let quit: bool = false
     let restart: bool = false
     while !quit {
         bg_notify(board, ui)
+        sh_notify(shells, ui)
         let dashboard = std.sync.Shared.with_mutex(ui, { u => u.state.modal == 7 && u.state.info_title.starts_with("Tasks ·") })
         if dashboard {
             let msg = bg_command(board, rt, "/tasks")
@@ -6419,6 +6456,19 @@ priv fn tui_main_loop(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, mut rt: Runtim
                     } })
                     continue
                 }
+                if text == "/shells" || text.starts_with("/shells ") {
+                    // #271: background shells — list, output, kill or clear (bypasses the prompt queue
+                    // like /tasks so a running shell can be inspected or stopped any time).
+                    let msg = sh_command(shells, text, std.sys.Clock.now() / 1_000_000)
+                    std.sync.Shared.with_mutex(ui, { mut u => {
+                        u.state.streaming = false
+                        u.state.thinking_open = false
+                        for line in msg.lines() {
+                            u.state.lines.push(tui_sanitize(line))
+                        }
+                    } })
+                    continue
+                }
                 let prompt = text.clone()
                 if text.starts_with("/") {
                     let name = std.sync.Shared.with_mutex(ui, { u => tui_skill_name(u.state.skill_commands, text) })
@@ -6456,7 +6506,7 @@ priv fn tui_main_loop(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, mut rt: Runtim
                     if !blocked {
                         let attached = rt.pending_images.len()
                         std.sync.Shared.with_mutex(ui, { mut u => tui_echo_user(mut u.state, text.clone(), attached) })
-                        tui_turn_with(board, ui, mut rt, prompt)
+                        tui_turn_with(board, shells, ui, mut rt, prompt)
                     }
                 }
             },
