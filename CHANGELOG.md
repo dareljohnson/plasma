@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.45] - 2027-01-01
+
+### Changed
+
+- add an MCP servers subsection with the /mcp add examples (#201)
+
 ## [v0.2.44] - 2027-01-01
 
 ### Fixed
