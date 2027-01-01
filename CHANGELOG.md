@@ -13,6 +13,13 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.38] - 2027-01-01
+
+### Added
+
+- set the API endpoint URL for kindi, ollama and openrouter from /config (#188)
+- /restart slash command relaunches Plasma and resumes the session (#187)
+
 ## [v0.2.37] - 2027-01-01
 
 ### Fixed
