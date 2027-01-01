@@ -13,6 +13,17 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.50] - 2027-01-01
+
+### Added
+
+- poll GitHub Releases while idle and auto-restart into updates (#237)
+- save API keys entered anywhere in the TUI to the profile (#239)
+
+### Fixed
+
+- /restart works again and several Plasma terminals can run side by side (#238)
+
 ## [v0.2.49] - 2027-01-01
 
 ### Added
