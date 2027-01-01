@@ -10,6 +10,10 @@ pub struct AgentConfig {
     pub thinking: ThinkingMode = .Off
     /// Images attached to the first user message of this run (a follow-up prompt).
     pub user_images: Vec<ImagePart> = []
+    /// Context window of the model in tokens: the auto-compaction threshold (#244).
+    pub context_window: u64 = 128_000
+    /// Compact the transcript automatically when it approaches the context window (#244).
+    pub auto_compact: bool = true
 }
 
 /// Conversation state carried across prompts.
@@ -32,6 +36,9 @@ pub enum AgentEvent {
     ToolStarted { call: ToolCall }
     ToolFinished { call: ToolCall, content: str, is_error: bool }
     Usage { turn: Usage, total: Usage }
+    /// The transcript was compacted (#244): one summary message plus the most recent messages
+    /// replace the earlier history. `est_before` and `est_after` are the chars/4 token estimates.
+    Compacted { duration_ms: u64, before: u64, after: u64, est_before: u64, est_after: u64 }
     TurnComplete { stop_reason: StopReason }
 }
 
@@ -105,15 +112,45 @@ priv fn agent_run_turn(
     approve: ApprovalRequest -> ApprovalDecision,
     run_tool: (ToolCall, (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>) -> ToolOutcome,
     on_event: AgentEvent -> (),
-) -> TurnOutcome fails { AgentError } {
+) -> TurnOutcome needs { std.sys.Clock } fails { AgentError } {
     state.messages.push(Message.User { text: prompt, images: cfg.user_images.clone() })
     let total = usage_zero()
     let text: str = ""
     let turns: u64 = 0
     let stop: StopReason = .Other
+    // Provider-reported size of the last response (input + output tokens), 0 until one arrives;
+    // together with the chars/4 estimate it drives the auto-compaction threshold (#244).
+    let last_reported: u64 = 0
+    // Cloned once: the compaction call inside the loop must not allocate on every iteration.
+    let compact_model: str = cfg.model.clone()
     loop {
         if turns >= cfg.max_turns {
             fail AgentError { message: "reached the maximum of ${cfg.max_turns} model turns without finishing — raise it with /max-turns N in the TUI, --max-turns N or PLASMA_MAX_TURNS" }
+        }
+        // Auto-compaction (#244) happens between model requests, never mid-stream: when the
+        // context approaches the window, summarize all but the last few messages through the
+        // provider (no tools) and continue with the summary plus the recent messages.
+        if cfg.auto_compact && state.messages.len() > compact_keep_verbatim() {
+            let est = compact_estimate(state.messages.clone())
+            let pressure = compact_pressure(est, last_reported)
+            if compact_needed_pressure(pressure, cfg.context_window) {
+                let before = state.messages.len()
+                let c0 = std.sys.Clock.now()
+                let compacted = compact_transcript(state.messages.clone(), stream, compact_model, compact_keep_verbatim(), "")
+                let ms = (std.sys.Clock.now() - c0) / 1_000_000
+                match move compacted {
+                    .Ok(newer) => {
+                        let after = newer.len()
+                        let est_after = compact_estimate(newer.clone())
+                        state.messages = newer
+                        // The next response reports the new, smaller size; the old figure would
+                        // trigger compaction again on the very next request.
+                        last_reported = 0
+                        on_event(AgentEvent.Compacted { duration_ms: ms, before, after, est_before: est, est_after })
+                    },
+                    .Err(e) => fail AgentError { message: "context compaction failed: ${e.message}" },
+                }
+            }
         }
         let req = ChatRequest {
             model: cfg.model.clone(),
@@ -139,6 +176,7 @@ priv fn agent_run_turn(
         total.input_tokens += turn.usage.input_tokens
         total.output_tokens += turn.usage.output_tokens
         state.usage = usage_add(state.usage, turn.usage)
+        last_reported = turn.usage.input_tokens + turn.usage.output_tokens
         on_event(AgentEvent.Usage { turn: turn.usage, total })
         // An empty turn (no text, no tool calls — e.g. a thinking-only reply) is not stored: an
         // empty assistant message has no content block the Anthropic API accepts (#218).

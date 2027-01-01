@@ -24,6 +24,16 @@ test "token estimate grows with content and compaction triggers over the window"
     assert !compact_needed(big, 1_000_000)
 }
 
+test "compaction pressure takes the larger of the estimate and the reported usage" {
+    assert compact_pressure(100, 0) == 100
+    assert compact_pressure(100, 500) == 500
+    assert compact_pressure(500, 100) == 500
+    assert compact_needed_pressure(90, 100)
+    assert !compact_needed_pressure(80, 100)
+    assert !compact_needed_pressure(80, 1_000_000)
+    assert compact_keep_verbatim() == 6
+}
+
 test "compaction summarizes older messages and keeps the last six" {
     let history: Vec<Message> = []
     for i in 0..10 {
@@ -31,8 +41,7 @@ test "compaction summarizes older messages and keeps the last six" {
     }
     let seen: Vec<ChatRequest> = []
     let fake = fake_provider([fake_text_turn("- summary bullet: old work")])
-    let streamed: str = ""
-    let cres = compact_transcript(history, { req, on_text => try { seen.push(req.clone()); fake_stream(mut fake, req, on_text)? } }, "fake-model".clone(), 6)
+    let cres = compact_transcript(history, { req, on_text => try { seen.push(req.clone()); fake_stream(mut fake, req, on_text)? } }, "fake-model".clone(), 6, "".clone())
     let out = match move cres {
         .Ok(v) => v,
         .Err(_) => {
@@ -47,14 +56,42 @@ test "compaction summarizes older messages and keeps the last six" {
     assert seen.len() == 1
     assert seen[0].tools.len() == 0
     assert seen[0].messages.len() == 1
-    assert seen[0].messages[0] is .User { text: "..." } || true
-    let _ = streamed
+    // The summarizer is asked for the structured sections; no focus without instructions.
+    if seen[0].messages[0] is .User { text } {
+        assert text.contains("Goal; Decisions; Files changed; Commands run and results; Open issues; Next steps")
+        assert !text.contains("Focus:")
+    } else {
+        assert false
+    }
+}
+
+test "compaction focus instructions are appended to the summarizer prompt" {
+    let history: Vec<Message> = []
+    for i in 0..8 {
+        history.push(compact_msg(i))
+    }
+    let seen: Vec<ChatRequest> = []
+    let fake = fake_provider([fake_text_turn("- focused summary")])
+    let cres = compact_transcript(history, { req, on_text => try { seen.push(req.clone()); fake_stream(mut fake, req, on_text)? } }, "m".clone(), 6, "keep the parser decisions".clone())
+    match move cres {
+        .Ok(v) => {
+            assert v.len() == 7
+        },
+        .Err(_) => {
+            assert false
+        },
+    }
+    if seen[0].messages[0] is .User { text } {
+        assert text.contains("Focus: keep the parser decisions")
+    } else {
+        assert false
+    }
 }
 
 test "compaction is a no-op for short transcripts and reports summarizer failure" {
     let short: Vec<Message> = [compact_msg(0), compact_msg(1)]
     let fake = fake_provider([])
-    let sres = compact_transcript(short, { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, "m".clone(), 6)
+    let sres = compact_transcript(short, { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, "m".clone(), 6, "".clone())
     let same = match move sres {
         .Ok(v) => v,
         .Err(_) => {
@@ -68,7 +105,7 @@ test "compaction is a no-op for short transcripts and reports summarizer failure
         history.push(compact_msg(i))
     }
     let fake2 = fake_provider([fake_error_turn(ProviderError { message: "HTTP 500: summarizer down", retryable: false })])
-    let res = compact_transcript(history, { req, on_text => try { fake_stream(mut fake2, req, on_text)? } }, "m".clone(), 6)
+    let res = compact_transcript(history, { req, on_text => try { fake_stream(mut fake2, req, on_text)? } }, "m".clone(), 6, "".clone())
     match move res {
         .Ok(_) => assert false,
         .Err(e) => assert e.message.contains("HTTP 500"),
@@ -97,11 +134,120 @@ test "runtime auto-compacts before a prompt when the transcript exceeds the wind
         assert outcome.text == "final answer"
         assert fake.requests.len() == 2
         assert fake.requests[0].tools.len() == 0
-        assert fake.requests[1].messages.len() == 8
+        // summary + the six most recent messages, the new prompt among them (#244)
+        assert fake.requests[1].messages.len() == 7
         if fake.requests[1].messages[0] is .User { text } {
             assert text.contains("SUMMARY-OF-EARLIER")
         } else {
             assert false
         }
     }
+}
+
+test "usage-based pressure compacts mid-turn between requests" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_compact")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let _ = std.sys.Fs.write(join_path(ws.clone(), "notes.txt"), std.bytes.of_str("hello\n"))?
+        let rt = fake_runtime(ws, .Yolo)
+        rt.settings.context_window = 100_000
+        for i in 0..4 {
+            rt.state.messages.push(compact_msg(i))
+        }
+        // The tool turn reports 101k tokens of usage — far past the 100k window even though the
+        // chars/4 estimate of this small transcript is tiny (#244, usage-based threshold).
+        let call = ToolCall { id: "c1".clone(), name: "read_file".clone(), arguments: "{\"path\":\"notes.txt\"}".clone() }
+        let big = FakeTurn { text: "".clone(), tool_calls: [call], stop_reason: .ToolUse, usage: Usage { input_tokens: 100_000, output_tokens: 1_000 }, error: .None }
+        let fake = fake_provider([big, fake_text_turn("SUMMARY-OF-EARLIER"), fake_text_turn("final answer")])
+        let compacted: Vec<(u64, u64)> = []
+        let outcome = runtime_run_with(
+            mut rt,
+            "next question".clone(),
+            { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+            { ev => match ev.clone() {
+                .Compacted { before, after, .. } => compacted.push((before, after)),
+                _ => (),
+            } },
+            { _req => .AllowOnce },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )?
+        assert outcome.text == "final answer"
+        assert fake.requests.len() == 3
+        assert fake.requests[0].tools.len() > 0
+        assert fake.requests[1].tools.len() == 0
+        assert fake.requests[2].messages.len() == 7
+        if fake.requests[2].messages[0] is .User { text } {
+            assert text.contains("SUMMARY-OF-EARLIER")
+        } else {
+            assert false
+        }
+        assert compacted.len() == 1
+        assert compacted[0].0 == 7
+        assert compacted[0].1 == 7
+    }
+}
+
+test "auto_compact off leaves the transcript alone when the window is exceeded" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_compact")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Yolo)
+        rt.settings.context_window = 120
+        rt.settings.auto_compact = false
+        for i in 0..9 {
+            rt.state.messages.push(compact_msg(i))
+        }
+        let fake = fake_provider([fake_text_turn("final answer")])
+        let outcome = runtime_run_with(
+            mut rt,
+            "next question".clone(),
+            { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+            { _ev => () },
+            { _req => .AllowOnce },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )?
+        assert outcome.text == "final answer"
+        assert fake.requests.len() == 1
+        assert fake.requests[0].messages.len() == 10
+    }
+}
+
+test "/compact summarizes the transcript from the command line and reports it" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_compact")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Ask)
+        let state = tui_state_new()
+        for i in 0..9 {
+            rt.state.messages.push(compact_msg(i))
+        }
+        tui_command(mut state, mut rt, "/compact".clone())
+        assert rt.state.messages.len() == 7
+        if rt.state.messages[0] is .User { text } {
+            assert text.contains("Summary of the earlier conversation:")
+        } else {
+            assert false
+        }
+        let last = state.lines[state.lines.len() - 1].clone()
+        assert last.contains("compacted conversation: 9 → 7 messages")
+        assert last.contains("tokens,")
+        // A transcript of six messages or fewer is left alone.
+        let rt2 = fake_runtime(ws, .Ask)
+        let state2 = tui_state_new()
+        rt2.state.messages.push(compact_msg(0))
+        rt2.state.messages.push(compact_msg(1))
+        tui_command(mut state2, mut rt2, "/compact".clone())
+        assert state2.lines[state2.lines.len() - 1].contains("nothing to compact: the transcript has 2 messages")
+    }
+}
+
+test "compaction notice formats counts, tokens and elapsed time" {
+    assert tui_compacted_line(18, 7, 24_000, 6_000, 1200) == "✻ compacted conversation: 18 → 7 messages (~24k → ~6k tokens, 1.2s)"
+    assert tui_compact_elapsed(850) == "850ms"
+    assert tui_compact_elapsed(1200) == "1.2s"
+    assert tui_compact_elapsed(1250) == "1.2s"
+    assert tui_compact_elapsed(12_000) == "12s"
 }

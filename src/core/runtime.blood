@@ -124,6 +124,8 @@ priv fn runtime_run_with(
         max_turns: rt.settings.max_turns,
         thinking: rt.settings.thinking,
         user_images: std.mem.take(mut rt.pending_images),
+        context_window: rt.settings.context_window,
+        auto_compact: rt.settings.auto_compact,
     }
     rt.turn_seq += 1
     let turn = rt.turn_seq
@@ -137,28 +139,9 @@ priv fn runtime_run_with(
     let perf_model = rt.model.clone()
     let turn_started_ns = std.sys.Clock.now()
     perf_log_turn_start(perf.clone(), session_id.clone(), turn, perf_endpoint.clone(), perf_model.clone())
-    // Auto-compaction (scn-14): when the transcript outgrows the context window, summarize all
-    // but the last 6 messages through the provider (no tools).
-    if rt.state.messages.len() > 6 && compact_needed(rt.state.messages.clone(), rt.settings.context_window) {
-        let compact_before = rt.state.messages.len()
-        let compact_t0 = std.sys.Clock.now()
-        let compacted = compact_transcript(rt.state.messages.clone(), stream, rt.model.clone(), 6)
-        let compact_ms = (std.sys.Clock.now() - compact_t0) / 1_000_000
-        match move compacted {
-            .Ok(newer) => {
-                let compact_after = newer.len()
-                rt.state.messages = newer
-                perf_log_compaction(perf.clone(), session_id.clone(), turn, compact_ms, compact_before, compact_after)
-            },
-            .Err(e) => {
-                let dur_ms = (std.sys.Clock.now() - turn_started_ns) / 1_000_000
-                perf_log_turn_end(perf.clone(), session_id.clone(), turn, false, dur_ms, 0, 0, "error".clone(), redact_text(e.message.clone()))
-                let ctx = CrashContext { session: session_id.clone(), endpoint: perf_endpoint.clone(), model: perf_model.clone(), operation: "context compaction".clone() }
-                let msg = crash_log_error(std.sys.Env.snapshot(), perf.clone(), ctx, e.message.clone())
-                fail AgentError { message: "context compaction failed: $msg" }
-            },
-        }
-    }
+    // Auto-compaction (#244) runs inside the agent loop, between model requests, so it also
+    // fires mid-turn when tool results push the transcript past the window; its Compacted
+    // event is logged as a perf `compaction` event by the emit bridge below.
     let workspace = rt.workspace.clone()
     let gate = rt.gate.clone()
     let gate_for_sub = rt.gate.clone()
@@ -252,6 +235,7 @@ priv fn runtime_run_with(
                         session_append(project_dir.clone(), session_id.clone(), Message.Tool { call_id: call.id, name: call.name, content, is_error })
                     },
                     .Usage { turn: tu, .. } => session_append_usage(project_dir.clone(), session_id.clone(), tu),
+                    .Compacted { duration_ms, before, after, .. } => perf_log_compaction(perf.clone(), session_id.clone(), turn, duration_ms, before, after),
                     _ => (),
                 }
                 emit(ev)

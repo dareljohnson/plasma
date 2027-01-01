@@ -12,7 +12,7 @@ Everything can also be set from the TUI's `/config` view ([Interactive TUI](tui.
 | Global profile | `%APPDATA%\plasma\config.toml` (Windows); `$XDG_CONFIG_HOME/plasma/config.toml` or `~/.config/plasma/config.toml` (macOS, Linux) | per-user settings: saved API keys (`[api_keys]`), saved API endpoint URLs (`[endpoint_urls]`), and any of the top-level keys as a default for every workspace. `permissions.txt` (remembered “always allow” choices) and `memory.md` (global memory) live next to it |
 
 Top-level keys: `endpoint`, `provider`, `model`, `base_url`, `permission_mode`, `max_turns`,
-`context_window`, `thinking`.
+`context_window`, `auto_compact`, `thinking`.
 
 ```toml
 # .plasma/config.toml
@@ -124,7 +124,8 @@ Typical use: `kindi` or `ollama` running on a different port or host, or pointin
 | Permission mode | `--permission-mode` > `PLASMA_PERMISSION_MODE` > project/global `permission_mode` > `ask` | `ask` (manual), `accept-edits` (auto-edits), `yolo` (auto), `plan` |
 | Thinking | `--thinking` > `PLASMA_THINKING` > project/global `thinking` > `off` | `off`, `low`, `medium`, `high`, `max` (aliases: `none`/`disabled`, `think`, `think-hard`, `ultrathink`, `xhigh`) |
 | Max turns | `--max-turns` > `PLASMA_MAX_TURNS` > project/global `max_turns` > `200` | model turns allowed per prompt |
-| Context window | `PLASMA_CONTEXT_WINDOW` > project/global `context_window` > `128000` | tokens; the transcript is compacted automatically as it approaches this size |
+| Context window | `PLASMA_CONTEXT_WINDOW` > project/global `context_window` > the model family default | tokens; the transcript is compacted automatically as it approaches this size. The default is `200000` for Claude models (`claude…`), `1000000` for Gemini models (`gemini…`) and `128000` otherwise |
+| Auto-compact | `PLASMA_AUTO_COMPACT` > project/global `auto_compact` > `true` | `true`/`false`; compact the transcript automatically when it approaches the context window (a manual `/compact` always works). `PLASMA_AUTO_COMPACT=0` (or `off`/`false`/`no`) turns only the automatic trigger off |
 
 In the TUI: `/model`, `/mode`, `/think` and `/max-turns` edit and persist these to
 `.plasma/config.toml`; Shift+Tab and the Agent mode row only cycle the live mode. See
@@ -136,6 +137,7 @@ In the TUI: `/model`, `/mode`, `/think` and `/max-turns` edit and persist these 
 |---|---|
 | `PLASMA_ENDPOINT`, `PLASMA_PROVIDER`, `PLASMA_MODEL`, `PLASMA_BASE_URL` | Choose the endpoint, wire protocol, model and base URL |
 | `PLASMA_PERMISSION_MODE`, `PLASMA_THINKING`, `PLASMA_MAX_TURNS`, `PLASMA_CONTEXT_WINDOW` | Agent mode, thinking level, turn budget, context window |
+| `PLASMA_AUTO_COMPACT` | `0` turns the automatic context compaction off (manual `/compact` still works) |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | OpenAI-compatible endpoint (the Ollama/Qwen launch pattern) |
 | `OPENROUTER_API_KEY`, `KINDI_API_KEY`, `OLLAMA_API_KEY` | Endpoint key variables |
 | `OLLAMA_HOST` | Infers the `ollama` endpoint and `http://<host>/v1` base URL |
