@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.58] - 2027-01-01
+
+### Added
+
+- background shell commands and a running-shells indicator (#271)
+
 ## [v0.2.57] - 2027-01-01
 
 ### Fixed
