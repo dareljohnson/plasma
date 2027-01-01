@@ -30,6 +30,8 @@ pub struct Cli {
     pub check: bool,
     @cli.Command(long: "force", help: "With 'skills install': overwrite an existing skill")
     pub force: bool,
+    @cli.Command(long: "user", help: "With 'skills install': install into the user-level ~/.claude/skills instead of the workspace")
+    pub user: bool,
     @cli.Command(positional: true, value_name: "COMMAND", help: "Optional subcommand: endpoints, update, skills")
     pub command: Vec<str>,
 }
@@ -73,6 +75,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
     }
     let want_check = args.check
     let want_force = args.force
+    let want_user = args.user
     let env = std.sys.Env.snapshot()
     let project_text = config_read_project(cwd)
     let global_text = config_read_global(env)
@@ -94,12 +97,9 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
                 return 0
             }
             if options.command.len() >= 3 && options.command[1] == "install" {
+                // local directory, GitHub repository (owner/repo[@ref][:subdir] or URL) or blood (#203)
                 let src = options.command[2].clone()
-                let res: Result<str, str> = if src == "blood" || src == "blood:blood" {
-                    skills_install_blood(cwd.clone(), "v0.0.26".clone(), want_force)
-                } else {
-                    skills_install_dir(cwd.clone(), src, want_force)
-                }
+                let res: Result<str, str> = skills_install_source(cwd.clone(), home.clone(), src, SkillInstallOptions { user_scope: want_user, force: want_force })
                 match res {
                     .Ok(msg) => {
                         std.sys.Stdio.write_out("$msg\n")?
@@ -111,7 +111,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
                     },
                 }
             }
-            std.sys.Stdio.eprintln("usage: plasma skills list | plasma skills install <dir|blood> [--force]")
+            std.sys.Stdio.eprintln("usage: plasma skills list | plasma skills install <dir | owner/repo[@ref][:subdir] | github.com URL | blood> [--force] [--user]")
             return 2
         }
         if options.command[0] == "mcp" {
