@@ -32,6 +32,23 @@ test "tui renders transcript, input line and status bar" {
     assert app.contains("tool: write_file")
 }
 
+test "tui /update defers the update to the run loop instead of blocking the command (#245)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_tui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        tui_command(mut state, mut rt, "/update".clone())
+        // the command only flags the request: the run loop runs the update outside the UI lock
+        // so progress lines and the "updating..." status repaint while it works
+        assert state.pending_update
+        assert !state.busy
+        assert state.lines.len() == 0
+        let _ = state.pending_update
+    }
+}
+
 test "tui key handling edits the input and submits commands; mode switching works" {
     provide { http.Client.Host, http.tls.Live } {
         let t = std.r#test.TempDir.with_prefix("plasma_tui")?
