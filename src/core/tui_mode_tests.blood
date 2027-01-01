@@ -2849,3 +2849,95 @@ test "copy mode keeps the selected line in view when it moves above the viewport
     }
     assert names.contains("/copy-mode".clone())
 }
+
+test "tui quoted argument splitting for /mcp add (#201)" {
+    let w = tui_split_quoted("/mcp add --header \"Authorization: Bearer abc\" producthunt https://mcp.producthunt.com/mcp".clone())
+    assert w.len() == 6
+    assert w[0] == "/mcp"
+    assert w[2] == "--header"
+    assert w[3] == "Authorization: Bearer abc"
+    assert w[4] == "producthunt"
+    assert w[5] == "https://mcp.producthunt.com/mcp"
+    let w2 = tui_split_quoted("  a   b\tc  ".clone())
+    assert w2.len() == 3
+    assert w2[2] == "c"
+    assert tui_split_quoted("".clone()).len() == 0
+    let w3 = tui_split_quoted("x \"\" y".clone())
+    assert w3.len() == 3
+    assert w3[1] == ""
+}
+
+test "tui /mcp add --transport http --scope user saves a remote server in the profile (#201)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_mcphttp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Ask)
+        rt.settings.global_dir = join_path(ws.clone(), "global".clone())
+        let state = tui_state_new()
+        // the Claude Code style form: transport, scope and a quoted header before name and URL
+        tui_command(mut state, mut rt, "/mcp add --transport http --scope user --header \"X-Api: 1\" producthunt http://127.0.0.1:9/mcp".clone())
+        assert rt.mcp.servers.len() == 1
+        assert rt.mcp.servers[0].name == "producthunt"
+        assert rt.mcp.servers[0].transport is .Http
+        assert rt.mcp.servers[0].url == "http://127.0.0.1:9/mcp"
+        assert rt.mcp.servers[0].headers.len() == 1
+        assert rt.mcp.servers[0].headers[0] == "X-Api: 1"
+        // only the user profile got the entry, not the project config
+        let gpath = join_path(rt.settings.global_dir.clone(), "config.toml".clone())
+        let gtext = fs_read_text_opt(gpath.clone()) ?? ""
+        assert gtext.contains("[[mcp]]")
+        assert gtext.contains("name = \"producthunt\"")
+        assert gtext.contains("transport = \"http\"")
+        assert gtext.contains("url = \"http://127.0.0.1:9/mcp\"")
+        assert gtext.contains("headers = [\"X-Api: 1\"]")
+        let ptext = fs_read_text_opt(join_path(rt.settings.project_dir.clone(), "config.toml".clone())) ?? ""
+        assert !ptext.contains("producthunt")
+        let all: str = ""
+        for l in state.lines {
+            all.push(l.clone())
+            all.push("\n")
+        }
+        assert all.contains("saved 'producthunt' in the user profile")
+        assert all.contains("producthunt: failed")
+        // the profile copy parses back as an http server
+        let back = parse_mcp_servers(gtext)
+        assert back.len() == 1
+        assert back[0].transport is .Http
+        assert back[0].url == "http://127.0.0.1:9/mcp"
+        assert back[0].headers[0] == "X-Api: 1"
+        // removing takes it out of the profile again
+        tui_command(mut state, mut rt, "/mcp remove producthunt".clone())
+        assert rt.mcp.servers.len() == 0
+        let gtext2 = fs_read_text_opt(gpath.clone()) ?? ""
+        assert parse_mcp_servers(gtext2).len() == 0
+        // a URL target without --transport is inferred as http and saved in the project config
+        tui_command(mut state, mut rt, "/mcp add inferred http://127.0.0.1:9/mcp".clone())
+        assert rt.mcp.servers.len() == 1
+        assert rt.mcp.servers[0].transport is .Http
+        assert rt.mcp.servers[0].url == "http://127.0.0.1:9/mcp"
+        let ptext2 = fs_read_text_opt(join_path(rt.settings.project_dir.clone(), "config.toml".clone())) ?? ""
+        let pback = parse_mcp_servers(ptext2)
+        assert pback.len() == 1
+        assert pback[0].name == "inferred"
+        assert pback[0].transport is .Http
+        tui_command(mut state, mut rt, "/mcp remove inferred".clone())
+        let ptext3 = fs_read_text_opt(join_path(rt.settings.project_dir.clone(), "config.toml".clone())) ?? ""
+        assert parse_mcp_servers(ptext3).len() == 0
+        // option errors are reported and add nothing
+        tui_command(mut state, mut rt, "/mcp add --transport websocket x y".clone())
+        tui_command(mut state, mut rt, "/mcp add --transport http onlyname".clone())
+        tui_command(mut state, mut rt, "/mcp add --header bad ph http://127.0.0.1:9/mcp".clone())
+        tui_command(mut state, mut rt, "/mcp add --bogus ph node s.js".clone())
+        assert rt.mcp.servers.len() == 0
+        let errs: str = ""
+        for l in state.lines {
+            errs.push(l.clone())
+            errs.push("\n")
+        }
+        assert errs.contains("unknown transport 'websocket'")
+        assert errs.contains("usage: /mcp add")
+        assert errs.contains("invalid header (use \"Name: Value\")")
+        assert errs.contains("unknown option '--bogus'")
+    }
+}

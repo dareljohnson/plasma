@@ -161,3 +161,51 @@ test "the global profile stores and removes an endpoint URL, parsed back with ap
         assert config_global_api_key(gdir.clone(), "kindi".clone()) == .Some("sk-kindi".clone())
     }
 }
+
+test "config_toml_set_mcp writes http servers and keeps stdio ones (#201)" {
+    let servers: Vec<McpServerSpec> = [
+        McpServerSpec { name: "demo".clone(), command: "node".clone(), args: ["srv.js".clone()] },
+        McpServerSpec { name: "ph".clone(), command: "".clone(), args: [], transport: .Http, url: "https://mcp.producthunt.com/mcp".clone(), headers: ["Authorization: Bearer x".clone()] },
+    ]
+    let text = config_toml_set_mcp("model = \"m\"\n".clone(), servers.clone())
+    assert text.contains("name = \"demo\"")
+    assert text.contains("command = \"node\"")
+    assert text.contains("transport = \"http\"")
+    assert text.contains("url = \"https://mcp.producthunt.com/mcp\"")
+    assert text.contains("headers = [\"Authorization: Bearer x\"]")
+    assert !text.contains("command = \"\"")
+    // the written text parses back into the same two specs
+    let back = parse_mcp_servers(text.clone())
+    assert back.len() == 2
+    assert back[0].transport is .Stdio
+    assert back[1].transport is .Http
+    assert back[1].url == "https://mcp.producthunt.com/mcp"
+    assert back[1].headers[0] == "Authorization: Bearer x"
+    // rewriting replaces the [[mcp]] tables and keeps the rest of the file
+    let text2 = config_toml_set_mcp(text.clone(), [McpServerSpec { name: "only".clone(), command: "x".clone(), args: [] }])
+    assert text2.contains("model = \"m\"")
+    assert text2.contains("name = \"only\"")
+    assert !text2.contains("producthunt")
+}
+
+test "the global profile stores MCP servers and keeps the other profile content (#201)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_gmcp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let gdir = std.r#test.TempDir.path(t)
+        assert config_global_set_api_key(gdir.clone(), "openai".clone(), "sk-keep".clone())
+        let servers: Vec<McpServerSpec> = [McpServerSpec { name: "ph".clone(), command: "".clone(), args: [], transport: .Http, url: "https://mcp.producthunt.com/mcp".clone(), headers: ["Authorization: Bearer x".clone()] }]
+        assert config_global_set_mcp(gdir.clone(), servers)
+        let txt = fs_read_text_opt(join_path(gdir.clone(), "config.toml".clone())) ?? ""
+        assert config_doc_api_key(.Some(txt.clone()), "openai".clone()) == .Some("sk-keep".clone())
+        let back = parse_mcp_servers(txt.clone())
+        assert back.len() == 1
+        assert back[0].transport is .Http
+        assert back[0].url == "https://mcp.producthunt.com/mcp"
+        // removing writes the [[mcp]] tables away and keeps the key
+        assert config_global_set_mcp(gdir.clone(), [])
+        let txt2 = fs_read_text_opt(join_path(gdir.clone(), "config.toml".clone())) ?? ""
+        assert parse_mcp_servers(txt2.clone()).len() == 0
+        assert config_doc_api_key(.Some(txt2), "openai".clone()) == .Some("sk-keep".clone())
+    }
+}

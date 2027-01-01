@@ -97,21 +97,44 @@ pub fn config_toml_set_mcp(text: str, servers: Vec<McpServerSpec>) -> str {
         let l1: str = "name = "
         l1.push(json_quote(s.name))
         out.push(l1)
-        let l2: str = "command = "
-        l2.push(json_quote(s.command))
-        out.push(l2)
-        if s.args.len() > 0 {
-            let l3: str = "args = ["
-            let first = true
-            for a in s.args {
-                if !first {
-                    l3.push(", ")
+        if s.transport is .Http {
+            // Streamable HTTP endpoint (#201): transport, url and optional headers.
+            let lt: str = "transport = "
+            lt.push(json_quote(s.transport.name()))
+            out.push(lt)
+            let lu: str = "url = "
+            lu.push(json_quote(s.url))
+            out.push(lu)
+            if s.headers.len() > 0 {
+                let lh: str = "headers = ["
+                let first = true
+                for h in s.headers {
+                    if !first {
+                        lh.push(", ")
+                    }
+                    first = false
+                    lh.push(json_quote(h.clone()))
                 }
-                first = false
-                l3.push(json_quote(a.clone()))
+                lh.push("]")
+                out.push(lh)
             }
-            l3.push("]")
-            out.push(l3)
+        } else {
+            let l2: str = "command = "
+            l2.push(json_quote(s.command))
+            out.push(l2)
+            if s.args.len() > 0 {
+                let l3: str = "args = ["
+                let first = true
+                for a in s.args {
+                    if !first {
+                        l3.push(", ")
+                    }
+                    first = false
+                    l3.push(json_quote(a.clone()))
+                }
+                l3.push("]")
+                out.push(l3)
+            }
         }
     }
     let joined = std.text.join(out, "\n")
@@ -147,6 +170,15 @@ pub fn config_project_set_mcp(project_dir: str, servers: Vec<McpServerSpec>) -> 
         .Ok(_) => true,
         .Err(_) => false,
     }
+}
+
+/// Rewrite the `[[mcp]]` tables of the global profile `<global_dir>/config.toml` (#201).
+/// Returns false when the file cannot be written.
+pub fn config_global_set_mcp(global_dir: str, servers: Vec<McpServerSpec>) -> bool needs { std.sys.Fs } {
+    let path = join_path(global_dir.clone(), "config.toml".clone())
+    let current = fs_read_text_opt(path) ?? ""
+    let next = config_toml_set_mcp(current, servers)
+    config_global_write(global_dir, next)
 }
 
 /// A named entry to write into a string-map table of a config TOML text (#180, #188): `table`

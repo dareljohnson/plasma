@@ -1,10 +1,51 @@
 namespace plasma
 
-/// One MCP server entry from `[[mcp]]` in a Plasma config file.
+/// How Plasma talks to an MCP server (#201): `.Stdio` spawns a local command and speaks
+/// JSON-RPC over its stdin/stdout; `.Http` POSTs JSON-RPC to a Streamable HTTP endpoint URL.
+@derive(Copy, Eq, Show)
+pub enum McpTransport {
+    Stdio
+    Http
+}
+
+pub fn McpTransport.name(t: McpTransport) -> str {
+    match t {
+        .Stdio => "stdio",
+        .Http => "http",
+    }
+}
+
+/// Accepted names: `stdio`, `http` (also `streamable-http`).
+pub fn McpTransport.parse(s: str) -> Option<McpTransport> {
+    let v = std.text.lower(s.trim().clone())
+    if v == "stdio" {
+        .Some(.Stdio)
+    } else if v == "http" || v == "streamable-http" || v == "streamable_http" {
+        .Some(.Http)
+    } else {
+        .None
+    }
+}
+
+/// One MCP server entry from `[[mcp]]` in a Plasma config file, or added with `/mcp add`.
 pub struct McpServerSpec {
     pub name: str
+    /// The command to spawn for the stdio transport.
     pub command: str
     pub args: Vec<str>
+    /// Transport (#201): stdio (default) or http.
+    pub transport: McpTransport = .Stdio
+    /// Streamable HTTP endpoint URL (http transport).
+    pub url: str = ""
+    /// Extra HTTP headers for the http transport, each "Name: Value" (e.g. an Authorization
+    /// header). Kept in the config file as written.
+    pub headers: Vec<str> = []
+}
+
+/// Session state of one Streamable HTTP MCP conversation (#201): the `Mcp-Session-Id` the
+/// server returned from `initialize`, sent on every later request.
+pub struct McpHttpSession {
+    pub id: str
 }
 
 /// One tool advertised by an MCP server (`tools/list`).
@@ -294,6 +335,156 @@ priv fn mcp_stdio_exchange(mut child: std.sys.IoChild, mut pending: Vec<u8>, lin
     }
 }
 
+/// Split a "Name: Value" header line (both trimmed); `.None` when malformed (#201).
+pub fn mcp_parse_header(line: str) -> Option<(str, str)> {
+    let idx = match try { line.find(":")? } {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    if idx == 0 {
+        return .None
+    }
+    let name = line[0..idx].trim().clone()
+    let value = line[idx + 1..line.len()].trim().clone()
+    if name.len() == 0 || value.len() == 0 {
+        return .None
+    }
+    .Some((name, value))
+}
+
+/// Add one header to an HTTP request under construction (#201); an invalid name or value
+/// becomes an MCP error instead of a panic.
+priv fn mcp_http_header(move req: http.ClientRequest, name: str, value: str) -> Result<http.ClientRequest, McpError> {
+    match try { req.with_header(name.clone(), value.clone())? } {
+        .Ok(r) => .Ok(r),
+        .Err(_) => .Err(McpError { message: "MCP: invalid header '$name'" }),
+    }
+}
+
+/// True when an SSE event payload is a JSON-RPC response (it carries an `id`), not a server
+/// notification or request.
+priv fn mcp_sse_is_response(data: str) -> bool {
+    let t = data.trim()
+    if !t.starts_with("{") {
+        return false
+    }
+    let c = std.json.Cursor.new(t.clone())
+    match try { c.opt_field("id")? } {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+}
+
+/// One Streamable HTTP MCP exchange (#201): POSTs one JSON-RPC line to `spec.url` and returns
+/// the response line for an id-bearing request, or "" for a notification. The server may answer
+/// with `application/json` or a `text/event-stream` carrying the response as an SSE event; a
+/// 202/204 acknowledges a notification. `session.id` keeps the `Mcp-Session-Id` header the
+/// server hands out on initialize and sends it on later requests.
+priv fn mcp_http_exchange(spec: McpServerSpec, mut session: McpHttpSession, line: str) -> Result<str, McpError>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let url = spec.url.clone()
+    let cleartext = url.starts_with("http://")
+    let r0 = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 60_000 })
+        .with_text_body(line.clone())
+    let r1 = match mcp_http_header(move r0, "content-type".clone(), "application/json".clone()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let r2 = match mcp_http_header(move r1, "accept".clone(), "application/json, text/event-stream".clone()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let r3 = match mcp_http_header(move r2, "mcp-protocol-version".clone(), "2025-06-18".clone()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let r4 = if session.id.len() > 0 {
+        match mcp_http_header(move r3, "mcp-session-id".clone(), session.id.clone()) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        r3
+    }
+    let built: Result<http.ClientRequest, McpError> = .Ok(r4)
+    for h in spec.headers {
+        built = match move built {
+            .Ok(req) => match mcp_parse_header(h.clone()) {
+                .Some(pair) => mcp_http_header(move req, pair.0.clone(), pair.1.clone()),
+                // do not echo the header text: it may carry a token
+                .None => .Err(McpError { message: "MCP: invalid header (use 'Name: Value')" }),
+            },
+            .Err(e) => .Err(e),
+        }
+    }
+    let rq = match built {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let cfg = http.StreamConfig { allow_http: cleartext, allow_private_ips: cleartext }
+    let stream = match try { http.HttpStream.open(rq, cfg)? } {
+        .Ok(s) => s,
+        .Err(err) => return .Err(McpError { message: "MCP: connection failed: $err" }),
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    if stream.header("mcp-session-id") is .Some(id) {
+        if id.len() > 0 {
+            session.id = id.clone()
+        }
+    }
+    if status == 202 || status == 204 {
+        return .Ok("".clone())
+    }
+    if status < 200 || status >= 300 {
+        let body: str = match try { stream.read_all_text()? } {
+            .Ok(b) => b,
+            .Err(_) => "".clone(),
+        }
+        let b = body.trim().clone()
+        let msg: str = "MCP: HTTP $status"
+        if b.len() > 0 {
+            msg.push(": ")
+            let end = if b.len() > 200 { b.floor_char_boundary(200) } else { b.len() }
+            msg.push(b[0..end].clone())
+        }
+        return .Err(McpError { message: msg })
+    }
+    let is_notification = !line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":")
+    if is_notification {
+        return .Ok("".clone())
+    }
+    let ctype: str = stream.header("content-type") ?? ""
+    if ctype.contains("text/event-stream") {
+        let parser = http.SseParser.new()
+        loop {
+            let got: Result<Option<http.SseEvent>, http.ClientError> = try { stream.next_sse(mut parser)? }
+            match move got {
+                .Ok(.Some(ev)) => {
+                    if ev.data.len() > 0 && mcp_sse_is_response(ev.data.clone()) {
+                        return .Ok(ev.data.clone())
+                    }
+                },
+                .Ok(.None) => break,
+                .Err(err) => return .Err(McpError { message: "MCP: event stream failed: $err" }),
+            }
+        }
+        return .Err(McpError { message: "MCP: the server closed the event stream without a response" })
+    }
+    match try { stream.read_all_text()? } {
+        .Ok(t) => {
+            let body = t.trim().clone()
+            if body.len() == 0 {
+                return .Err(McpError { message: "MCP: the server returned an empty response" })
+            }
+            .Ok(body)
+        },
+        .Err(_) => .Err(McpError { message: "MCP: could not read the server response" }),
+    }
+}
+
 /// Start a server, run the handshake and `tools/list` over one transport closure.
 priv fn mcp_connect_with(send: (str) -> Result<str, McpError>, server: str) -> Result<Vec<McpTool>, McpError> {
     let _ = mcp_handshake(send)?
@@ -320,19 +511,28 @@ priv fn mcp_stdio_spawn(spec: McpServerSpec) -> Option<std.sys.IoChild> needs { 
     }
 }
 
-/// Spawn a stdio MCP server, handshake, list its tools and record the catalog. The child is
-/// closed again right away; each tool call opens its own short session. Failures are recorded
-/// per server and never abort the run.
-pub fn mcp_manager_connect(mut mgr: McpManager, spec: McpServerSpec) needs { std.sys.Process } {
+/// Connect to one MCP server — spawn its stdio command or open its HTTP endpoint — run the
+/// handshake, list its tools and record the catalog. A stdio child is closed again right away;
+/// each tool call opens its own short session. Re-adding a server with an existing name replaces
+/// that entry. Failures are recorded per server and never abort the run.
+pub fn mcp_manager_connect(mut mgr: McpManager, spec: McpServerSpec)
+    needs { std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    mcp_manager_remove(mut mgr, spec.name.clone())
     mgr.servers.push(spec.clone())
-    let spawned = mcp_stdio_spawn(spec.clone())
-    let .Some(child) = spawned else {
-        mgr.catalogs.push(McpCatalog { name: spec.name.clone(), ok: false, detail: "could not start '${spec.command}'", tools: [] })
-        return
+    let result: Result<Vec<McpTool>, McpError> = if spec.transport is .Http {
+        let session = McpHttpSession { id: "".clone() }
+        mcp_connect_with({ line => mcp_http_exchange(spec.clone(), mut session, line) }, spec.name.clone())
+    } else {
+        let spawned = mcp_stdio_spawn(spec.clone())
+        let .Some(child) = spawned else {
+            mgr.catalogs.push(McpCatalog { name: spec.name.clone(), ok: false, detail: "could not start '${spec.command}'", tools: [] })
+            return
+        }
+        let pending: Vec<u8> = []
+        let r = mcp_connect_with({ line => mcp_stdio_exchange(mut child, mut pending, line) }, spec.name.clone())
+        mcp_stdio_close(move child)
+        r
     }
-    let pending: Vec<u8> = []
-    let result = mcp_connect_with({ line => mcp_stdio_exchange(mut child, mut pending, line) }, spec.name.clone())
-    mcp_stdio_close(move child)
     match result {
         .Ok(tools) => mgr.catalogs.push(McpCatalog { name: spec.name.clone(), ok: true, detail: "connected".clone(), tools }),
         .Err(e) => mgr.catalogs.push(McpCatalog { name: spec.name.clone(), ok: false, detail: e.message, tools: [] }),
@@ -366,7 +566,7 @@ pub fn mcp_manager_specs(mgr: McpManager) -> Vec<ToolSpec> {
 pub fn mcp_manager_status_text(mgr: McpManager) -> str {
     let out: str = ""
     if mgr.catalogs.len() == 0 {
-        out.push("no MCP servers configured (add [[mcp]] entries to .plasma/config.toml)\n")
+        out.push("no MCP servers configured (/mcp add <name> <command> [args...] or /mcp add --transport http <name> <url>, or [[mcp]] entries in .plasma/config.toml)\n")
         return out
     }
     for s in mgr.catalogs {
@@ -405,28 +605,10 @@ priv fn mcp_find_spec(mgr: McpManager, server: str) -> Option<McpServerSpec> {
     .None
 }
 
-/// Dispatch a model tool call named `mcp__<server>__<tool>`: a short stdio session runs the
-/// MCP handshake and `tools/call`, then the child is closed.
-pub fn mcp_manager_call(mgr: McpManager, full_name: str, arguments_json: str) -> ToolOutcome needs { std.sys.Process } {
-    let parts = mcp_split_tool(full_name.clone())
-    let .Some(names) = parts else {
-        return tool_err("MCP: unknown tool '${full_name}'")
-    }
-    if !mcp_catalog_ok(mgr, names.server.clone()) {
-        return tool_err("MCP: server '${names.server}' is not connected")
-    }
-    let spec = mcp_find_spec(mgr, names.server.clone())
-    let .Some(server_spec) = spec else {
-        return tool_err("MCP: server '${names.server}' is not configured")
-    }
-    let spawned = mcp_stdio_spawn(server_spec.clone())
-    let .Some(child) = spawned else {
-        return tool_err("MCP: could not start '${server_spec.command}'")
-    }
-    let pending: Vec<u8> = []
-    let res = mcp_handshake_and_call({ line => mcp_stdio_exchange(mut child, mut pending, line) }, names.tool.clone(), arguments_json)
-    mcp_stdio_close(move child)
-    match res {
+/// Turn a `tools/call` result into the tool outcome: server-reported errors (`isError`) and
+/// transport/JSON-RPC errors become `tool_err`.
+priv fn mcp_call_outcome(move res: Result<(str, bool), McpError>) -> ToolOutcome {
+    match move res {
         .Ok(pair) => {
             if pair.1 {
                 let msg: str = pair.0.clone()
@@ -440,6 +622,37 @@ pub fn mcp_manager_call(mgr: McpManager, full_name: str, arguments_json: str) ->
         },
         .Err(e) => tool_err(e.message),
     }
+}
+
+/// Dispatch a model tool call named `mcp__<server>__<tool>`: a short session runs the MCP
+/// handshake and `tools/call` over the server's transport (a stdio child, closed again, or the
+/// HTTP endpoint).
+pub fn mcp_manager_call(mgr: McpManager, full_name: str, arguments_json: str) -> ToolOutcome
+    needs { std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let parts = mcp_split_tool(full_name.clone())
+    let .Some(names) = parts else {
+        return tool_err("MCP: unknown tool '${full_name}'")
+    }
+    if !mcp_catalog_ok(mgr, names.server.clone()) {
+        return tool_err("MCP: server '${names.server}' is not connected")
+    }
+    let spec = mcp_find_spec(mgr, names.server.clone())
+    let .Some(server_spec) = spec else {
+        return tool_err("MCP: server '${names.server}' is not configured")
+    }
+    if server_spec.transport is .Http {
+        let session = McpHttpSession { id: "".clone() }
+        let res = mcp_handshake_and_call({ line => mcp_http_exchange(server_spec.clone(), mut session, line) }, names.tool.clone(), arguments_json)
+        return mcp_call_outcome(res)
+    }
+    let spawned = mcp_stdio_spawn(server_spec.clone())
+    let .Some(child) = spawned else {
+        return tool_err("MCP: could not start '${server_spec.command}'")
+    }
+    let pending: Vec<u8> = []
+    let res = mcp_handshake_and_call({ line => mcp_stdio_exchange(mut child, mut pending, line) }, names.tool.clone(), arguments_json)
+    mcp_stdio_close(move child)
+    mcp_call_outcome(res)
 }
 
 /// Forget a configured server and its discovered tools.
@@ -465,8 +678,10 @@ pub fn mcp_manager_shutdown(mut mgr: McpManager) {
     mgr.catalogs.clear()
 }
 
-/// Parse `[[mcp]]` entries (array of tables) from one config file's text. Invalid TOML or
-/// entries without both `name` and `command` are skipped.
+/// Parse `[[mcp]]` entries (array of tables) from one config file's text. A stdio entry needs
+/// `name` and `command` (with optional `args`); an http entry has `transport = "http"`, `name`
+/// and an http(s) `url` (with optional `headers = ["Name: Value", ...]`). Invalid TOML and
+/// incomplete entries are skipped.
 pub fn parse_mcp_servers(text: str) -> Vec<McpServerSpec> {
     let out: Vec<McpServerSpec> = []
     if text.trim().len() == 0 {
@@ -480,6 +695,26 @@ pub fn parse_mcp_servers(text: str) -> Vec<McpServerSpec> {
     if entries is .Some(items) {
         for item in items {
             let name = item.get_str("name") ?? ""
+            let tr = match McpTransport.parse(item.get_str("transport") ?? "stdio") {
+                .Some(x) => x,
+                .None => continue,
+            }
+            if tr is .Http {
+                let url = item.get_str("url") ?? ""
+                if name.len() > 0 && (url.starts_with("http://") || url.starts_with("https://")) {
+                    let headers: Vec<str> = []
+                    let raw_headers = item.get_array("headers")
+                    if raw_headers is .Some(values) {
+                        for v in values {
+                            if v is .Str { v: header_value } {
+                                headers.push(header_value.clone())
+                            }
+                        }
+                    }
+                    out.push(McpServerSpec { name: name.clone(), command: "".clone(), args: [], transport: .Http, url: url.clone(), headers })
+                }
+                continue
+            }
             let command = item.get_str("command") ?? ""
             if name.len() > 0 && command.len() > 0 {
                 let args: Vec<str> = []
@@ -493,6 +728,36 @@ pub fn parse_mcp_servers(text: str) -> Vec<McpServerSpec> {
                 }
                 out.push(McpServerSpec { name: name.clone(), command: command.clone(), args })
             }
+        }
+    }
+    out
+}
+
+/// `servers` with `spec` added: an entry with the same name is replaced, else `spec` is
+/// appended (#201). Keeps the order of the others.
+pub fn mcp_with_spec(servers: Vec<McpServerSpec>, spec: McpServerSpec) -> Vec<McpServerSpec> {
+    let out: Vec<McpServerSpec> = []
+    let replaced: bool = false
+    for s in servers {
+        if s.name == spec.name {
+            out.push(spec.clone())
+            replaced = true
+        } else {
+            out.push(s.clone())
+        }
+    }
+    if !replaced {
+        out.push(spec.clone())
+    }
+    out
+}
+
+/// `servers` without the entry named `name` (#201).
+pub fn mcp_without_spec(servers: Vec<McpServerSpec>, name: str) -> Vec<McpServerSpec> {
+    let out: Vec<McpServerSpec> = []
+    for s in servers {
+        if s.name != name {
+            out.push(s.clone())
         }
     }
     out

@@ -160,21 +160,59 @@ In the TUI: `/model`, `/mode`, `/think` and `/max-turns` edit and persist these 
 
 ## MCP servers
 
-MCP servers are configured with `[[mcp]]` tables in the project or global config — or with
-`/mcp add <name> <command> [args...]` and `/mcp remove <name>` in the TUI (saved to
-`.plasma/config.toml`):
+MCP servers are configured with `[[mcp]]` tables in the project or global config — or added from
+the TUI prompt with `/mcp add` and removed with `/mcp remove <name>`.
+
+### Adding a server from the prompt
+
+```
+/mcp add <name> <command> [args...]                                  a local stdio server
+/mcp add --transport http <name> <http(s)://url>                     a remote Streamable HTTP server
+/mcp add --scope user producthunt https://mcp.producthunt.com/mcp    saved in the user profile
+/mcp add --header "Authorization: Bearer <token>" api https://host/mcp   with an auth header
+```
+
+| Option | Meaning |
+|---|---|
+| `--transport stdio\|http` | how Plasma talks to the server; a target that starts with `http://` or `https://` is taken as `http` even without the flag |
+| `--scope project\|user` | where the entry is saved: `project` (default, `<workspace>/.plasma/config.toml`) or `user` (the global profile `config.toml`; `global` and `local` are accepted as aliases) |
+| `--header "Name: Value"` | extra HTTP header for the http transport, repeatable |
+
+Options may come before or after the name, and values with spaces go in double quotes. `/mcp`
+shows the status of every server (connected with its tool count, or the failure reason) and the
+newly added server's tools become available to the model right away.
+
+### Config file format
 
 ```toml
+# a stdio server (the default transport)
 [[mcp]]
 name = "fetch"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-fetch"]
+
+# a remote Streamable HTTP server
+[[mcp]]
+name = "producthunt"
+transport = "http"
+url = "https://mcp.producthunt.com/mcp"
+headers = ["Authorization: Bearer <token>"]   # optional
 ```
 
-The stdio transport is supported: Plasma spawns the server and speaks JSON-RPC over its
-stdin/stdout. Each server's tools are offered to the model as `mcp__<server>__<tool>` alongside the
-built-in tools; a server that fails to start is shown as failed in `/mcp` without aborting the run.
-`plasma mcp list` prints the same status from the CLI.
+### Transports
+
+- **stdio** — Plasma spawns the command and speaks newline-delimited JSON-RPC over its
+  stdin/stdout; a short session runs the handshake and the tool call, then the child is closed.
+- **Streamable HTTP** — Plasma POSTs JSON-RPC to the `url` with
+  `Accept: application/json, text/event-stream` and `MCP-Protocol-Version: 2025-06-18`; the server
+  answers with JSON or an SSE stream carrying the response, and the `Mcp-Session-Id` it returns on
+  `initialize` is sent on later requests. Extra `headers` (e.g. an `Authorization` token) ride on
+  every request.
+
+Each server's tools are offered to the model as `mcp__<server>__<tool>` alongside the built-in
+tools and are gated like edits (mutating). A server that fails to start or answers with an HTTP
+error is shown as failed in `/mcp` (and `plasma mcp list`) with the reason, without aborting the
+run.
 
 ## Command line
 

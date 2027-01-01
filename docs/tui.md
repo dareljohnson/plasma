@@ -45,7 +45,7 @@ complete, Enter to run the highlighted command).
 | `/copy-image` | `[n]` | copy an attached image back to the clipboard |
 | `/copy` | | copy the transcript to the clipboard |
 | `/copy-mode` | | select transcript lines with Up/Down from the keyboard and copy them — Enter copies, Esc cancels |
-| `/mcp` | `add <name> <command> [args...]` · `remove <name>` | MCP servers: status dialog, add or remove (saved to `.plasma/config.toml`) |
+| `/mcp` | `add [--transport stdio\|http] [--scope project\|user] [--header "Name: Value"] <name> <command> [args...]` · `add <name> <http(s)://url>` · `remove <name>` | MCP servers: status dialog, add a local stdio server or a remote Streamable HTTP server (saved to `.plasma/config.toml`, or the user profile with `--scope user`), remove |
 | `/memory` | | remembered rules (dialog) |
 | `/skills` | | discovered skills (dialog) |
 | `/clear` | | clear the transcript and start a new session |
@@ -101,7 +101,7 @@ that line.
 | `/key <value>` and the `/model` view's API key row | session memory only — never written to disk |
 | API endpoint (base URL) set on the `/config` → API endpoint row | `[endpoint_urls]` in the global profile `config.toml` |
 | “Always allow” tool permissions | `<global dir>/permissions.txt` |
-| MCP servers added with `/mcp add` | `[[mcp]]` in `<workspace>/.plasma/config.toml` |
+| MCP servers added with `/mcp add` | `[[mcp]]` in `<workspace>/.plasma/config.toml`, or in the global profile `config.toml` with `--scope user` |
 | Sessions | `<workspace>/.plasma/sessions/<id>.jsonl` |
 | Project memory / global memory | `<workspace>/.plasma/memory.md` / `<global dir>/memory.md` |
 

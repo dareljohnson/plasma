@@ -2835,6 +2835,51 @@ priv fn tui_parse_u64(s: str) -> Option<u64> {
     .Some(out)
 }
 
+/// Split a command line into words on spaces and tabs, keeping double-quoted words together
+/// (#201): `/mcp add --header "Authorization: Bearer x" name url` keeps the header in one word.
+pub fn tui_split_quoted(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let in_quote: bool = false
+    let any: bool = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if in_quote {
+            if b == 34 {
+                in_quote = false
+            } else {
+                cur.push(b)
+            }
+            continue
+        }
+        if b == 34 {
+            in_quote = true
+            any = true
+            continue
+        }
+        if b == 32 || b == 9 {
+            if any || cur.len() > 0 {
+                match try { std.text.from_utf8(cur.clone())? } {
+                    .Ok(w) => out.push(w),
+                    .Err(_) => (),
+                }
+                cur.clear()
+                any = false
+            }
+            continue
+        }
+        cur.push(b)
+        any = true
+    }
+    if any || cur.len() > 0 {
+        match try { std.text.from_utf8(cur)? } {
+            .Ok(w) => out.push(w),
+            .Err(_) => (),
+        }
+    }
+    out
+}
+
 /// Path for the next attached image: `<project_dir>/paste/image-<n>.png`, the first free number.
 priv fn tui_next_image_path(project_dir: str) -> str needs { std.sys.Fs } {
     let dir = join_path(project_dir.clone(), "paste".clone())
@@ -4740,24 +4785,135 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     if cmd == "/mcp" {
         let sub: str = if parts.len() >= 2 { parts[1].trim().clone() } else { "list".clone() }
         if sub == "add" {
-            if parts.len() < 4 {
-                s.lines.push("usage: /mcp add <name> <command> [args...]".clone())
+            // /mcp add [--transport stdio|http] [--scope project|user] [--header "Name: Value"]
+            //          <name> <command> [args...]   — a local stdio server
+            // /mcp add [--scope project|user] [--header "Name: Value"] <name> <http(s)://url>
+            //          — a remote Streamable HTTP server (#201)
+            let usage: str = "usage: /mcp add [--transport stdio|http] [--scope project|user] [--header \"Name: Value\"] <name> <command> [args...] — or <name> <http(s)://url> for a remote server"
+            let words = tui_split_quoted(line.clone())
+            let transport_s: str = "".clone()
+            let scope: str = "project".clone()
+            let headers: Vec<str> = []
+            let pos: Vec<str> = []
+            let i: u64 = 2
+            while i < words.len() {
+                let w = words[i].clone()
+                if w == "--transport" || w == "--scope" || w == "--header" {
+                    if i + 1 >= words.len() {
+                        s.lines.push(usage.clone())
+                        return
+                    }
+                    let v = words[i + 1].clone()
+                    if w == "--transport" {
+                        transport_s = v
+                    } else if w == "--scope" {
+                        scope = std.text.lower(v)
+                    } else {
+                        headers.push(v)
+                    }
+                    i += 2
+                    continue
+                }
+                if w.starts_with("--transport=") {
+                    transport_s = w[12..w.len()].clone()
+                    i += 1
+                    continue
+                }
+                if w.starts_with("--scope=") {
+                    scope = std.text.lower(w[8..w.len()].clone())
+                    i += 1
+                    continue
+                }
+                if w.starts_with("--header=") {
+                    headers.push(w[9..w.len()].clone())
+                    i += 1
+                    continue
+                }
+                if w.starts_with("--") {
+                    let m: str = "unknown option '"
+                    m.push(w.clone())
+                    m.push("' — ")
+                    m.push(usage.clone())
+                    s.lines.push(m)
+                    return
+                }
+                pos.push(w.clone())
+                i += 1
+            }
+            if pos.len() < 2 {
+                s.lines.push(usage.clone())
                 return
             }
-            let name = parts[2].trim().clone()
-            let command = parts[3].trim().clone()
-            let args: Vec<str> = []
-            for i in 4..parts.len() {
-                let a = parts[i].trim()
-                if a.len() > 0 {
-                    args.push(a.clone())
+            let name = pos[0].clone()
+            let target = pos[1].clone()
+            let is_url = target.starts_with("http://") || target.starts_with("https://")
+            let tr: McpTransport = if transport_s.len() > 0 {
+                match McpTransport.parse(transport_s.clone()) {
+                    .Some(t) => t,
+                    .None => {
+                        s.lines.push("unknown transport '${transport_s}' (use stdio or http)".clone())
+                        return
+                    },
+                }
+            } else if is_url {
+                .Http
+            } else {
+                .Stdio
+            }
+            let save_user: bool = scope == "user" || scope == "global"
+            if !save_user && scope != "project" && scope != "local" {
+                s.lines.push("unknown scope '${scope}' (use project or user)".clone())
+                return
+            }
+            for h in headers {
+                if mcp_parse_header(h.clone()) is .None {
+                    // do not echo the header text: it may carry a token
+                    s.lines.push("invalid header (use \"Name: Value\")".clone())
+                    return
                 }
             }
-            let spec = McpServerSpec { name: name.clone(), command, args }
+            let spec: McpServerSpec = if tr is .Http {
+                if !is_url {
+                    s.lines.push("/mcp add --transport http needs an http(s):// URL".clone())
+                    return
+                }
+                McpServerSpec { name: name.clone(), command: "".clone(), args: [], transport: .Http, url: target.clone(), headers: headers.clone() }
+            } else {
+                if is_url {
+                    s.lines.push("a URL target needs the http transport (--transport http)".clone())
+                    return
+                }
+                let args: Vec<str> = []
+                for k in 2..pos.len() {
+                    args.push(pos[k].clone())
+                }
+                McpServerSpec { name: name.clone(), command: target.clone(), args }
+            }
             mcp_manager_connect(mut rt.mcp, spec.clone())
             tui_rebuild_tools(mut rt)
-            if !config_project_set_mcp(rt.settings.project_dir.clone(), rt.mcp.servers.clone()) {
-                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            // Save only in the chosen scope's config file (#201): the project config
+            // (.plasma/config.toml) or the user profile (global config.toml).
+            if save_user {
+                let gpath = join_path(rt.settings.global_dir.clone(), "config.toml".clone())
+                let gtext = fs_read_text_opt(gpath.clone()) ?? ""
+                let updated = mcp_with_spec(parse_mcp_servers(gtext), spec.clone())
+                if config_global_set_mcp(rt.settings.global_dir.clone(), updated) {
+                    let m: str = "saved '"
+                    m.push(name.clone())
+                    m.push("' in the user profile (")
+                    m.push(gpath.clone())
+                    m.push(")")
+                    s.lines.push(m)
+                } else {
+                    s.lines.push("warning: could not write the user profile config".clone())
+                }
+            } else {
+                let ppath = join_path(rt.settings.project_dir.clone(), "config.toml".clone())
+                let ptext = fs_read_text_opt(ppath.clone()) ?? ""
+                let updated = mcp_with_spec(parse_mcp_servers(ptext), spec.clone())
+                if !config_project_set_mcp(rt.settings.project_dir.clone(), updated) {
+                    s.lines.push("warning: could not write .plasma/config.toml".clone())
+                }
             }
             let text = mcp_manager_status_text(rt.mcp)
             for l in text.split("\n") {
@@ -4775,8 +4931,25 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
             let name = parts[2].trim().clone()
             mcp_manager_remove(mut rt.mcp, name.clone())
             tui_rebuild_tools(mut rt)
-            if !config_project_set_mcp(rt.settings.project_dir.clone(), rt.mcp.servers.clone()) {
-                s.lines.push("warning: could not write .plasma/config.toml".clone())
+            // Remove the entry from both scopes (#201): the project config and the user profile
+            // when either holds a server with that name.
+            let ppath = join_path(rt.settings.project_dir.clone(), "config.toml".clone())
+            let ptext = fs_read_text_opt(ppath.clone()) ?? ""
+            let plist = parse_mcp_servers(ptext)
+            let pleft = mcp_without_spec(plist.clone(), name.clone())
+            if pleft.len() != plist.len() {
+                if !config_project_set_mcp(rt.settings.project_dir.clone(), pleft) {
+                    s.lines.push("warning: could not write .plasma/config.toml".clone())
+                }
+            }
+            let gpath = join_path(rt.settings.global_dir.clone(), "config.toml".clone())
+            let gtext = fs_read_text_opt(gpath.clone()) ?? ""
+            let glist = parse_mcp_servers(gtext)
+            let gleft = mcp_without_spec(glist.clone(), name.clone())
+            if gleft.len() != glist.len() {
+                if !config_global_set_mcp(rt.settings.global_dir.clone(), gleft) {
+                    s.lines.push("warning: could not write the user profile config".clone())
+                }
             }
             let msg: str = "MCP server removed: "
             msg.push(name)
