@@ -100,6 +100,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/resume".clone(), args: "[id|latest]".clone(), desc: "resume a saved session by id or latest (opens the sessions list without an argument)".clone() },
         TuiCommand { name: "/cd".clone(), args: "[path]".clone(), desc: "change the workspace directory (a dialog of similar directories opens without a path or when it is not found)".clone() },
         TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
+        TuiCommand { name: "/perf".clone(), args: "[N]".clone(), desc: "performance log: the last N turns with TTFT, tokens/s, tools and compactions".clone() },
         TuiCommand { name: "/update".clone(), args: "".clone(), desc: "check for a newer release and update Plasma now (restart to use it)".clone() },
         TuiCommand { name: "/restart".clone(), args: "".clone(), desc: "restart Plasma — relaunch the app and resume this session (e.g. after /update)".clone() },
         TuiCommand { name: "/feedback".clone(), args: "<message>".clone(), desc: "send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a link)".clone() },
@@ -4534,22 +4535,37 @@ priv fn tui_open_url(url: str) -> bool needs { std.sys.Process } {
 priv fn tui_send_feedback(mut s: TuiState, mut rt: Runtime, message: str)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let env = std.sys.Env.snapshot()
+    let crash_name: str = match perf_latest_crash(perf_log_dir(env.clone(), rt.settings.global_dir.clone())) {
+        .Some(c) => c.0.clone(),
+        .None => "".clone(),
+    }
     let req = FeedbackRequest {
         project_dir: rt.settings.project_dir.clone(),
         workspace: rt.workspace.clone(),
         model: rt.model.clone(),
         message: message.clone(),
+        global_dir: rt.settings.global_dir.clone(),
     }
     let outcome = feedback_submit(req, env)
     match outcome {
         .Created { url } => {
             let l: str = "feedback sent: "
             l.push(url.clone())
+            if crash_name.len() > 0 {
+                l.push("  (with crash log ")
+                l.push(crash_name.clone())
+                l.push(")")
+            }
             s.lines.push(l)
         },
         .NeedsUser { url, saved_path } => {
             let l: str = "feedback saved to "
             l.push(saved_path.clone())
+            if crash_name.len() > 0 {
+                l.push(" (with crash log ")
+                l.push(crash_name.clone())
+                l.push(")")
+            }
             l.push(" (nothing was sent); file it at ")
             l.push(url.clone())
             s.lines.push(l)
@@ -4820,6 +4836,16 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         tui_info_open(mut s, "Cost".clone(), lines)
         return
     }
+    if cmd == "/perf" {
+        // Local performance log (#224): the last turns with durations, TTFT, tokens/s, tools and
+        // compactions, in a scrollable dialog.
+        let want_last: u64 = if parts.len() >= 2 { std.num.parse_u64(parts[1].trim().clone()) ?? 10 } else { 10 }
+        let env = std.sys.Env.snapshot()
+        let dir = perf_log_dir(env.clone(), rt.settings.global_dir.clone())
+        let lines: Vec<str> = perf_summary_lines(dir, want_last)
+        tui_info_open(mut s, "Performance".clone(), lines)
+        return
+    }
     if cmd == "/update" {
         // Self-update now (#177): the same check/download/verify/replace as `plasma update`,
         // its messages echoed in the transcript.
@@ -4836,11 +4862,14 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     }
     if cmd == "/feedback" {
         // Send feedback to the developer (#175): a GitHub issue on the repo — created with a
-        // token, else saved with a prefilled issues/new link shown in the transcript.
+        // token, else saved with a prefilled issues/new link shown in the transcript. The latest
+        // crash log is attached when there is one (#224); with no message it sends the crash log.
         let trimmed = line.trim()
         let message: str = if trimmed.len() > 9 { trimmed[9..trimmed.len()].clone().trim().clone() } else { "".clone() }
-        if message.len() == 0 {
-            s.lines.push("usage: /feedback <message> — sends your message to the Plasma developer as a GitHub issue".clone())
+        let env = std.sys.Env.snapshot()
+        let has_crash: bool = perf_latest_crash(perf_log_dir(env.clone(), rt.settings.global_dir.clone())) is .Some(_)
+        if message.len() == 0 && !has_crash {
+            s.lines.push("usage: /feedback <message> — sends your message to the Plasma developer as a GitHub issue (the latest crash log is attached when one exists)".clone())
             return
         }
         tui_send_feedback(mut s, mut rt, message.clone())

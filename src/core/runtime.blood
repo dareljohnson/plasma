@@ -130,13 +130,33 @@ priv fn runtime_run_with(
     let checkpoints = rt.checkpoints.clone()
     checkpoint_begin_turn(mut checkpoints, turn)
     session_append(project_dir.clone(), session_id.clone(), Message.User { text: prompt.clone() })
+    // Local perf log (#224): turn, model request, tool and compaction events go to
+    // <log dir>/perf-<day>.jsonl (PLASMA_PERF_LOG=0 turns it off; never any content).
+    let perf = perf_log_new(std.sys.Env.snapshot(), rt.settings.global_dir.clone())
+    let perf_endpoint = rt.settings.endpoint_name.clone()
+    let perf_model = rt.model.clone()
+    let turn_started_ns = std.sys.Clock.now()
+    perf_log_turn_start(perf.clone(), session_id.clone(), turn, perf_endpoint.clone(), perf_model.clone())
     // Auto-compaction (scn-14): when the transcript outgrows the context window, summarize all
     // but the last 6 messages through the provider (no tools).
     if rt.state.messages.len() > 6 && compact_needed(rt.state.messages.clone(), rt.settings.context_window) {
+        let compact_before = rt.state.messages.len()
+        let compact_t0 = std.sys.Clock.now()
         let compacted = compact_transcript(rt.state.messages.clone(), stream, rt.model.clone(), 6)
+        let compact_ms = (std.sys.Clock.now() - compact_t0) / 1_000_000
         match move compacted {
-            .Ok(newer) => rt.state.messages = newer,
-            .Err(e) => fail AgentError { message: "context compaction failed: ${e.message}" },
+            .Ok(newer) => {
+                let compact_after = newer.len()
+                rt.state.messages = newer
+                perf_log_compaction(perf.clone(), session_id.clone(), turn, compact_ms, compact_before, compact_after)
+            },
+            .Err(e) => {
+                let dur_ms = (std.sys.Clock.now() - turn_started_ns) / 1_000_000
+                perf_log_turn_end(perf.clone(), session_id.clone(), turn, false, dur_ms, 0, 0, "error".clone(), redact_text(e.message.clone()))
+                let ctx = CrashContext { session: session_id.clone(), endpoint: perf_endpoint.clone(), model: perf_model.clone(), operation: "context compaction".clone() }
+                let msg = crash_log_error(std.sys.Env.snapshot(), perf.clone(), ctx, e.message.clone())
+                fail AgentError { message: "context compaction failed: $msg" }
+            },
         }
     }
     let workspace = rt.workspace.clone()
@@ -145,6 +165,10 @@ priv fn runtime_run_with(
     let global_dir = rt.settings.global_dir.clone()
     let model_name = rt.model.clone()
     let sub_usage = usage_zero()
+    // How the next tool call was admitted (perf log "tool" events, #224): a small atomic code so
+    // the approve and run_tool closures can share it (1 allow_once, 2 allow_session, 3 denied,
+    // 4 policy; 0 = auto/unknown).
+    let approval_code = std.sync.Atomic.new<u8>(0u8)
     // Move the MCP manager beside the closures so tool calls can reach the servers.
     let mcp_mgr = mcp_manager_new()
     std.mem.swap(mut rt.mcp, mut mcp_mgr)
@@ -152,24 +176,43 @@ priv fn runtime_run_with(
             mut rt.state,
             cfg,
             prompt,
-            stream,
+            { req, on_text => runtime_timed_stream(stream, perf.clone(), session_id.clone(), turn, perf_model.clone(), req, on_text) },
             { req => {
-                let call = ToolCall { id: "approval", name: req.tool.clone(), arguments: req.arguments.clone() }
-                match permission_evaluate(gate.clone(), call.clone()) {
-                    .Allow => .AllowOnce,
-                    .Deny { reason } => .DeniedByPolicy { reason },
+                let call = ToolCall { id: "approval".clone(), name: req.tool.clone(), arguments: req.arguments.clone() }
+                let tool_name = req.tool.clone()
+                let decision = match permission_evaluate(gate.clone(), call.clone()) {
+                    .Allow => {
+                        std.sync.Atomic.store(approval_code, 0u8, .Relaxed)
+                        ApprovalDecision.AllowOnce
+                    },
+                    .Deny { reason } => {
+                        std.sync.Atomic.store(approval_code, 4u8, .Relaxed)
+                        ApprovalDecision.DeniedByPolicy { reason }
+                    },
                     .Ask => {
                         let decision = approve(req)
                         if decision is .AllowSession {
+                            std.sync.Atomic.store(approval_code, 2u8, .Relaxed)
                             permission_remember(mut gate, call.clone())
                             // "Always allow" is remembered across sessions in the global profile.
                             let _ = permission_allowed_add(global_dir.clone(), permission_key(call.clone()))
+                        } else if decision is .AllowOnce {
+                            std.sync.Atomic.store(approval_code, 1u8, .Relaxed)
+                        } else {
+                            std.sync.Atomic.store(approval_code, 3u8, .Relaxed)
                         }
                         decision
                     },
                 }
+                let code = std.sync.Atomic.load(approval_code, .Relaxed)
+                if code == 3 || code == 4 {
+                    // a refused call never reaches run_tool: log it here (#224)
+                    perf_log_tool(perf.clone(), session_id.clone(), turn, tool_name.clone(), perf_approval_name(code), 0, false, 0)
+                }
+                decision
             } },
             { call, sub_stream => {
+                let tool_t0 = std.sys.Clock.now()
                 let name = call.name.clone()
                 if name == "write_file" || name == "edit_file" {
                     let rel = tool_arg_str(call.arguments, "path") ?? ""
@@ -180,20 +223,25 @@ priv fn runtime_run_with(
                         }
                     }
                 }
-                if name == "task" {
+                let outcome: ToolOutcome = if name == "task" {
                     let task_prompt = tool_arg_str(call.arguments, "prompt") ?? ""
                     let task_desc = tool_arg_str(call.arguments, "description") ?? "task"
                     if task_prompt.trim().len() == 0 {
-                        return tool_err("task: prompt is required")
+                        tool_err("task: prompt is required")
+                    } else {
+                        let pair = subagent_run(SubagentRequest { workspace: workspace.clone(), description: task_desc, prompt: task_prompt, model: model_name.clone() }, gate_for_sub.clone(), sub_stream, ask)
+                        sub_usage = usage_add(sub_usage, pair.1)
+                        pair.0
                     }
-                    let pair = subagent_run(SubagentRequest { workspace: workspace.clone(), description: task_desc, prompt: task_prompt, model: model_name.clone() }, gate_for_sub.clone(), sub_stream, ask)
-                    sub_usage = usage_add(sub_usage, pair.1)
-                    return pair.0
+                } else if name.starts_with("mcp__") {
+                    mcp_manager_call(mcp_mgr, name.clone(), call.arguments.clone())
+                } else {
+                    tools_run(workspace.clone(), call, ask)
                 }
-                if name.starts_with("mcp__") {
-                    return mcp_manager_call(mcp_mgr, name.clone(), call.arguments.clone())
-                }
-                tools_run(workspace.clone(), call, ask)
+                let tool_ms = (std.sys.Clock.now() - tool_t0) / 1_000_000
+                let code = std.sync.Atomic.load(approval_code, .Relaxed)
+                perf_log_tool(perf.clone(), session_id.clone(), turn, name.clone(), perf_approval_name(code), tool_ms, !outcome.is_error, outcome.content.len())
+                outcome
             } },
             { ev => {
                 match ev.clone() {
@@ -212,13 +260,62 @@ priv fn runtime_run_with(
     std.mem.swap(mut rt.mcp, mut mcp_mgr)
     rt.checkpoints = checkpoints
     rt.gate = gate
-    let outcome = outcome_res?
+    let outcome = match move outcome_res {
+        .Ok(o) => o,
+        .Err(e) => {
+            // A failed turn writes a crash log (#224) and the error carries its path.
+            let dur_ms = (std.sys.Clock.now() - turn_started_ns) / 1_000_000
+            perf_log_turn_end(perf.clone(), session_id.clone(), turn, false, dur_ms, 0, 0, "error".clone(), redact_text(e.message.clone()))
+            let ctx = CrashContext { session: session_id.clone(), endpoint: perf_endpoint.clone(), model: perf_model.clone(), operation: "model turn".clone() }
+            let msg = crash_log_error(std.sys.Env.snapshot(), perf.clone(), ctx, e.message.clone())
+            fail AgentError { message: msg }
+        },
+    }
     let mut_outcome = outcome
     if sub_usage.input_tokens + sub_usage.output_tokens > 0 {
         mut_outcome.usage = usage_add(mut_outcome.usage, sub_usage)
         rt.state.usage = usage_add(rt.state.usage, sub_usage)
     }
+    let turn_ms = (std.sys.Clock.now() - turn_started_ns) / 1_000_000
+    perf_log_turn_end(perf.clone(), session_id.clone(), turn, true, turn_ms, mut_outcome.usage.input_tokens, mut_outcome.usage.output_tokens, perf_stop_name(mut_outcome.stop_reason), "".clone())
     mut_outcome
+}
+
+/// The model stream wrapped with perf timing (#224): one `request` event per call — duration,
+/// time to the first streamed text token (TTFT) and ok/error (redacted).
+priv fn runtime_timed_stream(
+    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
+    perf: PerfLog,
+    session_id: str,
+    turn: u64,
+    model: str,
+    req: ChatRequest,
+    on_text: str -> (),
+) -> Result<TurnResult, ProviderError> needs { std.sys.Clock, std.sys.Fs } {
+    let r0 = std.sys.Clock.now()
+    let first_ns: u64 = 0
+    let res = stream(req.clone(), { delta => {
+        if first_ns == 0 {
+            first_ns = std.sys.Clock.now()
+        }
+        on_text(delta.clone())
+    } })
+    let r1 = std.sys.Clock.now()
+    let dur_ms = (r1 - r0) / 1_000_000
+    let ttft_ms: u64 = if first_ns > 0 { (first_ns - r0) / 1_000_000 } else { 0 }
+    if res.is_ok() {
+        perf_log_request(perf, session_id, turn, model, dur_ms, ttft_ms, true, "".clone())
+    } else {
+        let err_text: str = ""
+        match res.clone() {
+            .Err(e) => {
+                err_text = redact_text(e.message.clone())
+            },
+            _ => (),
+        }
+        perf_log_request(perf, session_id, turn, model, dur_ms, ttft_ms, false, err_text)
+    }
+    res
 }
 
 /// Run one prompt against the configured provider.

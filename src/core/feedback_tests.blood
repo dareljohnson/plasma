@@ -6,7 +6,7 @@ priv fn fb_env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
 
 test "feedback builds a GitHub issue with the message and app info, redacting secrets (#175)" {
     let env = fb_env([("USERNAME", "tester")])?
-    let info = feedback_build("Great tool! The /cd command is handy, my key is sk-abc1234567890".clone(), "C:/ws".clone(), env, "gpt-6.3-astra".clone())
+    let info = feedback_build("Great tool! The /cd command is handy, my key is sk-abc1234567890".clone(), "C:/ws".clone(), env, "gpt-6.3-astra".clone(), "".clone())
     assert info.title.starts_with("Feedback: ")
     assert info.title.contains("Great tool!")
     assert info.body.contains("## Feedback")
