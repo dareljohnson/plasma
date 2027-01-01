@@ -156,9 +156,20 @@ tool definitions so plain chat still works.
 
 ## Demo
 
-Recorded from real CLI runs against the local kindi endpoint (frames render the captured output).
+### User-POV video — the TUI builds a Python program
+
+![Plasma user-POV video — the TUI creating game_of_life.py](docs/demo/plasma-pov.gif)
+
+[▶ plasma-pov.mp4](docs/demo/plasma-pov.mp4) (18.8 s, 1280×720, full quality) — a real TUI session
+(v0.2.45, `gpt-6-astra`, Windows 11): the banner, then the prompt “Create game_of_life.py: a
+Conway’s Game of Life with argparse, RLE pattern loading and an ASCII board” is typed into the
+prompt box. The agent globs the workspace, writes `game_of_life.py` behind the `Allow tool?` gate,
+runs the tests behind another gate, adds `test_game_of_life.py`, runs them again and reports — the
+turn ends with the “Thought for 45s, ran 2 shell commands, edited 2 files, searched 1 time” recap.
 
 ### Video walkthrough
+
+Recorded from real CLI runs against the local kindi endpoint (frames render the captured output).
 
 ![Plasma demo — animated recording of real CLI runs](docs/demo/plasma-demo.gif)
 
