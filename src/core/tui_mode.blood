@@ -1723,6 +1723,23 @@ pub fn tui_prompt_width(cols: u64) -> u64 {
     }
 }
 
+/// Widest a dialog (configuration, models, picker, API key, info panes, approval/ask) may be:
+/// the terminal width less a 2-column margin each side, up to 120 columns — wide enough for the
+/// longer slash-command rows (#229); at least cols - 2 on narrow terminals, never below 40.
+pub fn tui_dialog_max_width(cols: u64) -> u64 {
+    if cols <= 10 {
+        return cols
+    }
+    let fit = cols.saturating_sub(4)
+    if fit > 120 {
+        return 120
+    }
+    if fit < 40 {
+        return cols.saturating_sub(2)
+    }
+    fit
+}
+
 /// Most text lines the prompt box grows to when the input wraps (#176).
 pub fn tui_prompt_max_rows() -> u64 {
     3
@@ -1910,6 +1927,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     let prompt_border: ui.tokens.PackedColor = if s.busy { th.warn.foreground } else { th.border_focus }
     let rows_total = v.height().to_u64()
     let cols = v.width().to_u64()
+    let dialog_w = tui_dialog_max_width(cols)
     let wrap_w = tui_wrap_width(cols)
     // Chrome rows: root padding (2) + prompt box (3) + status (1) + hint (1) = 7, plus the
     // suggestion list and the activity line when shown. The transcript shows its tail and
@@ -2095,7 +2113,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
         v.text("Enter send · Tab complete · Shift+Tab mode · /help · /quit · Ctrl-C twice quits", .{ foreground: th.quiet.foreground })
     }
     if s.modal == 7 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text(tui_sanitize(s.info_title.clone()), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_info_lines(s) {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
@@ -2103,7 +2121,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             v.text("Up/Down scroll | Esc close".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal == 6 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text("API key".clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_key_lines(s) {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
@@ -2111,14 +2129,14 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             v.text("The key is kept in memory for this session only and never written to disk.".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal == 5 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text(tui_pick_title(s.pick_kind), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_pick_lines(s) {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
             }
         }
     } else if s.modal == 4 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text("Models — ${s.endpoint}".clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_models_lines(s) {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
@@ -2126,7 +2144,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             v.text("Pick a model from the list or type a name; an API key typed here is kept for this session only.".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal == 3 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text("Configuration".clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in tui_settings_lines(s) {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
@@ -2134,7 +2152,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             v.text("Changes apply immediately; Model and Endpoint are saved (.plasma/config.toml), the API key and API endpoint you enter here are saved to the global profile (config.toml); /key stays session-only.".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal != 0 {
-        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: 78, border_color: th.border_focus, background: th.overlay }) { mut v =>
+        v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text(s.modal_title.clone(), .{ foreground: th.accent.foreground, bold: true })
             for line in s.modal_body {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
