@@ -47,7 +47,7 @@ complete, Enter to run the highlighted command).
 | `/copy-mode` | | select transcript lines with Up/Down from the keyboard and copy them — Enter copies, Esc cancels |
 | `/mcp` | `add [--transport stdio\|http] [--scope project\|user] [--header "Name: Value"] <name> <command> [args...]` · `add <name> <http(s)://url>` · `remove <name>` | MCP servers: status dialog, add a local stdio server or a remote Streamable HTTP server (saved to `.plasma/config.toml`, or the user profile with `--scope user`), remove |
 | `/memory` | | remembered rules (dialog) |
-| `/skills` | `[install <source> [--force] [--user]]` | discovered skills (dialog); `/skills install owner/repo[:subdir]`, a github.com URL, a local directory or `blood` installs skills (see [Configuration](configuration.md#instructions-memory-and-skills)) |
+| `/skills` | `[install\|add <source> [--skill <name>] [--force] [--user]]` | discovered skills (dialog); `/skills install owner/repo[:subdir]`, a github.com URL, a local directory or `blood` installs skills; `--skill <name>` picks one skill by name (see [Configuration](configuration.md#instructions-memory-and-skills)) |
 | `/clear` | | clear the transcript and start a new session |
 | `/sessions` | | saved sessions — Up/Down select, Enter resumes the highlighted one |
 | `/resume` | `[id\|latest]` | resume a saved session by id or latest (opens the sessions list without an argument) |

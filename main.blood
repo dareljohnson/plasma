@@ -32,6 +32,8 @@ pub struct Cli {
     pub force: bool,
     @cli.Command(long: "user", help: "With 'skills install': install into the user-level ~/.claude/skills instead of the workspace")
     pub user: bool,
+    @cli.Command(long: "skill", value_name: "NAME", help: "With 'skills install': install only the skill with this name")
+    pub skill: Option<str>,
     @cli.Command(positional: true, value_name: "COMMAND", help: "Optional subcommand: endpoints, update, skills")
     pub command: Vec<str>,
 }
@@ -76,6 +78,10 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
     let want_check = args.check
     let want_force = args.force
     let want_user = args.user
+    let want_skill: str = match args.skill {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
     let env = std.sys.Env.snapshot()
     let project_text = config_read_project(cwd)
     let global_text = config_read_global(env)
@@ -96,10 +102,10 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
                 std.sys.Stdio.write_out(skills_listing(skills))?
                 return 0
             }
-            if options.command.len() >= 3 && options.command[1] == "install" {
+            if options.command.len() >= 3 && (options.command[1] == "install" || options.command[1] == "add") {
                 // local directory, GitHub repository (owner/repo[@ref][:subdir] or URL) or blood (#203)
                 let src = options.command[2].clone()
-                let res: Result<str, str> = skills_install_source(cwd.clone(), home.clone(), src, SkillInstallOptions { user_scope: want_user, force: want_force })
+                let res: Result<str, str> = skills_install_source(cwd.clone(), home.clone(), src, SkillInstallOptions { user_scope: want_user, force: want_force, skill: want_skill.clone() })
                 match res {
                     .Ok(msg) => {
                         std.sys.Stdio.write_out("$msg\n")?
@@ -111,7 +117,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
                     },
                 }
             }
-            std.sys.Stdio.eprintln("usage: plasma skills list | plasma skills install <dir | owner/repo[@ref][:subdir] | github.com URL | blood> [--force] [--user]")
+            std.sys.Stdio.eprintln("usage: plasma skills list | plasma skills install <dir | owner/repo[@ref][:subdir] | github.com URL | blood> [--skill <name>] [--force] [--user]")
             return 2
         }
         if options.command[0] == "mcp" {

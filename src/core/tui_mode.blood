@@ -5045,15 +5045,17 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     }
     if cmd == "/skills" {
         // /skills             — list the discovered skills
-        // /skills install <source> [--force] [--user] — install a skill (#203): a local
-        // directory, a GitHub repository (owner/repo[@ref][:subdir] or github.com URL) or blood
+        // /skills install <source> [--skill <name>] [--force] [--user] — install a skill (#203):
+        // a local directory, a GitHub repository (owner/repo[@ref][:subdir] or github.com URL) or
+        // blood; `add` is accepted for `install`, `--skill NAME` picks one skill of the repository
         let words = tui_split_quoted(line.clone())
         let sub: str = if words.len() >= 2 { words[1].clone() } else { "list".clone() }
-        if sub == "install" {
-            let usage: str = "usage: /skills install <owner/repo[@ref][:subdir] | github.com URL | directory | blood> [--force] [--user]"
+        if sub == "install" || sub == "add" {
+            let usage: str = "usage: /skills install <owner/repo[@ref][:subdir] | github.com URL | directory | blood> [--skill <name>] [--force] [--user]"
             let home = skills_home(std.sys.Env.snapshot())
             let force: bool = false
             let user_scope: bool = false
+            let skill_only: str = ""
             let pos: Vec<str> = []
             let k: u64 = 2
             while k < words.len() {
@@ -5065,6 +5067,20 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
                 }
                 if w == "--user" {
                     user_scope = true
+                    k += 1
+                    continue
+                }
+                if w == "--skill" || w == "-s" {
+                    if k + 1 >= words.len() {
+                        s.lines.push(usage.clone())
+                        return
+                    }
+                    skill_only = words[k + 1].clone()
+                    k += 2
+                    continue
+                }
+                if w.starts_with("--skill=") {
+                    skill_only = w[8..w.len()].clone()
                     k += 1
                     continue
                 }
@@ -5113,7 +5129,7 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
                 s.lines.push(usage.clone())
                 return
             }
-            match skills_install_source(rt.workspace.clone(), home, pos[0].clone(), SkillInstallOptions { user_scope, force }) {
+            match skills_install_source(rt.workspace.clone(), home, pos[0].clone(), SkillInstallOptions { user_scope, force, skill: skill_only }) {
                 .Ok(msg) => s.lines.push(msg),
                 .Err(e) => {
                     let m: str = "skills install: "
