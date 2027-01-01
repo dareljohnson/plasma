@@ -33,7 +33,7 @@ test "cli parses the endpoints subcommand" {
     assert c.command[0] == "endpoints"
 }
 
-test "version prints plasma 0.2.44 and exits 0" {
+test "version prints plasma 0.2.45 and exits 0" {
     provide { std.sys.Stdio.Capture } {
         let r = try { cli.parse<Cli>(["--version"])? }
         match move r {
@@ -41,7 +41,7 @@ test "version prints plasma 0.2.44 and exits 0" {
                 let code = cli.report(u)
                 assert code == 0
                 let out = std.sys.Stdio.Capture.stdout_text()?
-                assert out.contains("plasma 0.2.44")
+                assert out.contains("plasma 0.2.45")
                 assert out.contains("(alpha)")
             },
             .Ok(_) => assert false,
