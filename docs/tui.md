@@ -61,8 +61,8 @@ complete, Enter to run the highlighted command).
 | `/cd` | `[path]` | change the workspace directory (a dialog of similar directories opens without a path or when it is not found) |
 | `/cost` | | token usage and estimated cost so far (dialog) |
 | `/perf` | `[N]` | performance log: the last N turns (default 10) with TTFT, tokens/s, tools and compactions (dialog) — see [Performance log and crash log](logs.md) |
-| `/update` | | check for a newer release and update Plasma now (then `/restart` to use it) |
-| `/restart` | | restart Plasma — close the TUI, relaunch the app with the same arguments and resume this session |
+| `/update` | | check for a newer release and update Plasma now — the status bar shows `updating...` and each stage (checking, downloading, verifying, installing) is printed in the transcript as it happens — then `/restart` to use it |
+| `/restart` | | restart Plasma — show `restarting plasma...`, close the TUI, relaunch the app with the same arguments and resume this session |
 | `/feedback` | `<message>` | send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a prefilled issue page opened in the browser); the latest crash log is attached when one exists, and with no message the crash log is sent alone |
 | `/quit`, `/exit` | | leave Plasma |
 

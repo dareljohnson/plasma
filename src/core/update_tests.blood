@@ -288,6 +288,36 @@ test "update download stops after five redirects and reports plain HTTP errors" 
     }
 }
 
+test "update progress reports each stage as it starts (#245)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let target = update_target(up_env([])?)
+        let asset = update_asset_name("0.2.0".clone(), target.clone())
+        let base: str = "http://127.0.0.1:$port"
+        let newer = up_release_json("v0.2.0".clone(), asset.clone(), base.clone())
+        let env = up_env([("PLASMA_GITHUB_API", base.clone())])?
+        // the release check succeeds, the asset download answers 404 (not retried)
+        let replies: Vec<UpReply> = [UpReply { body: newer }, UpReply { status: 404, body: "{}".clone() }]
+        let (progress, out, code): (Vec<str>, Vec<str>, u8) = scope {
+            let srv = fork { up_serve(listener, replies) }
+            let stages: Vec<str> = []
+            let lines: Vec<str> = []
+            let c = update_run_lines_progress(env.clone(), false, "unused".clone(), "0.1.0".clone(), mut lines, { l => stages.push(l.clone()) })
+            let _ = std.tasks.Task.join_ok(move srv)
+            (stages, lines, c)
+        }
+        assert code == 1
+        assert progress.len() == 2
+        assert progress[0] == "update: checking for a newer release..."
+        assert progress[1].starts_with("update: downloading ")
+        assert progress[1].contains(asset)
+        assert out.len() == 1
+        assert out[0].contains("download failed")
+    }
+}
+
 test "update_run_lines collects the messages instead of printing them (#177)" {
     provide { http.Client.Host, http.tls.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?

@@ -693,6 +693,15 @@ priv fn update_is_installed(path: str) -> bool {
 /// command shows them in the transcript.
 priv fn update_run_lines(env: std.sys.EnvMap, check_only: bool, current_path: str, current_version: str, mut out: Vec<str>) -> u8
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process } {
+    update_run_lines_progress(env, check_only, current_path, current_version, mut out, { _l => () })
+}
+
+/// Same as `update_run_lines` (#177) but reports each stage as it starts through `progress`
+/// (#245): the TUI shows the lines live so a slow download never looks like a hung app. The
+/// final messages still go to `out` only.
+priv fn update_run_lines_progress(env: std.sys.EnvMap, check_only: bool, current_path: str, current_version: str, mut out: Vec<str>, progress: (str) -> ()) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process } {
+    progress("update: checking for a newer release...")
     let api = match env.get("PLASMA_GITHUB_API") {
         .Some(v) => v.trim().clone(),
         .None => "https://api.github.com".clone(),
@@ -756,6 +765,10 @@ priv fn update_run_lines(env: std.sys.EnvMap, check_only: bool, current_path: st
     }
     let archive_path = join_path(work_dir.clone(), info.asset_name.clone())
     let sums_path = join_path(work_dir.clone(), "SHA256SUMS.txt")
+    let dl: str = "update: downloading "
+    dl.push(info.asset_name.clone())
+    dl.push("...")
+    progress(dl)
     if update_download(info.asset_url.clone(), archive_path.clone()) is .Some(err) {
         out.push("plasma: download failed: $err")
         return 1
@@ -769,6 +782,7 @@ priv fn update_run_lines(env: std.sys.EnvMap, check_only: bool, current_path: st
         out.push("plasma: SHA256SUMS.txt has no entry for ${info.asset_name}; refusing to update")
         return 1
     }
+    progress("update: verifying the SHA-256 checksum...")
     let .Some(actual) = update_sha256_hex(archive_path.clone()) else {
         out.push("plasma: could not compute the SHA-256 of the download")
         return 1
@@ -790,6 +804,10 @@ priv fn update_run_lines(env: std.sys.EnvMap, check_only: bool, current_path: st
         out.push("plasma: could not extract ${info.asset_name}")
         return 1
     }
+    let inst: str = "update: installing "
+    inst.push(info.tag.clone())
+    inst.push("...")
+    progress(inst)
     match update_replace_binary(current_path.clone(), new_bin) {
         .Ok(_) => (),
         .Err(detail) => {
