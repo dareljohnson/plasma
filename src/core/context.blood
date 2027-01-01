@@ -54,7 +54,37 @@ priv fn context_cap(text: str, limit: u64) -> str {
 
 /// Contents of the nearest PLASMA.md and AGENTS.md from `workspace` upwards, as labelled sections.
 priv fn context_instruction_files(workspace: str) -> str needs { std.sys.Fs } {
+    let found = context_instruction_find(workspace)
+    let plasma = found.0
+    let agents = found.1
     let out: str = ""
+    if plasma is .Some(t) {
+        out.push("\n# Project instructions (PLASMA.md)\n")
+        out.push(context_cap(t, 20_000))
+    }
+    if agents is .Some(t) {
+        out.push("\n# Workspace instructions (AGENTS.md)\n")
+        out.push(context_cap(t, 20_000))
+    }
+    out
+}
+
+/// Names of the instruction files found for `workspace` — the nearest `PLASMA.md` and
+/// `AGENTS.md` walking up the tree — in the order the system prompt includes them (#261).
+pub fn context_instruction_names(workspace: str) -> Vec<str> needs { std.sys.Fs } {
+    let found = context_instruction_find(workspace)
+    let out: Vec<str> = []
+    if found.0 is .Some(_) {
+        out.push("PLASMA.md".clone())
+    }
+    if found.1 is .Some(_) {
+        out.push("AGENTS.md".clone())
+    }
+    out
+}
+
+/// Nearest PLASMA.md and AGENTS.md contents from `workspace` upwards: (PLASMA.md, AGENTS.md).
+priv fn context_instruction_find(workspace: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
     let plasma: Option<str> = .None
     let agents: Option<str> = .None
     let dir = std.sys.Fs.resolve(workspace) ?? workspace.clone()
@@ -86,15 +116,7 @@ priv fn context_instruction_files(workspace: str) -> str needs { std.sys.Fs } {
         }
         dir = parent
     }
-    if plasma is .Some(t) {
-        out.push("\n# Project instructions (PLASMA.md)\n")
-        out.push(context_cap(t, 20_000))
-    }
-    if agents is .Some(t) {
-        out.push("\n# Workspace instructions (AGENTS.md)\n")
-        out.push(context_cap(t, 20_000))
-    }
-    out
+    (plasma, agents)
 }
 
 /// Current git branch from `<repo>/.git/HEAD` when `workspace` is inside a repository.

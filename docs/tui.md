@@ -6,6 +6,21 @@ startup banner (the Plasma wordmark with “written in Blood”, the alpha notic
 points at `/config`, where endpoint, API endpoint URL, model, API key, agent mode and thinking
 level can all be set from inside the app.
 
+At the end of the startup transcript Plasma prints a `loaded:` summary of what this session has
+loaded — instructions (`PLASMA.md`, `AGENTS.md`), memory rules (project + global), skills, MCP
+servers (connected / failed and the MCP tools they expose), the total tool count and the agents
+(the `task` subagent plus the background worker limit, `PLASMA_BACKGROUND_LIMIT`):
+
+```text
+loaded: 2 instructions (PLASMA.md, AGENTS.md) · 5 memory rules · 3 skills (debug-and-fix, ui-ux-pro-max, frontend-design) · 2 MCP servers (1 connected, 1 failed · 4 tools) · 12 tools · agents: task subagent, 3 background workers
+warning: MCP server 'broken' failed: could not start 'nope'
+```
+
+Failed MCP servers get their own `warning:` line (warn colour) with the failure detail. The
+summary is built from the already-loaded runtime state — no extra model call, no MCP handshake
+— and `/status` prints it again on demand, reflecting the live runtime (servers added with
+`/mcp add`, skills installed with `/skills install`, the workspace after `/cd`).
+
 Any number of Plasma terminals can run side by side, like other coding-agent CLIs. A launch within
 2.5 seconds of the previous one is treated as a double-click on the Start icon and ignored
 (`plasma: a Plasma window was just opened — wait a moment and run plasma again to open another
@@ -52,6 +67,7 @@ digits, dots, underscores and hyphens. The list refreshes at startup, on workspa
 |---|---|---|
 | `/help` | | this list |
 | `/config` | | the configuration view: Endpoint, API endpoint, Model, API key, Agent mode, Thinking, Close |
+| `/status` | | what Plasma loaded for this session: instructions, memory rules, skills, MCP servers, tools and agents (the startup `loaded:` line) |
 | `/endpoint` | `[name]` | pick an endpoint (dialog) or switch to one by name: `openai`, `openrouter`, `kindi`, `ollama`, `anthropic` or a custom endpoint |
 | `/mode` | `[manual\|auto-edits\|auto\|plan]` | pick or change the agent mode (`ask`, `accept-edits`, `yolo` are accepted too); saved to `.plasma/config.toml` |
 | `/think` | `[off\|low\|medium\|high\|max]` | reasoning effort for models that support thinking; saved to `.plasma/config.toml` |

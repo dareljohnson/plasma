@@ -1637,6 +1637,78 @@ test "mouse wheel and scrollbar drag scroll the transcript" {
     assert state.scroll_back == 43
 }
 
+test "startup loaded summary counts instructions, memory, skills, MCP servers, tools and agents (#261)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_loaded")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let home = join_path(ws.clone(), "home".clone())
+        sk_write(ws.clone(), "PLASMA.md".clone(), "Project rules.\n".clone())
+        sk_write(ws.clone(), "AGENTS.md".clone(), "Agent rules.\n".clone())
+        sk_write(ws.clone(), ".plasma/memory.md".clone(), "- remember the parser\n".clone())
+        sk_write(ws.clone(), ".plasma-global/memory.md".clone(), "- global rule\n".clone())
+        sk_write(ws.clone(), ".claude/skills/ui-skill/SKILL.md".clone(), sk_md("ui-skill".clone(), "UI skill".clone(), "Body U".clone()))
+        let rt = fake_runtime(ws.clone(), .Ask)
+        rt.mcp.catalogs.push(McpCatalog {
+            name: "docs".clone(),
+            ok: true,
+            detail: "connected".clone(),
+            tools: [
+                McpTool { server: "docs".clone(), name: "search".clone(), description: "Search docs".clone(), input_schema: "{}".clone() },
+                McpTool { server: "docs".clone(), name: "fetch".clone(), description: "Fetch a page".clone(), input_schema: "{}".clone() },
+            ],
+        })
+        rt.mcp.catalogs.push(McpCatalog { name: "broken".clone(), ok: false, detail: "could not start 'nope'".clone(), tools: [] })
+        let env = std.sys.EnvMap.from([("USERPROFILE", home.clone()), ("HOME", home.clone()), ("PLASMA_BACKGROUND_LIMIT", "2".clone())])?
+        let lines = tui_loaded_lines(rt.clone(), env)
+        assert lines.len() == 2
+        let l = lines[0].clone()
+        assert l.starts_with("loaded: 2 instructions (PLASMA.md, AGENTS.md) · 2 memory rules · 1 skill (ui-skill) · 2 MCP servers (1 connected, 1 failed · 2 tools) · ")
+        let tail: str = ""
+        std.text.push_u64(mut tail, rt.tools.len())
+        tail.push(" tools · agents: task subagent, 2 background workers")
+        assert l.ends_with(tail)
+        // a failed server is named with its failure detail on a warn line
+        assert lines[1] == "warning: MCP server 'broken' failed: could not start 'nope'"
+        // the startup transcript ends with the summary
+        let state = tui_state_new()
+        tui_push_start_lines(mut state, rt.clone())
+        let joined = std.text.join(state.lines, "\n")
+        assert joined.contains("loaded: 2 instructions (PLASMA.md, AGENTS.md)")
+        assert joined.contains("warning: MCP server 'broken' failed")
+    }
+}
+
+test "the /status command prints the loaded summary on demand (#261)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_status")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        tui_command(mut state, mut rt, "/status".clone())
+        let last = state.lines[state.lines.len() - 1].clone()
+        assert last.starts_with("loaded: ")
+        assert last.contains(" instructions")
+        assert last.contains(" memory rules")
+        assert last.contains(" MCP servers")
+        assert last.contains(" tools · agents: task subagent, ")
+        // listed in the command catalogue and in /help
+        let names: str = ""
+        for c in tui_commands() {
+            names.push(c.name.clone())
+            names.push(" ")
+        }
+        assert names.contains("/status ")
+        let help = tui_help_lines([])
+        let text: str = ""
+        for l in help {
+            text.push(l.clone())
+        }
+        assert text.contains("/status")
+    }
+}
+
 test "End and Ctrl+End jump to the transcript end after scrolling up; Home jumps to the top (#259)" {
     let state = tui_state_new()
     for i in 0..60 {
