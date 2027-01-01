@@ -30,6 +30,10 @@ pub enum TuiStep {
     PasteClipboard
     /// Mouse text selection released: copy `text` to the OS clipboard.
     CopyText { text: str }
+    /// Pasted text that is one or more image file paths (#234): attach them to the next prompt.
+    AttachImages { paths: Vec<str> }
+    /// An inline OSC 1337 image (iTerm2 image paste, #234): attach the decoded bytes.
+    AttachImageBytes { media: str, bytes: Vec<u8> }
 }
 
 /// Apply the next agent mode (Shift+Tab, the configuration view's Agent mode row): the status bar
@@ -272,6 +276,8 @@ pub struct TuiState {
     pub cancel_requested: bool
     /// Keyboard copy selection (#196): Up/Down pick transcript lines, Enter copies, Esc cancels.
     pub sel_mode: bool
+    /// Workspace root, set by tui_run: relative image paths in pasted text resolve against it (#234).
+    pub workspace: str
 }
 
 /// Normalized transcript selection bounds: from (start) to (end), inclusive lines.
@@ -389,6 +395,7 @@ pub fn tui_state_new() -> TuiState {
         quit_armed: false,
         cancel_requested: false,
         sel_mode: false,
+        workspace: "".clone(),
     }
 }
 
@@ -2993,6 +3000,190 @@ priv fn tui_next_image_path(project_dir: str) -> str needs { std.sys.Fs } {
     }
 }
 
+/// `image-<n>.<ext>` — the file name of an attached image (#234).
+priv fn tui_image_name(n: u64, ext: str) -> str {
+    let name: str = "image-"
+    std.text.push_u64(mut name, n)
+    name.push(".")
+    name.push(ext.clone())
+    name
+}
+
+/// Path for the next attached image with extension `ext` (no dot): `<project_dir>/paste/image-<n>.<ext>`.
+priv fn tui_next_image_path_ext(project_dir: str, ext: str) -> str needs { std.sys.Fs } {
+    let dir = join_path(project_dir.clone(), "paste".clone())
+    let n: u64 = 1
+    loop {
+        let path = join_path(dir, tui_image_name(n, ext))
+        if !(std.sys.Fs.exists(path) ?? false) {
+            return path
+        }
+        n += 1
+    }
+}
+
+/// Media type of an image file from its extension; empty for anything else (#234).
+pub fn tui_image_media_for_path(path: str) -> str {
+    let low = std.text.lower(path.clone())
+    if low.ends_with(".png") {
+        return "image/png".clone()
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        return "image/jpeg".clone()
+    } else if low.ends_with(".gif") {
+        return "image/gif".clone()
+    } else if low.ends_with(".webp") {
+        return "image/webp".clone()
+    }
+    "".clone()
+}
+
+/// Media type of image bytes from their magic number (PNG, JPEG, GIF, WebP); empty otherwise.
+pub fn tui_image_media_for_bytes(bytes: [u8]) -> str {
+    if bytes.len() >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47 {
+        return "image/png".clone()
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return "image/jpeg".clone()
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38 {
+        return "image/gif".clone()
+    }
+    if bytes.len() >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+        return "image/webp".clone()
+    }
+    "".clone()
+}
+
+/// File extension (no dot) of an image media type.
+priv fn tui_image_ext(media: str) -> str {
+    if media == "image/jpeg" {
+        return "jpg".clone()
+    } else if media == "image/gif" {
+        return "gif".clone()
+    } else if media == "image/webp" {
+        return "webp".clone()
+    }
+    "png".clone()
+}
+
+/// Save image bytes as `<project_dir>/paste/image-<n>.<ext>`, attach them to the next prompt
+/// (vision) and echo `[image #n] <path>`. False when the file cannot be written (#234).
+pub fn tui_attach_image_bytes(mut s: TuiState, mut rt: Runtime, bytes: Vec<u8>, media: str) -> bool needs { std.sys.Fs } {
+    if media.len() == 0 || bytes.len() == 0 {
+        return false
+    }
+    let dir = join_path(rt.settings.project_dir.clone(), "paste".clone())
+    match try { std.sys.Fs.make_dir_all(dir.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let dest = tui_next_image_path_ext(rt.settings.project_dir.clone(), tui_image_ext(media.clone()))
+    match try { std.sys.Fs.write(dest.clone(), bytes.clone())? } {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let part = ImagePart { media_type: media.clone(), data_b64: std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard) }
+    rt.pending_images.push(part)
+    s.images.push(dest.clone())
+    let label: str = "[image #"
+    std.text.push_u64(mut label, s.images.len())
+    label.push("] ")
+    label.push(dest.clone())
+    s.lines.push(label)
+    true
+}
+
+/// Attach an existing image file (a pasted or dropped path, a clipboard file) to the next prompt:
+/// its bytes are copied into `<project_dir>/paste/` and sent with the next message (#234).
+pub fn tui_attach_image_file(mut s: TuiState, mut rt: Runtime, path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return false
+    }
+    let bytes: Vec<u8> = match try { std.sys.Fs.read(path.clone())? } {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    let media: str = tui_image_media_for_bytes(bytes.view_of())
+    if media.len() == 0 {
+        return false
+    }
+    tui_attach_image_bytes(mut s, mut rt, bytes, media)
+}
+
+/// Image files among the lines of pasted text (#234): a drag-and-drop onto the terminal or a
+/// copied file path arrives as bracketed-paste text. Every non-empty line must be an existing
+/// image file (quotes and a `file://` prefix are stripped; relative paths resolve against the
+/// workspace), otherwise the text is ordinary pasted text and nothing is attached.
+pub fn tui_paste_image_paths(workspace: str, raw: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let flavor = std.path.host_flavor()
+    let count: u64 = 0
+    for l in raw.split("\n") {
+        let t = l.trim()
+        if t.len() == 0 {
+            continue
+        }
+        if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+            let inner: view str = t[1..t.len() - 1]
+            t = inner.to_owned()
+            t = t.trim()
+        }
+        let p = clipboard_uri_to_path(t)
+        if p.len() == 0 {
+            continue
+        }
+        count += 1
+        let full: str = if std.path.is_abs_in(flavor, p) {
+            p
+        } else {
+            std.path.join_in(flavor, workspace, p)
+        }
+        if tui_image_media_for_path(full).len() == 0 || !(std.sys.Fs.exists(full) ?? false) {
+            return []
+        }
+        out.push(full)
+    }
+    if count == 0 {
+        return []
+    }
+    out
+}
+
+/// An OSC 1337 inline file (iTerm2): `ESC ] 1337 ; File=<args>:<base64> (BEL or ESC \)` — how a
+/// terminal sends an image pasted with Cmd+V (#234). Returns the decoded bytes and their media
+/// type when they are a PNG, JPEG, GIF or WebP image.
+pub fn tui_osc1337_image(seq: [u8]) -> Option<(Vec<u8>, str)> {
+    let s = std.text.from_utf8_lossy(seq)
+    if !s.starts_with("\u{1b}]1337;File=") {
+        return .None
+    }
+    let colon = s.find(":") ?? 0
+    if colon == 0 {
+        return .None
+    }
+    let payload = s[colon + 1..s.len()].clone()
+    if payload.ends_with("\u{7}") {
+        payload = payload[0..payload.len() - 1].clone()
+    } else if payload.ends_with("\u{1b}\\") {
+        payload = payload[0..payload.len() - 2].clone()
+    }
+    let trimmed = payload.trim().clone()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let decoded: Result<Vec<u8>, std.Malformed> = try { std.enc.base64_decode_vec(std.bytes.of_str(trimmed), std.enc.Base64.Standard)? }
+    match decoded {
+        .Ok(bytes) => {
+            let media = tui_image_media_for_bytes(bytes.view_of())
+            if media.len() == 0 {
+                return .None
+            }
+            .Some((bytes, media))
+        },
+        .Err(_) => .None,
+    }
+}
+
 /// Save the clipboard image into `<project_dir>/paste/`, attach it to the next prompt and echo its
 /// `[image #n] <path>` label. False when the clipboard has no image.
 priv fn tui_attach_clipboard_image(mut s: TuiState, mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Process } {
@@ -3031,13 +3222,37 @@ priv fn tui_clipboard_paste(mut s: TuiState, mut rt: Runtime) needs { std.sys.Fs
         }
         return
     }
-    if tui_attach_clipboard_image(mut s, mut rt) {
+    if tui_paste_clipboard_image(mut s, mut rt) {
         return
     }
     match clipboard_read_text() {
         .Some(t) => tui_apply_paste(mut s, t),
         .None => (),
     }
+}
+
+/// Attach image files the clipboard holds as a file list (Explorer/Finder "Copy" of image files)
+/// to the next prompt (#234); true when at least one was attached.
+priv fn tui_attach_clipboard_files(mut s: TuiState, mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let files = clipboard_image_file_paths()
+    let attached: bool = false
+    for f in files {
+        if tui_image_media_for_path(f.clone()).len() == 0 {
+            continue
+        }
+        if tui_attach_image_file(mut s, mut rt, f.clone()) {
+            attached = true
+        }
+    }
+    attached
+}
+
+/// A clipboard image — a bitmap/screenshot first, then copied image files (#234).
+priv fn tui_paste_clipboard_image(mut s: TuiState, mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if tui_attach_clipboard_image(mut s, mut rt) {
+        return true
+    }
+    tui_attach_clipboard_files(mut s, mut rt)
 }
 /// Longest text accepted from one paste into the prompt (bytes; cut on a character boundary).
 pub fn tui_paste_max() -> u64 {
@@ -3115,14 +3330,21 @@ pub fn tui_modal_paste(mut s: TuiState, raw: str) {
 
 /// Resolve a bracketed-paste event's span out of the runtime's input buffer and insert the text.
 priv fn tui_poll_paste(mut u: TuiUi, span: std.bytes.Span) {
+    match tui_span_text(mut u, span) {
+        .Some(raw) => tui_apply_paste(mut u.state, raw),
+        .None => (),
+    }
+}
+
+/// Text of a decoder span (a paste or an unknown sequence) from the terminal input buffer.
+priv fn tui_span_text(mut u: TuiUi, span: std.bytes.Span) -> Option<str> {
     let rx = u.r.rx.view_of()
     let off = span.off.to_u64()
     let len = span.len.to_u64()
     if off > rx.len() || len > rx.len() - off {
-        return
+        return .None
     }
-    let raw = std.text.from_utf8_lossy(rx[off..off + len])
-    tui_apply_paste(mut u.state, raw)
+    .Some(std.text.from_utf8_lossy(rx[off..off + len]).clone())
 }
 /// Read input while a turn is running (#195) without blocking: typing edits the prompt, Enter
 /// queues the message for after the turn, bracketed paste and mouse scrolling/selection keep
@@ -3185,7 +3407,7 @@ priv fn tui_busy_input(mut u: TuiUi) -> bool needs { std.sys.Process, terminal.H
     changed
 }
 
-priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     // A prompt queued while the last turn was running (#195) goes first, before waiting for input.
     if !u.state.busy {
         match tui_queue_take(mut u.state) {
@@ -3198,7 +3420,28 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
         let ev = batch[i]
         match ev {
             terminal.Event.Paste { span } => {
-                tui_poll_paste(mut u, span)
+                // A drag-and-drop or a copied file path is pasted as text: image paths attach (#234).
+                match tui_span_text(mut u, span) {
+                    .Some(raw) => {
+                        let paths = tui_paste_image_paths(u.state.workspace.clone(), raw.clone())
+                        if paths.len() > 0 {
+                            return .Some(.AttachImages { paths })
+                        }
+                        tui_apply_paste(mut u.state, raw)
+                    },
+                    .None => (),
+                }
+                continue
+            },
+            terminal.Event.Unknown { span } => {
+                // An OSC 1337 inline image (iTerm2 Cmd+V paste, #234).
+                match tui_span_text(mut u, span) {
+                    .Some(seq) => match tui_osc1337_image(std.bytes.of_str(seq)) {
+                        .Some(img) => return .Some(.AttachImageBytes { media: img.1.clone(), bytes: img.0.clone() }),
+                        .None => (),
+                    },
+                    .None => (),
+                }
                 continue
             },
             terminal.Event.Mouse { kind, button, col, row, .. } => {
@@ -3210,6 +3453,10 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
                     match tui_mouse_select(mut u.state, kind, button, col, row, cw, rh) {
                         .Some(text) => return .Some(.CopyText { text }),
                         .None => (),
+                    }
+                    // Right-click or middle-click pastes the clipboard, like a terminal (#234).
+                    if kind == terminal.MOUSE_PRESS && (button == 2 || button == 1) {
+                        return .Some(.PasteClipboard)
                     }
                 }
                 continue
@@ -3230,6 +3477,8 @@ priv fn tui_poll_step(mut u: TuiUi) -> Option<TuiStep> needs { terminal.HostSys,
             .PickValue { kind, value } => return .Some(.PickValue { kind, value }),
             .PasteClipboard => return .Some(.PasteClipboard),
             .CopyText { text } => return .Some(.CopyText { text }),
+            .AttachImages { paths } => return .Some(.AttachImages { paths }),
+            .AttachImageBytes { media, bytes } => return .Some(.AttachImageBytes { media, bytes }),
         }
     }
     // PageUp/PageDown add rows above the tail without knowing the viewport height; clamp here.
@@ -4705,8 +4954,8 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         return
     }
     if cmd == "/paste-image" {
-        if !tui_attach_clipboard_image(mut s, mut rt) {
-            s.lines.push("no image in the clipboard".clone())
+        if !tui_paste_clipboard_image(mut s, mut rt) {
+            s.lines.push("no image in the clipboard (copy a screenshot, an image file or a file path)".clone())
         }
         return
     }
@@ -5343,6 +5592,7 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
     }
     let wake = terminal.WakeChannel.open()
     let state = tui_state_new()
+    state.workspace = rt.workspace.clone()
     state.endpoint = rt.settings.endpoint_name.clone()
     state.base_url = rt.settings.base_url.clone()
     state.model = rt.model.clone()
@@ -5487,6 +5737,18 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
             },
             .Some(.PasteClipboard) => {
                 std.sync.Shared.with_mutex(ui, { mut u => tui_clipboard_paste(mut u.state, mut rt) })
+            },
+            .Some(.AttachImages { paths }) => {
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    for i in 0..paths.len() {
+                        let _ = tui_attach_image_file(mut u.state, mut rt, paths[i])
+                    }
+                } })
+            },
+            .Some(.AttachImageBytes { media, bytes }) => {
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    let _ = tui_attach_image_bytes(mut u.state, mut rt, bytes.clone(), media.clone())
+                } })
             },
             .Some(.CopyText { text }) => {
                 // Mouse selection released, keyboard copy mode or Ctrl+C on a selection: copy the

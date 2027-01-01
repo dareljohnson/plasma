@@ -26,7 +26,7 @@ process ends; `plasma -p` and the other subcommands are not limited.
 | mouse wheel | scroll the transcript; the view follows the tail again at the bottom |
 | drag on the transcript | select text — copied to the OS clipboard on release; drag the scrollbar to jump |
 | `Ctrl+C` | copy the selected transcript text; with no selection the first press only asks to press again — a second `Ctrl+C` in a row quits (any other key cancels) |
-| `Ctrl+V` | attach a clipboard image to the next prompt, else insert clipboard text |
+| `Ctrl+V` | attach a clipboard image (or copied image files) to the next prompt, else insert clipboard text; right-click / middle-click in the prompt area does the same |
 | bracketed paste | insert pasted text into the prompt or the focused dialog edit field |
 
 The bordered prompt box shows the blinking input cursor; long input hard-wraps and the box grows
@@ -132,10 +132,21 @@ at startup.
 
 ## Images
 
-`/paste-image` or Ctrl+V attaches an image from the clipboard to the next prompt (the prompt line
-shows `[N image]` / `[N images]`); images are sent to vision-capable models as image parts.
-`/copy-image [n]` copies an attached image back to the clipboard; `/copy` copies the whole
-transcript as text.
+Images go into the prompt as attachments (the prompt line shows `[N image]` / `[N images]`) and
+are sent to vision-capable models as image parts. Every way to attach one (#234):
+
+| How | What it reads |
+|---|---|
+| `Ctrl+V`, or right-click / middle-click in the prompt area | the clipboard: a bitmap / screenshot first, then copied image files (Explorer/Finder "Copy"), else the clipboard text is inserted |
+| `/paste-image` | the same clipboard image or image files |
+| drag-and-drop an image file onto the terminal, or paste a copied path | the pasted text is one or more existing image files (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`; quotes and `file://` prefixes are stripped, relative paths resolve against the workspace) — the files are attached instead of inserting the text |
+| iTerm2-style inline paste (Cmd+V in iTerm2) | an OSC 1337 `File=` inline image sequence (OSC 1337 with a base64 PNG, JPEG, GIF or WebP) |
+
+Attached files are copied into `.plasma/paste/image-<n>.<ext>`, so they stay available for
+`/copy-image [n]` (copies an attached image back to the clipboard as PNG). Reading the Windows
+clipboard uses PowerShell (`System.Windows.Forms`); macOS uses `pngpaste` when installed, else
+`osascript`; Linux uses `wl-paste` or `xclip` (Wayland/X11 tools must be installed). `/copy` copies
+the whole transcript as text.
 
 ## Selecting and copying text
 
