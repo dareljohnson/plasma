@@ -24,7 +24,7 @@ pub struct ReleaseInfo {
 }
 
 priv fn update_current_version() -> str {
-    "0.2.32"
+    "0.2.33"
 }
 
 priv fn update_u64(s: str) -> Option<u64> {
@@ -341,7 +341,7 @@ priv fn update_download(url: str, dest: str) -> Option<str>
         }
         let req0 = http.ClientRequest.get(current.clone())
             .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 30_000 })
-        let req = match try { req0.with_header("user-agent", "plasma/0.2.32")? } {
+        let req = match try { req0.with_header("user-agent", "plasma/0.2.33")? } {
             .Ok(r) => r,
             .Err(_) => return .Some("could not build the download request"),
         }
@@ -405,7 +405,7 @@ priv fn update_fetch_release(api_base: str, repo: str, target: str) -> Result<Op
         .Ok(r) => r,
         .Err(_) => return .Err(UpdateError { message: "could not build the request".clone() }),
     }
-    let req = match try { req1.with_header("user-agent", "plasma/0.2.32")? } {
+    let req = match try { req1.with_header("user-agent", "plasma/0.2.33")? } {
         .Ok(r) => r,
         .Err(_) => return .Err(UpdateError { message: "could not build the request".clone() }),
     }

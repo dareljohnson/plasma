@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.33] - 2027-01-01
+
+### Added
+
+- resume saved sessions — /sessions, /resume [id|latest] picker and history replay (#162)
+
 ## [v0.2.32] - 2027-01-01
 
 ### Changed
