@@ -19,11 +19,61 @@ Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 
 | Document | Contents |
 |---|---|
+| [Interactive TUI](docs/tui.md) | The full-screen TUI: keys, slash commands, dialogs, the `/config` view, sessions, images, where settings are saved |
+| [Configuration](docs/configuration.md) | Endpoints and custom endpoints, config files, `[api_keys]` and `[endpoint_urls]`, precedence, environment variables, memory, skills, MCP servers, the CLI |
+| [Tools and permissions](docs/tools.md) | The built-in tools, the workspace sandbox, the permission modes, the approval modal, secret/PII redaction |
 | [Changelog](CHANGELOG.md) | Every published release and the changes it shipped (newest first) |
 | [Layout](docs/layout.md) | Repository layout: where the CLI, engine, providers, tools, assets and build files live |
-| [Updating and releases](docs/updating-and-releases.md) | `plasma update`, automatic update delivery, the release gate, grouping PRs and builds into a release, release numbers |
-| [Error reports](docs/error-reports.md) | Automatic GitHub issue reports when Plasma fails (PC info, redaction, tokens) |
+| [Updating and releases](docs/updating-and-releases.md) | `plasma update`, `/update` and `/restart`, automatic update delivery, the release gate, grouping PRs and builds into a release, release numbers |
+| [Error reports](docs/error-reports.md) | Automatic GitHub issue reports when Plasma fails (PC info, redaction, tokens) and `/feedback` |
 | [Closing issues when a release completes](docs/closing-issues.md) | How publishing a release closes its milestone issues and closing PR references |
+
+## What's new
+
+Full history in the [Changelog](CHANGELOG.md); the latest releases brought:
+
+- **v0.2.38** — `/restart` relaunches Plasma and resumes your session (use it after `/update`
+  installed a newer release); the `/config` view gained an **API endpoint** row to view and set
+  the base URL for kindi, ollama, openrouter and the other endpoints.
+- **v0.2.37** — API keys entered in `/config` are saved in the global profile, and Ctrl+V /
+  terminal paste now fill the API key, API endpoint and model edit fields.
+- **v0.2.36** — the prompt box grows with wrapped input (up to 3 lines), `/feedback` files feedback
+  as a GitHub issue, and `/update` runs the self-update from inside the TUI.
+
+## Interactive TUI
+
+Run `plasma` with no arguments to open the full-screen TUI. It starts even before anything is
+configured: type `/` for the slash commands (`/help` shows the full list), `/config` to set the
+endpoint, API endpoint URL, model, API key, agent mode and thinking level, `/model` to pick a
+model, `/sessions` to resume a saved session, `/cost` for token usage, `/update` then `/restart`
+to move to the newest release, `/feedback` to report an issue and `/quit` to leave.
+
+Keys: `Enter` submits, `Tab` completes slash commands, `Up`/`Down` moves through the command list
+or prompt history, `Shift+Tab` cycles the agent mode (manual → auto-edits → auto → plan),
+`PageUp`/`PageDown` and the mouse wheel scroll the transcript, dragging selects text (`Ctrl+C`
+copies it; with no selection `Ctrl+C` quits), and `Ctrl+V` pastes text or a clipboard image.
+
+Everything — slash commands, dialogs, keys and what is saved where — is documented in
+[docs/tui.md](docs/tui.md).
+
+## Configuration
+
+Flags, environment variables, a project config (`<workspace>/.plasma/config.toml`) and a global
+profile (`%APPDATA%\plasma\config.toml` on Windows, `~/.config/plasma/config.toml` elsewhere) are
+resolved in that order. The built-in endpoints are `openai`, `openrouter`, `kindi`
+(`http://127.0.0.1:8093/v1`), `ollama` (`http://127.0.0.1:11434/v1`) and `anthropic`; custom
+endpoints come from `[endpoints.<name>]`. API keys and API endpoint URLs entered in `/config` are
+saved per endpoint in the profile; `plasma endpoints` lists them all. See
+[docs/configuration.md](docs/configuration.md).
+
+## Tools and permissions
+
+The model can read, write and edit files inside the workspace, search with glob/grep, run shell
+commands, fetch web pages, ask you multiple-choice questions, keep a todo list, remember durable
+rules, load skills and delegate to subagents — plus the tools of connected MCP servers. Every
+write, shell and MCP action is gated by the agent mode (manual, auto-edits, auto, plan); the
+approval modal offers allow once (`y`), always allow (`a`) or deny (`n`/`Esc`). See
+[docs/tools.md](docs/tools.md).
 
 ## Install
 
@@ -34,14 +84,15 @@ from the desktop's app launcher — replaced, never duplicated, when the install
 Windows: Start Menu shortcut “Plasma” (target `<Root>\bin\plasma.exe`, icon `plasma.ico`);
 Linux: `~/.local/share/applications/plasma.desktop` (opens Plasma in a terminal, icon installed
 to `~/.local/share/icons/hicolor/256x256/apps/plasma.png`); macOS: `~/Applications/Plasma.app`
-(opens Plasma in Terminal, icon `Plasma.icns`). Both Unix installers accept `--no-launcher` and
-`--launcher-dir DIR`.
+(opens Plasma in Terminal, icon `Plasma.icns`). The Unix installer accepts `--no-launcher` and
+`--launcher-dir DIR`; the Windows installer accepts `-NoShortcut` and `-StartMenuDir <dir>` (see
+the options below).
 
 ```powershell
 # Windows 11 x64 (PowerShell)
 irm https://raw.githubusercontent.com/dareljohnson/plasma/main/install.ps1 | iex
-# or from a checkout with a local archive:
-pwsh -NoProfile -File .\install.ps1 -Archive .\plasma-0.2.0-windows-x64.zip -Checksums .\SHA256SUMS.txt
+# or from a checkout with a local archive (x.y.z = the release version):
+pwsh -NoProfile -File .\install.ps1 -Archive .\plasma-<x.y.z>-windows-x64.zip -Checksums .\SHA256SUMS.txt
 ```
 
 ```sh
