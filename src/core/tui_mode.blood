@@ -1619,9 +1619,87 @@ priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) needs { st
         tui_paint(mut u)
     } })
 }
-/// Visible transcript rows: screen rows minus the chrome (root padding 2, prompt box 3,
-/// status 1, hint 1) and the suggestion list / activity line when they are shown.
-pub fn tui_visible_rows(s: TuiState, rows_total: u64) -> u64 {
+/// Inner text width of the prompt box at terminal width `cols` (#176): the root padding (1 col
+/// each side), the box border (1 each side) and the box padding (1 each side) leave cols - 6.
+pub fn tui_prompt_width(cols: u64) -> u64 {
+    if cols > 10 {
+        cols - 6
+    } else {
+        4
+    }
+}
+
+/// Most text lines the prompt box grows to when the input wraps (#176).
+pub fn tui_prompt_max_rows() -> u64 {
+    3
+}
+
+/// Wrap the prompt text `> ` + input into hard-wrapped display lines of at most `width` display
+/// columns and window them to at most tui_prompt_max_rows() lines keeping the cursor's line
+/// visible (#176). Returns the lines, the index of the cursor's line and the cursor byte offset
+/// inside that line.
+pub fn tui_prompt_layout(input: str, cursor: u64, width: u64) -> (Vec<str>, u64, u64) {
+    let full: str = "> "
+    full.push(input.clone())
+    let w_max: u64 = if width < 4 { 4 } else { width }
+    let lines: Vec<str> = []
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < full.len() {
+        starts.push(i)
+        let w: u64 = 0
+        let j = i
+        while j < full.len() {
+            let d = std.text.decode_char(full, j)
+            let cw = ui.tokens.scalar_width(d.c)
+            if w + cw > w_max && j > i {
+                break
+            }
+            w += cw
+            j += d.len
+        }
+        lines.push(full[i..j].clone())
+        i = j
+    }
+    if lines.len() == 0 {
+        lines.push("> ".clone())
+        starts.push(0)
+    }
+    let raw_pos = 2 + cursor
+    let cpos: u64 = if raw_pos > full.len() { full.len() } else { raw_pos }
+    let k: u64 = 0
+    for li in 0..starts.len() {
+        if starts[li] <= cpos {
+            k = li
+        }
+    }
+    let total = lines.len()
+    let max_rows = tui_prompt_max_rows()
+    let win_start: u64 = if total <= max_rows {
+        0
+    } else if k >= max_rows {
+        k - max_rows + 1
+    } else {
+        0
+    }
+    let win_end: u64 = if win_start + max_rows < total { win_start + max_rows } else { total }
+    let out: Vec<str> = []
+    for li in win_start..win_end {
+        out.push(lines[li].clone())
+    }
+    (out, k - win_start, cpos - starts[k])
+}
+
+/// Number of text lines the prompt occupies at terminal width `cols` (1..3, #176).
+pub fn tui_prompt_row_count(s: TuiState, cols: u64) -> u64 {
+    let (lines, _, _) = tui_prompt_layout(s.input.clone(), tui_cursor_at(s), tui_prompt_width(cols))
+    lines.len()
+}
+
+/// Visible transcript rows: screen rows minus the chrome (root padding 2, prompt box 3 plus one
+/// extra row per wrapped prompt line beyond the first (#176), status 1, hint 1) and the
+/// suggestion list / activity line when they are shown.
+pub fn tui_visible_rows(s: TuiState, cols: u64, rows_total: u64) -> u64 {
     let sugg_rows: u64 = if s.suggest.len() > 0 {
         let sn = s.suggest.len()
         let sst: u64 = if s.suggest_index >= 8 { s.suggest_index - 7 } else { 0 }
@@ -1631,7 +1709,8 @@ pub fn tui_visible_rows(s: TuiState, rows_total: u64) -> u64 {
         0
     }
     let act_rows: u64 = tui_activity_rows(s)
-    rows_total.saturating_sub(7 + sugg_rows + act_rows)
+    let prompt_extra: u64 = tui_prompt_row_count(s.clone(), cols).saturating_sub(1)
+    rows_total.saturating_sub(7 + prompt_extra + sugg_rows + act_rows)
 }
 
 /// Width available for transcript text at terminal width `cols` (#153): the root padding takes
@@ -1743,7 +1822,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     // advances as new thinking, tool lines and replies arrive; the mouse wheel, the scrollbar
     // and PageUp/PageDown scroll back (scroll_back rows above the tail). Long lines wrap at the
     // terminal width (#153), so the offsets count display rows, not source lines.
-    let visible = tui_visible_rows(s, rows_total)
+    let visible = tui_visible_rows(s, cols, rows_total)
     let total_rows = tui_display_rows(s, cols)
     let tail_lines = total_rows.saturating_sub(visible)
     let offset_lines = tail_lines.saturating_sub(s.scroll_back)
@@ -1858,36 +1937,48 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             // Blank row between the activity area and the prompt box (#127).
             v.text("".clone(), .{})
         }
-        v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0), border_color: prompt_border, background: th.raised }) { mut v =>
-            // Prompt with a blinking reverse-video cursor block at s.cursor (moves with Left/Right).
+        // The prompt rows stack in a column inside a rounded box that hugs their height (#176).
+        v.col(tui.Box { width: .Fill, height: .Hug, border: .Rounded, padding: .xy(1, 0), border_color: prompt_border, background: th.raised }) { mut v =>
+            // Prompt text wrapped to the box width — the box grows a row per wrapped line up to
+            // 3 lines (#176) — with a blinking reverse-video cursor block at s.cursor.
             let cur: u64 = tui_cursor_at(s)
             let blink_on = s.blink_phase == 0
-            v.rich(tui.TextOptions {}) { mut v =>
-                tui_md_span(mut v, "> ".clone(), tui.Style { foreground: th.title.foreground, bold: true })
-                if s.input.len() == 0 {
-                    if blink_on {
-                        tui_md_span(mut v, " ".clone(), tui.Style { reverse: true })
+            let (plines, pcur_line, pcur_off) = tui_prompt_layout(s.input.clone(), cur, tui_prompt_width(cols))
+            for li in 0..plines.len() {
+                let line = plines[li].clone()
+                v.rich(tui.TextOptions {}) { mut v =>
+                    if s.input.len() == 0 {
+                        // Empty prompt: the cursor block right after "> " then the placeholder.
+                        tui_md_span(mut v, line.clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                        if blink_on {
+                            tui_md_span(mut v, " ".clone(), tui.Style { reverse: true })
+                        } else {
+                            tui_md_span(mut v, " ".clone(), tui.Style {})
+                        }
+                        tui_md_span(mut v, "Type a message, or / for slash commands".clone(), tui.Style { foreground: th.quiet.foreground })
+                    } else if li == pcur_line {
+                        let off: u64 = if pcur_off > line.len() { line.len() } else { pcur_off }
+                        if off >= line.len() {
+                            tui_md_span(mut v, line.clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                            if blink_on {
+                                tui_md_span(mut v, " ".clone(), tui.Style { reverse: true })
+                            }
+                        } else {
+                            tui_md_span(mut v, line[0..off].clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                            let d = std.text.decode_char(line, off)
+                            let clen = d.len
+                            let one = line[off..off + clen].clone()
+                            let tail = line[off + clen..line.len()].clone()
+                            if blink_on {
+                                tui_md_span(mut v, one.clone(), tui.Style { foreground: th.title.foreground, bold: true, reverse: true })
+                            } else {
+                                tui_md_span(mut v, one.clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                            }
+                            tui_md_span(mut v, tail.clone(), tui.Style { foreground: th.title.foreground, bold: true })
+                        }
                     } else {
-                        tui_md_span(mut v, " ".clone(), tui.Style {})
+                        tui_md_span(mut v, line.clone(), tui.Style { foreground: th.title.foreground, bold: true })
                     }
-                    tui_md_span(mut v, "Type a message, or / for slash commands".clone(), tui.Style { foreground: th.quiet.foreground })
-                } else if cur >= s.input.len() {
-                    tui_md_span(mut v, s.input.clone(), tui.Style { foreground: th.title.foreground, bold: true })
-                    if blink_on {
-                        tui_md_span(mut v, " ".clone(), tui.Style { reverse: true })
-                    }
-                } else {
-                    tui_md_span(mut v, s.input[0..cur].clone(), tui.Style { foreground: th.title.foreground, bold: true })
-                    let d = std.text.decode_char(s.input, cur)
-                    let clen = d.len
-                    let one = s.input[cur..cur + clen].clone()
-                    let tail = s.input[cur + clen..s.input.len()].clone()
-                    if blink_on {
-                        tui_md_span(mut v, one.clone(), tui.Style { foreground: th.title.foreground, bold: true, reverse: true })
-                    } else {
-                        tui_md_span(mut v, one.clone(), tui.Style { foreground: th.title.foreground, bold: true })
-                    }
-                    tui_md_span(mut v, tail.clone(), tui.Style { foreground: th.title.foreground, bold: true })
                 }
             }
         }
@@ -1961,7 +2052,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
 /// Clamp `scroll_back` to what the transcript can actually scroll: the viewport height depends
 /// on the terminal rows and the panels currently shown, so the bound moves as they open/close.
 pub fn tui_scroll_clamp(mut s: TuiState, cols: u64, rows_total: u64) {
-    let visible = tui_visible_rows(s, rows_total)
+    let visible = tui_visible_rows(s, cols, rows_total)
     let max_back = tui_display_rows(s, cols).saturating_sub(visible)
     if s.scroll_back > max_back {
         s.scroll_back = max_back
@@ -2008,7 +2099,7 @@ pub fn tui_mouse_apply(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
         tui_scroll_clamp(mut s, cols, rows_total)
         if kind == terminal.MOUSE_SCROLL_UP {
-            let visible = tui_visible_rows(s, rows_total)
+            let visible = tui_visible_rows(s, cols, rows_total)
             let max_back = tui_display_rows(s, cols).saturating_sub(visible)
             s.scroll_back += 3
             if s.scroll_back > max_back {
@@ -2027,7 +2118,7 @@ pub fn tui_mouse_apply(mut s: TuiState, kind: u8, button: u8, col: u32, row: u32
     if kind != terminal.MOUSE_PRESS && kind != terminal.MOUSE_DRAG {
         return false
     }
-    let visible = tui_visible_rows(s, rows_total)
+    let visible = tui_visible_rows(s, cols, rows_total)
     let total = tui_display_rows(s, cols)
     if kind == terminal.MOUSE_PRESS {
         // The transcript viewport sits inside the root padding: rows 1..=visible, columns
@@ -2141,7 +2232,7 @@ pub fn tui_mouse_select(mut s: TuiState, kind: u8, button: u8, col: u32, row: u3
         s.sel_dragging = false
         return .None
     }
-    let visible = tui_visible_rows(s, rows_total)
+    let visible = tui_visible_rows(s, cols, rows_total)
     if visible == 0 {
         return .None
     }

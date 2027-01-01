@@ -1164,7 +1164,7 @@ test "activity line has a blank row above and below it" {
     state.lines.push("the last output line".clone())
     tui_activity_start(mut state, "Thinking".clone(), 0)
     // 24 rows: 7 chrome + activity line + 2 blank spacer rows -> 14 transcript rows
-    assert tui_visible_rows(state.clone(), 24) == 14
+    assert tui_visible_rows(state.clone(), 90, 24) == 14
     let app = tui.TestApp.new<TuiMsg>(90, 24)
     app.draw { mut v => tui_draw(state.clone(), mut v) }
     let found: i64 = -1
@@ -1539,7 +1539,7 @@ test "mouse wheel and scrollbar drag scroll the transcript" {
         state.lines.push(l)
     }
     // 80x24: visible = 24 - 7 = 17 rows; top = 60 - 17 = 43 rows above the tail.
-    assert tui_visible_rows(state.clone(), 24) == 17
+    assert tui_visible_rows(state.clone(), 80, 24) == 17
     let app = tui.TestApp.new<TuiMsg>(80, 24)
     // Wheel up 3 rows: the view no longer shows the tail.
     let _ = tui_mouse_apply(mut state, terminal.MOUSE_SCROLL_UP, 0, 10, 5, 80, 24)
@@ -1869,7 +1869,7 @@ test "wrapped rows drive the tail offset, the scroll clamp and the row-to-line m
     let cols: u64 = 80
     let rows = tui_display_rows(state.clone(), cols)
     assert rows > state.lines.len()
-    assert tui_visible_rows(state.clone(), 24) == 17
+    assert tui_visible_rows(state.clone(), cols, 24) == 17
     let app = tui.TestApp.new<TuiMsg>(80, 24)
     app.draw { mut v => tui_draw(state.clone(), mut v) }
     // the tail of the last paragraph is on screen at the bottom (display rows drive the offset)
@@ -2340,4 +2340,70 @@ test "tui /feedback without a message shows usage; the catalogue lists /feedback
         }
         assert names.contains("/feedback".clone())
     }
+}
+
+test "the prompt box grows with wrapped input up to 3 lines (#176)" {
+    // inner width: cols - 6 (root padding, box border and box padding)
+    assert tui_prompt_width(80) == 74
+    assert tui_prompt_width(20) == 14
+    assert tui_prompt_max_rows() == 3
+    // short text: one line, the cursor sits at its end after "> " + input
+    let (one, cl, co) = tui_prompt_layout("hello".clone(), 5, 40)
+    assert one.len() == 1
+    assert one[0] == "> hello"
+    assert cl == 0
+    assert co == 7
+    // 30 characters at width 20 wrap into "> " + 18 chars and the remaining 12 characters
+    let long: str = ""
+    for _ in 0..30 {
+        long.push("x")
+    }
+    let (two, cl2, co2) = tui_prompt_layout(long.clone(), long.len(), 20)
+    assert two.len() == 2
+    let chunk1: str = "> "
+    for _ in 0..18 {
+        chunk1.push("x")
+    }
+    assert two[0] == chunk1
+    assert two[1].len() == 12
+    assert cl2 == 1
+    assert co2 == 12
+    // long input: 6 wrapped lines are windowed to 3, keeping the cursor's line visible
+    let verylong: str = ""
+    for _ in 0..100 {
+        verylong.push("y")
+    }
+    let (w1, wcl, wco) = tui_prompt_layout(verylong.clone(), verylong.len(), 20)
+    assert w1.len() == 3
+    assert wcl == 2
+    assert wco == 2
+    let (w2, wcl2, wco2) = tui_prompt_layout(verylong.clone(), 0, 20)
+    assert w2.len() == 3
+    assert wcl2 == 0
+    assert wco2 == 2
+    // the state helpers: 2 wrapped lines cost one transcript row; 3 lines cost two
+    let state = tui_state_new()
+    assert tui_prompt_row_count(state.clone(), 40) == 1
+    assert tui_visible_rows(state.clone(), 40, 24) == 17
+    state.input = long.clone()
+    state.cursor = long.len()
+    assert tui_prompt_row_count(state.clone(), 40) == 1
+    let big: str = ""
+    for _ in 0..80 {
+        big.push("z")
+    }
+    state.input = big.clone()
+    state.cursor = big.len()
+    // width 40 - 6 = 34: "> " + 80 = 82 cols -> 3 lines
+    assert tui_prompt_row_count(state.clone(), 40) == 3
+    assert tui_visible_rows(state.clone(), 40, 24) == 15
+    // the wrapped prompt is drawn across rows inside the box
+    let app = tui.TestApp.new<TuiMsg>(40, 24)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let text = app.text()
+    let first: str = "> "
+    for _ in 0..32 {
+        first.push("z")
+    }
+    assert text.contains(first)
 }
