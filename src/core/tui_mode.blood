@@ -92,7 +92,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
         TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript".clone() },
-        TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage so far".clone() },
+        TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
         TuiCommand { name: "/quit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
         TuiCommand { name: "/exit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
     ]
@@ -3727,11 +3727,9 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         return
     }
     if cmd == "/cost" {
-        let out: str = "tokens: input "
-        std.text.push_u64(mut out, rt.state.usage.input_tokens)
-        out.push(", output ")
-        std.text.push_u64(mut out, rt.state.usage.output_tokens)
-        let lines: Vec<str> = [out]
+        // Token usage plus the estimated model cost (#157), priced by cost_report_lines.
+        let env = std.sys.Env.snapshot()
+        let lines: Vec<str> = cost_report_lines(rt.state.usage, rt.model.clone(), env)
         tui_info_open(mut s, "Cost".clone(), lines)
         return
     }

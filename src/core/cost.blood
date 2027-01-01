@@ -1,0 +1,226 @@
+namespace plasma
+
+// Model cost calculation for `/cost` (#157): the token usage of the session priced with a
+// built-in list-price table or the PLASMA_PRICE_INPUT / PLASMA_PRICE_OUTPUT overrides.
+// Prices are integer nanodollars per token (USD per 1M tokens x 1000), so 1M input tokens at
+// $3.00 cost 1_000_000 x 3000 nd = $3.00 with exact integer math.
+
+/// Price of a model in nanodollars per token (USD per 1M tokens x 1000): $3.00 per 1M input
+/// tokens is 3000.
+@derive(Copy, Eq, Show)
+pub struct ModelPrice {
+    pub input_nd_per_token: u64 = 0
+    pub output_nd_per_token: u64 = 0
+}
+
+/// Built-in list prices in nanodollars per token, matched by the lower-cased model-name prefix
+/// (longest families first). Unknown models get `.None` — set PLASMA_PRICE_INPUT and
+/// PLASMA_PRICE_OUTPUT (USD per 1M tokens) to price them.
+pub fn cost_builtin_price(model: str) -> Option<ModelPrice> {
+    let m = std.text.lower(model.trim().clone())
+    // Anthropic Claude
+    if m.starts_with("claude-opus") {
+        return .Some(ModelPrice { input_nd_per_token: 15000, output_nd_per_token: 75000 })
+    }
+    if m.starts_with("claude-sonnet") {
+        return .Some(ModelPrice { input_nd_per_token: 3000, output_nd_per_token: 15000 })
+    }
+    if m.starts_with("claude-haiku") {
+        return .Some(ModelPrice { input_nd_per_token: 800, output_nd_per_token: 4000 })
+    }
+    // OpenAI
+    if m.starts_with("gpt-4o-mini") {
+        return .Some(ModelPrice { input_nd_per_token: 150, output_nd_per_token: 600 })
+    }
+    if m.starts_with("gpt-4o") {
+        return .Some(ModelPrice { input_nd_per_token: 2500, output_nd_per_token: 10000 })
+    }
+    if m.starts_with("gpt-4.1-nano") {
+        return .Some(ModelPrice { input_nd_per_token: 100, output_nd_per_token: 400 })
+    }
+    if m.starts_with("gpt-4.1-mini") {
+        return .Some(ModelPrice { input_nd_per_token: 400, output_nd_per_token: 1600 })
+    }
+    if m.starts_with("gpt-4.1") {
+        return .Some(ModelPrice { input_nd_per_token: 2000, output_nd_per_token: 8000 })
+    }
+    if m.starts_with("o4-mini") {
+        return .Some(ModelPrice { input_nd_per_token: 1100, output_nd_per_token: 4400 })
+    }
+    if m.starts_with("o3") {
+        return .Some(ModelPrice { input_nd_per_token: 2000, output_nd_per_token: 8000 })
+    }
+    if m.starts_with("gpt-5") {
+        return .Some(ModelPrice { input_nd_per_token: 1250, output_nd_per_token: 10000 })
+    }
+    .None
+}
+
+/// Parse a USD-per-1M-tokens price (`3`, `2.50`, `0.075`) into nanodollars per token: the
+/// integer part is dollars per 1M tokens (x 1000), the first three fraction digits are the
+/// rest. Anything that is not a plain non-negative decimal gets `.None`.
+pub fn cost_parse_price(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0 {
+        return .None
+    }
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot: bool = false
+    let any_digit: bool = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 46 {
+            if seen_dot {
+                return .None
+            }
+            seen_dot = true
+        } else if b >= 48 && b <= 57 {
+            any_digit = true
+            let d = (b - 48).to_u64()
+            if !seen_dot {
+                whole = whole * 10 + d
+            } else if frac_digits < 3 {
+                frac = frac * 10 + d
+                frac_digits += 1
+            }
+        } else {
+            return .None
+        }
+    }
+    if !any_digit {
+        return .None
+    }
+    while frac_digits < 3 {
+        frac = frac * 10
+        frac_digits += 1
+    }
+    .Some(whole * 1000 + frac)
+}
+
+priv fn cost_env_price(env: std.sys.EnvMap, name: str) -> Option<u64> {
+    if env.get(name) is .Some(raw) {
+        match cost_parse_price(raw.clone()) {
+            .Some(v) => return .Some(v),
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Price for the resolved model: PLASMA_PRICE_INPUT / PLASMA_PRICE_OUTPUT (USD per 1M tokens)
+/// override the built-in table per side; `.None` when neither gives a price.
+pub fn cost_price_for(model: str, env: std.sys.EnvMap) -> Option<ModelPrice> {
+    let base = cost_builtin_price(model.clone())
+    let input_nd: Option<u64> = cost_env_price(env.clone(), "PLASMA_PRICE_INPUT")
+    let output_nd: Option<u64> = cost_env_price(env.clone(), "PLASMA_PRICE_OUTPUT")
+    let base_in: Option<u64> = match base {
+        .Some(b) => .Some(b.input_nd_per_token),
+        .None => .None,
+    }
+    let base_out: Option<u64> = match base {
+        .Some(b) => .Some(b.output_nd_per_token),
+        .None => .None,
+    }
+    let i: Option<u64> = match input_nd {
+        .Some(v) => .Some(v),
+        .None => base_in,
+    }
+    let o: Option<u64> = match output_nd {
+        .Some(v) => .Some(v),
+        .None => base_out,
+    }
+    match i {
+        .Some(iv) => match o {
+            .Some(ov) => .Some(ModelPrice { input_nd_per_token: iv, output_nd_per_token: ov }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Estimated cost of `usage` in nanodollars: input tokens x input price + output tokens x
+/// output price. Saturating, so absurd counts can never wrap.
+pub fn cost_estimate_nd(usage: Usage, price: ModelPrice) -> u64 {
+    let a = usage.input_tokens.saturating_mul(price.input_nd_per_token)
+    let b = usage.output_tokens.saturating_mul(price.output_nd_per_token)
+    a.saturating_add(b)
+}
+
+/// Nanodollars as dollars with up to four decimals, trailing zeros trimmed to at least two:
+/// `$0.0039`, `$3.00`. A positive amount below $0.0001 reads `<$0.0001`.
+pub fn cost_format_usd(nd: u64) -> str {
+    let units = nd.saturating_add(50_000) / 100_000
+    if nd > 0 && units == 0 {
+        return "<$0.0001".clone()
+    }
+    let dollars = units / 10_000
+    let frac = units % 10_000
+    let digits: str = ""
+    std.text.push_u64(mut digits, frac / 1000)
+    std.text.push_u64(mut digits, (frac / 100) % 10)
+    std.text.push_u64(mut digits, (frac / 10) % 10)
+    std.text.push_u64(mut digits, frac % 10)
+    let n = digits.len()
+    while n > 2 && digits.byte(n - 1) == 48 {
+        n -= 1
+    }
+    let out: str = "$"
+    std.text.push_u64(mut out, dollars)
+    out.push(".")
+    out.push(digits[0..n].clone())
+    out
+}
+
+/// A per-1M-token price (nanodollars per token) as dollars: `$2.50`, `$0.15`, `$0.075`.
+pub fn cost_format_price(nd_per_token: u64) -> str {
+    let dollars = nd_per_token / 1000
+    let frac = nd_per_token % 1000
+    let out: str = "$"
+    std.text.push_u64(mut out, dollars)
+    out.push(".")
+    std.text.push_u64(mut out, frac / 100)
+    std.text.push_u64(mut out, (frac / 10) % 10)
+    if frac % 10 != 0 {
+        std.text.push_u64(mut out, frac % 10)
+    }
+    out
+}
+
+/// Lines of the `/cost` dialog: the session token counts, the estimated cost with the price it
+/// came from, or an explanation when the model has no known price.
+pub fn cost_report_lines(usage: Usage, model: str, env: std.sys.EnvMap) -> Vec<str> {
+    let lines: Vec<str> = []
+    let tokens: str = "tokens: input "
+    std.text.push_u64(mut tokens, usage.input_tokens)
+    tokens.push(", output ")
+    std.text.push_u64(mut tokens, usage.output_tokens)
+    lines.push(tokens)
+    match cost_price_for(model.clone(), env) {
+        .Some(p) => {
+            let nd = cost_estimate_nd(usage, p)
+            let line: str = "estimated cost: "
+            line.push(cost_format_usd(nd))
+            line.push(" (")
+            line.push(model.clone())
+            line.push(": ")
+            line.push(cost_format_price(p.input_nd_per_token))
+            line.push("/1M input, ")
+            line.push(cost_format_price(p.output_nd_per_token))
+            line.push("/1M output)")
+            lines.push(line)
+            if usage.input_tokens + usage.output_tokens == 0 {
+                lines.push("no model calls yet in this session".clone())
+            }
+        },
+        .None => {
+            let line: str = "estimated cost: no price for model '"
+            line.push(model.clone())
+            line.push("'")
+            lines.push(line)
+            lines.push("set PLASMA_PRICE_INPUT and PLASMA_PRICE_OUTPUT (USD per 1M tokens) to calculate it".clone())
+        },
+    }
+    lines
+}

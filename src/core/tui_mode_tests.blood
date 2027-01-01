@@ -986,11 +986,13 @@ test "tui /help, /mcp, /memory, /skills and /cost open info dialogs" {
         assert state.info_title == "Skills"
         assert state.info_lines.len() > 0
         let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
-        // /cost shows the token usage in a dialog
+        // /cost shows the token usage and the estimated cost in a dialog (#157)
         tui_command(mut state, mut rt, "/cost".clone())
         assert state.modal == 7
         assert state.info_title == "Cost"
         assert state.info_lines[0].contains("tokens: input 0")
+        assert state.info_lines.len() >= 2
+        assert state.info_lines[1].contains("estimated cost:")
         let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
         assert state.modal == 0
     }
