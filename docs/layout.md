@@ -8,7 +8,7 @@
 | `src/providers/` | Wire protocols: `provider` (Anthropic Messages + OpenAI-compatible Chat Completions and Responses API, SSE streaming, retries, `/models`), scripted `provider_fake` (offline demo turns), tests |
 | `src/tools/` | Tool registry and implementations: `tools` (specs, dispatch, ask/todo/memory/skill/task), `tool_fs` (read/write/edit/glob/grep), `tool_shell` (run_shell), `tool_web` (web_fetch), tests |
 | `assets/` | Brand assets: pixel PLASMA wordmark with “written in Blood” (`plasma-wordmark.svg`), icon (`plasma-logo.svg`, `plasma-logo.png`, `plasma-logo-256.png`, `plasma.ico`, `plasma.icns`) and `make_icons.py`, which regenerates them from the same traced pixel geometry |
-| `docs/` | Documentation: [TUI](tui.md), [Configuration](configuration.md), [Tools and permissions](tools.md), [Updating and releases](updating-and-releases.md), [Error reports](error-reports.md), [Closing issues](closing-issues.md), this layout, and the recorded demo media under `docs/demo/` |
+| `docs/` | Documentation: [TUI](tui.md), [Configuration](configuration.md), [Tools and permissions](tools.md), [Updating and releases](updating-and-releases.md), [Error reports](error-reports.md), [Performance log and crash log](logs.md), [Closing issues](closing-issues.md), this layout, and the recorded demo media under `docs/demo/` |
 | `integrations/ollama/` | `ollama launch plasma` integration for Ollama (Go source, tests and steps) |
 | `legal/` | Terms of Use, Privacy Policy (GDPR) and Data Usage Policy shipped in every release archive |
 | `scripts/pty_smoke.py` | Cross-platform PTY smoke test of the TUI (`pywinpty` on Windows, stdlib `pty` elsewhere); records `docs/demo/tty-session.cast` |

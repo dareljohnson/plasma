@@ -22,4 +22,7 @@ GitHub issue labelled `feedback`:
   sent); file it at <url>`).
 
 The issue title is `Feedback: <first line of the message>`; the body carries the redacted message
-plus the Plasma version, model, OS and workspace. See [Interactive TUI](tui.md).
+plus the Plasma version, model, OS and workspace. When a crash log exists (`<log dir>/crash-*.log`,
+see [Performance log and crash log](logs.md)) the newest one is attached in a `## Crash log`
+section — with no message, `/feedback` sends the crash log alone (`Feedback: crash log`). See
+[Interactive TUI](tui.md).

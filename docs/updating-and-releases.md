@@ -23,6 +23,11 @@ still locked (an older plasma is still running from it), the binary is renamed t
 fails, the old one is restored. Old binaries (`plasma.exe.old` and `plasma.exe.old.<n>`) are
 removed on a later start once they are no longer in use.
 
+An update also carries the current Plasma icon (#222): the `plasma.ico` in the release archive is
+copied over the stable `<Root>\plasma.ico` that `install.ps1` points the Start Menu shortcut at
+(and over the `<Root>\<version>\plasma.ico` copies that older installers pinned the shortcut to),
+so the Start Menu icon follows the release without reinstalling.
+
 - **Automatic delivery:** an installed copy (from `install.ps1` / `install.sh`) checks the latest
   GitHub Release on startup and self-updates with the same download → SHA-256 check against
   `SHA256SUMS.txt` (fail-closed) → `tar -xf` → atomic swap of the binary. Set

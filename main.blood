@@ -34,7 +34,9 @@ pub struct Cli {
     pub user: bool,
     @cli.Command(long: "skill", value_name: "NAME", help: "With 'skills install': install only the skill with this name")
     pub skill: Option<str>,
-    @cli.Command(positional: true, value_name: "COMMAND", help: "Optional subcommand: endpoints, update, skills")
+    @cli.Command(long: "last", value_name: "N", help: "With 'perf': how many recent turns to summarise (default 10)")
+    pub last: Option<u64>,
+    @cli.Command(positional: true, value_name: "COMMAND", help: "Optional subcommand: endpoints, update, skills, mcp, perf")
     pub command: Vec<str>,
 }
 
@@ -82,6 +84,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
         .Some(v) => v,
         .None => "".clone(),
     }
+    let want_last: u64 = args.last ?? 10
     let env = std.sys.Env.snapshot()
     let project_text = config_read_project(cwd)
     let global_text = config_read_global(env)
@@ -94,6 +97,17 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.
         }
         if options.command[0] == "update" {
             return update_run(env, want_check)
+        }
+        if options.command[0] == "perf" {
+            // Local performance log summary (#224): the last turns with durations, TTFT, tokens/s,
+            // tools and compactions (PLASMA_PERF_LOG=0 or --last N).
+            let dir = perf_log_dir(env.clone(), config_global_dir(env.clone()))
+            let lines = perf_summary_lines(dir, want_last)
+            for l in lines {
+                std.sys.Stdio.write_out(l.clone())?
+                std.sys.Stdio.write_out("\n")?
+            }
+            return 0
         }
         if options.command[0] == "skills" {
             let home = skills_home(std.sys.Env.snapshot())

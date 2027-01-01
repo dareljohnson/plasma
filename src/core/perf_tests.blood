@@ -1,0 +1,250 @@
+namespace plasma
+
+priv fn pt_day_file(dir: str, day: str) -> str {
+    let name: str = "perf-"
+    name.push(day)
+    name.push(".jsonl")
+    join_path(dir, name)
+}
+
+test "perf log directory and PLASMA_PERF_LOG switch (#224)" {
+    let with_dir = up_env([("PLASMA_LOG_DIR", "C:/logs-here")])?
+    assert perf_log_dir(with_dir, "C:/profile/plasma".clone()) == "C:/logs-here"
+    let plain = up_env([("APPDATA", "C:/roaming")])?
+    assert perf_log_dir(plain.clone(), "C:/profile/plasma".clone()) == join_path("C:/profile/plasma".clone(), "logs".clone())
+    assert perf_log_dir(plain.clone(), "".clone()) == ""
+    assert perf_log_enabled(plain.clone())
+    assert !perf_log_enabled(up_env([("PLASMA_PERF_LOG", "0")])?)
+    assert !perf_log_enabled(up_env([("PLASMA_PERF_LOG", "off")])?)
+    assert perf_log_enabled(up_env([("PLASMA_PERF_LOG", "1")])?)
+    let off = perf_log_new(up_env([("PLASMA_PERF_LOG", "0")])?, "C:/p".clone())
+    assert !off.enabled
+}
+
+test "perf events are appended to a daily JSONL file with timings and no content (#224)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_perf")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let log = PerfLog { dir: join_path(ws, "logs".clone()), enabled: true }
+        perf_log_turn_start(log.clone(), "sess-1", 3, "openai", "gpt-test")
+        perf_log_request(log.clone(), "sess-1", 3, "gpt-test", 1250, 300, true, "".clone())
+        perf_log_tool(log.clone(), "sess-1", 3, "run_shell", "allow_once", 80, true, 42)
+        perf_log_compaction(log.clone(), "sess-1", 3, 500, 18, 6)
+        perf_log_turn_end(log.clone(), "sess-1", 3, true, 4000, 1200, 300, "end_turn", "".clone())
+        let day = perf_day_stamp(std.time.format_rfc3339(std.sys.Clock.wall()))
+        let text = fs_read_text_opt(pt_day_file(log.dir.clone(), day)) ?? ""
+        let lines = text.lines()
+        assert lines.len() == 5
+        assert lines[0].contains("\"event\":\"turn_start\"") && lines[0].contains("\"session\":\"sess-1\"") && lines[0].contains("\"model\":\"gpt-test\"")
+        assert lines[1].contains("\"event\":\"request\"") && lines[1].contains("\"duration_ms\":1250") && lines[1].contains("\"ttft_ms\":300")
+        assert lines[2].contains("\"event\":\"tool\"") && lines[2].contains("\"tool\":\"run_shell\"") && lines[2].contains("\"approval\":\"allow_once\"") && lines[2].contains("\"bytes\":42")
+        assert lines[3].contains("\"event\":\"compaction\"") && lines[3].contains("\"before\":18") && lines[3].contains("\"after\":6")
+        assert lines[4].contains("\"event\":\"turn_end\"") && lines[4].contains("\"tokens_per_s\":75") && lines[4].contains("\"stop\":\"end_turn\"")
+        for l in lines {
+            let c = std.json.Cursor.new(l.clone())
+            assert perf_field_str(c, "event").len() > 0
+        }
+        // PLASMA_PERF_LOG=0: nothing is written
+        let off = PerfLog { dir: join_path(ws, "logs-off".clone()), enabled: false }
+        perf_log_turn_start(off.clone(), "sess-1", 4, "openai", "gpt-test")
+        assert !(std.sys.Fs.exists(off.dir.clone()) ?? true)
+    }
+}
+
+test "perf prune keeps the newest daily files (#224)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_perfprune")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let dir = join_path(ws, "logs".clone())
+        let _ = try { std.sys.Fs.make_dir_all(dir.clone())? }
+        let d = dir.clone()
+        for i in 0..16 {
+            let name: str = "perf-200101"
+            if i < 10 {
+                name.push("0")
+            }
+            std.text.push_u64(mut name, i)
+            name.push(".jsonl")
+            let _ = try { std.sys.Fs.write(join_path(d, name), std.bytes.of_str("{}\n"))? }
+        }
+        let log = PerfLog { dir: dir.clone(), enabled: true }
+        perf_log_turn_start(log.clone(), "sess-1", 1, "openai", "gpt-test")
+        // 16 old files + today's file = 17, keep 14: the 3 oldest are pruned
+        assert !(std.sys.Fs.exists(join_path(dir.clone(), "perf-20010100.jsonl".clone())) ?? true)
+        assert !(std.sys.Fs.exists(join_path(dir.clone(), "perf-20010101.jsonl".clone())) ?? true)
+        assert !(std.sys.Fs.exists(join_path(dir.clone(), "perf-20010102.jsonl".clone())) ?? true)
+        assert (std.sys.Fs.exists(join_path(dir.clone(), "perf-20010103.jsonl".clone())) ?? false)
+        let day = perf_day_stamp(std.time.format_rfc3339(std.sys.Clock.wall()))
+        assert (std.sys.Fs.exists(pt_day_file(dir.clone(), day)) ?? false)
+    }
+}
+
+test "a failed turn writes a crash log with the redacted error and recent perf events (#224)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_crash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let env = up_env([("PROCESSOR_ARCHITECTURE", "AMD64")])?
+        let log = PerfLog { dir: join_path(ws, "logs".clone()), enabled: true }
+        perf_log_turn_start(log.clone(), "sess-9", 1, "openai", "gpt-test")
+        let ctx = CrashContext { session: "sess-9".clone(), endpoint: "openai".clone(), model: "gpt-test".clone(), operation: "model turn".clone() }
+        let msg = crash_log_error(env, log.clone(), ctx.clone(), "HTTP 500: boom, key sk-abc1234567890 rejected".clone())
+        assert msg.contains("HTTP 500: boom")
+        assert msg.contains("(crash log: ")
+        let crash = perf_latest_crash(log.dir.clone())
+        match crash {
+            .Some(c) => {
+                let name = c.0.clone()
+                let text = c.1.clone()
+                assert name.starts_with("crash-") && name.ends_with(".log")
+                assert text.contains("plasma crash log")
+                assert text.contains("version: ")
+                assert text.contains("os: ")
+                assert text.contains("endpoint: openai")
+                assert text.contains("model: gpt-test")
+                assert text.contains("session: sess-9")
+                assert text.contains("operation: model turn")
+                assert text.contains("boom")
+                assert text.contains("[REDACTED:SECRET]")
+                assert !text.contains("sk-abc1234567890")
+                assert text.contains("\"event\":\"turn_start\"")
+            },
+            .None => assert false,
+        }
+        // a second crash in the same second gets its own file
+        let msg2 = crash_log_error(up_env([("PROCESSOR_ARCHITECTURE", "AMD64")])?, log.clone(), ctx, "second failure".clone())
+        assert msg2.contains("(crash log: ")
+        assert msg2 != msg
+    }
+}
+
+test "runtime logs turns to the perf log and writes a crash log when a turn fails (#224)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_perfrt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Yolo)
+        let fake = fake_provider([fake_tool_turn("Let me look.", [tool_call("t1", "read_file", "{\"path\":\"a.txt\"}")]), fake_text_turn("done")])
+        let outcome = runtime_run_with(
+            mut rt,
+            "hi".clone(),
+            { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+            { _ev => () },
+            { _req => .AllowOnce },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )?
+        assert outcome.text == "Let me look.done"
+        let dir = perf_log_dir(std.sys.Env.snapshot(), rt.settings.global_dir.clone())
+        let day = perf_day_stamp(std.time.format_rfc3339(std.sys.Clock.wall()))
+        let text = fs_read_text_opt(pt_day_file(dir.clone(), day.clone())) ?? ""
+        assert text.contains("\"event\":\"turn_start\"")
+        assert text.contains("\"event\":\"request\"")
+        assert text.contains("\"tool\":\"read_file\"")
+        assert text.contains("\"approval\":\"auto\"")
+        assert text.contains("\"event\":\"turn_end\"")
+        assert text.contains("\"ok\":true")
+        assert text.contains("\"stop\":\"end_turn\"")
+        // a failing turn: the error carries the crash log path and the file has the redacted error
+        let fake2 = fake_provider([fake_error_turn(ProviderError { message: "HTTP 500: upstream exploded, key sk-abcdef1234567890".clone(), status: 500, retryable: false })])
+        let res: Result<TurnOutcome, AgentError> = try { runtime_run_with(
+            mut rt,
+            "hi again".clone(),
+            { req, on_text => try { fake_stream(mut fake2, req, on_text)? } },
+            { _ev => () },
+            { _req => .AllowOnce },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )? }
+        match move res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.message.contains("upstream exploded")
+                assert e.message.contains("(crash log: ")
+            },
+        }
+        match perf_latest_crash(dir.clone()) {
+            .Some(c) => {
+                assert c.1.contains("upstream exploded")
+                assert c.1.contains("[REDACTED:SECRET]")
+                assert !c.1.contains("sk-abcdef1234567890")
+                assert c.1.contains("\"event\":\"turn_start\"")
+            },
+            .None => assert false,
+        }
+        let text2 = fs_read_text_opt(pt_day_file(dir.clone(), day)) ?? ""
+        assert text2.contains("\"ok\":false")
+    }
+}
+
+test "perf summary reports the last turns with TTFT, tokens/s, tools and compactions (#224)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_perfsum")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let dir = join_path(ws, "logs".clone())
+        let log = PerfLog { dir: dir.clone(), enabled: true }
+        perf_log_turn_start(log.clone(), "sess-1", 1, "openai", "gpt-test")
+        perf_log_request(log.clone(), "sess-1", 1, "gpt-test", 1000, 400, true, "".clone())
+        perf_log_turn_end(log.clone(), "sess-1", 1, true, 2000, 500, 100, "end_turn", "".clone())
+        perf_log_turn_start(log.clone(), "sess-1", 2, "openai", "gpt-test")
+        perf_log_request(log.clone(), "sess-1", 2, "gpt-test", 1500, 350, true, "".clone())
+        perf_log_tool(log.clone(), "sess-1", 2, "read_file", "auto", 12, true, 2048)
+        perf_log_tool(log.clone(), "sess-1", 2, "run_shell", "allow_once", 80, true, 10)
+        perf_log_compaction(log.clone(), "sess-1", 2, 500, 18, 6)
+        perf_log_turn_end(log.clone(), "sess-1", 2, true, 4000, 1200, 300, "end_turn", "".clone())
+        let lines = perf_summary_lines(dir.clone(), 1)
+        assert lines[0].contains("perf log: ")
+        assert lines[1].contains("showing 1 of 2 turn(s)")
+        let all: str = std.text.join(lines.clone(), "\n".clone())
+        assert all.contains("turn 2")
+        assert all.contains("tok/s")
+        assert all.contains("300")
+        assert all.contains("  request 1  ")
+        assert all.contains("ttft 350ms")
+        assert all.contains("  tool read_file  ")
+        assert all.contains("  tool run_shell  ")
+        assert all.contains("allow_once")
+        assert all.contains("compaction 500ms  (18 -> 6 messages)")
+        assert !all.contains("turn 1 ")
+        // a fresh directory (or a missing one) explains itself
+        let none = perf_summary_lines(join_path(ws, "nologs".clone()), 10)
+        assert none.len() == 1 && none[0].contains("no log directory yet")
+        assert perf_summary_lines("".clone(), 10)[0].contains("no log directory")
+    }
+}
+
+test "feedback attaches the latest crash log and sends it with no message (#224)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_fbcrash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let logs = join_path(ws, "logs".clone())
+        let _ = try { std.sys.Fs.make_dir_all(logs.clone())? }
+        let _ = try { std.sys.Fs.write(join_path(logs.clone(), "crash-20270101-101010.log".clone()), std.bytes.of_str("plasma crash log\noperation: model turn\nerror:\nupstream exploded\n"))? }
+        let env = up_env([("PLASMA_LOG_DIR", logs.clone())])?
+        let req = FeedbackRequest {
+            project_dir: join_path(ws.clone(), ".plasma".clone()),
+            workspace: ws.clone(),
+            model: "gpt-test".clone(),
+            message: "".clone(),
+        }
+        let out = feedback_submit(req, env)
+        match out {
+            .NeedsUser { url: _, saved_path } => {
+                let saved = fs_read_text_opt(saved_path.clone()) ?? ""
+                assert saved.contains("Feedback: crash log")
+                assert saved.contains("## Crash log")
+                assert saved.contains("upstream exploded")
+            },
+            _ => assert false,
+        }
+        // with the crash log attached a plain message keeps its own title
+        let info = feedback_build("the TUI is fast".clone(), "C:/ws".clone(), up_env([])?, "gpt-test".clone(), "plasma crash log\nerror:\nboom\n".clone())
+        assert info.title == "Feedback: the TUI is fast"
+        assert info.body.contains("## Crash log")
+        assert info.body.contains("boom")
+        let plain = feedback_build("no crash".clone(), "C:/ws".clone(), up_env([])?, "gpt-test".clone(), "".clone())
+        assert !plain.body.contains("## Crash log")
+    }
+}

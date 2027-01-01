@@ -140,13 +140,17 @@ In the TUI: `/model`, `/mode`, `/think` and `/max-turns` edit and persist these 
 | `PLASMA_UPDATE_REPO`, `PLASMA_GITHUB_API` | Override the release source (repo, API base) |
 | `GITHUB_TOKEN`, `PLASMA_GITHUB_TOKEN`, `PLASMA_GITHUB_REPO` | Token and repo used to create error-report and feedback issues |
 | `PLASMA_REPORT_ERRORS` | `0` turns automatic error reports off |
+| `PLASMA_PERF_LOG` | `0` turns the local performance log off (`perf-<day>.jsonl`) |
+| `PLASMA_LOG_DIR` | directory of the local logs (default `<global dir>/logs`; crash logs and the perf log) |
 | `PLASMA_PRICE_INPUT`, `PLASMA_PRICE_OUTPUT` | `/cost` prices in USD per 1M tokens for models without a built-in price |
 
 ## Instructions, memory and skills
 
 - **Instructions** — the nearest `PLASMA.md` and `AGENTS.md` found from the workspace upwards are
   added to the system prompt as project and workspace instructions, together with the git branch
-  and status.
+  and status. The base prompt also tells the model to keep scratch experiments in the OS temp
+  directory (its path is added to the prompt) and to write final artifacts only where the user
+  says — asking first when unsure (#228).
 - **Memory** — durable rules the agent should retain: project memory in
   `<workspace>/.plasma/memory.md`, global memory in `<global dir>/memory.md`. The `memory` tool
   (`list`, `add`, `remove`) writes them when the user asks the agent to remember a rule; the
@@ -259,7 +263,8 @@ run.
 | `--resume <ID>` | resume a session by id or `latest` |
 | `--max-turns <N>`, `--thinking <LEVEL>` | turn budget and thinking level |
 | `--check`, `--force`, `--user`, `--skill <NAME>` | with `update`: report only; with `skills install`: overwrite an existing skill / install into `~/.claude/skills` / install only the skill named `NAME` |
+| `--last <N>` | with `perf`: how many recent turns to summarise (default 10) |
 
 Subcommands: `plasma endpoints`, `plasma update [--check]`, `plasma skills list`,
 `plasma skills install <dir | owner/repo[@ref][:subdir] | github.com URL | blood> [--skill <name>] [--force] [--user]` (`add` is accepted for `install`),
-`plasma mcp list`.
+`plasma mcp list`, `plasma perf [--last N]` (the local performance log — see [Performance log and crash log](logs.md)).

@@ -26,6 +26,7 @@ Runs on Windows 11, macOS (15+, Apple Silicon or Intel) and Linux (x64, arm64).
 | [Layout](docs/layout.md) | Repository layout: where the CLI, engine, providers, tools, assets and build files live |
 | [Updating and releases](docs/updating-and-releases.md) | `plasma update`, `/update` and `/restart`, automatic update delivery, the release gate, grouping PRs and builds into a release, release numbers |
 | [Error reports](docs/error-reports.md) | Automatic GitHub issue reports when Plasma fails (PC info, redaction, tokens) and `/feedback` |
+| [Performance log and crash log](docs/logs.md) | Local `perf-<day>.jsonl` timings (TTFT, tokens/s, tools), `crash-<ts>.log` on a failed turn, `plasma perf` / `/perf`, and `/feedback` attaching the latest crash log |
 | [Closing issues when a release completes](docs/closing-issues.md) | How publishing a release closes its milestone issues and closing PR references |
 
 ## What's new

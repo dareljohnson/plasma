@@ -100,6 +100,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/resume".clone(), args: "[id|latest]".clone(), desc: "resume a saved session by id or latest (opens the sessions list without an argument)".clone() },
         TuiCommand { name: "/cd".clone(), args: "[path]".clone(), desc: "change the workspace directory (a dialog of similar directories opens without a path or when it is not found)".clone() },
         TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
+        TuiCommand { name: "/perf".clone(), args: "[N]".clone(), desc: "performance log: the last N turns with TTFT, tokens/s, tools and compactions".clone() },
         TuiCommand { name: "/update".clone(), args: "".clone(), desc: "check for a newer release and update Plasma now (restart to use it)".clone() },
         TuiCommand { name: "/restart".clone(), args: "".clone(), desc: "restart Plasma — relaunch the app and resume this session (e.g. after /update)".clone() },
         TuiCommand { name: "/feedback".clone(), args: "<message>".clone(), desc: "send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a link)".clone() },
@@ -266,6 +267,9 @@ pub struct TuiState {
     pub queue: Vec<str>
     /// True after the first Ctrl+C with no selection: the next Ctrl+C quits (#196).
     pub quit_armed: bool
+    /// Esc pressed while a turn runs (#223): the stream's activity tick returns false and the
+    /// request is cancelled; cleared when the turn starts and when it ends.
+    pub cancel_requested: bool
     /// Keyboard copy selection (#196): Up/Down pick transcript lines, Enter copies, Esc cancels.
     pub sel_mode: bool
 }
@@ -383,6 +387,7 @@ pub fn tui_state_new() -> TuiState {
         restart: false,
         queue: [],
         quit_armed: false,
+        cancel_requested: false,
         sel_mode: false,
     }
 }
@@ -1697,12 +1702,15 @@ pub fn tui_activity_line(s: TuiState) -> str {
 }
 
 /// Quiet-slice tick during a streaming model call: advance the activity spinner and repaint.
-priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) needs { std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+/// Tick called by the model stream while it waits for data. Polls the keyboard (typing queues,
+/// #195), advances the activity line and repaints. Returns false when Esc asked to cancel the
+/// turn (#223) — the stream then fails with "request cancelled" and the turn ends as cancelled.
+priv fn tui_activity_tick(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) -> bool needs { std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     std.sync.Shared.with_mutex(ui, { mut u => {
-        // Read what the user types while the turn runs (#195): it edits the prompt and queues.
         let _ = tui_busy_input(mut u)
         tui_activity_advance(mut u.state, std.sys.Clock.now() / 1_000_000)
         tui_paint(mut u)
+        !u.state.cancel_requested
     } })
 }
 /// Inner text width of the prompt box at terminal width `cols` (#176): the root padding (1 col
@@ -2709,6 +2717,19 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         return .Idle
     }
     if code == terminal.KEY_ESCAPE {
+        if s.busy {
+            // Esc interrupts the running turn (#223): the next activity tick cancels the request
+            // and the turn ends with "cancelled", ready for the next prompt. With the command
+            // list open the first Esc only dismisses it.
+            if s.suggest.len() > 0 {
+                s.suggest = []
+                s.suggest_index = 0
+            } else {
+                s.cancel_requested = true
+                s.status = "cancelling...".clone()
+            }
+            return .Idle
+        }
         if s.suggest.len() > 0 {
             // Dismiss the command list only; the typed text stays (editing reopens the list).
             s.suggest = []
@@ -3340,6 +3361,7 @@ priv fn tui_turn_with(
           terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     std.sync.Shared.with_mutex(ui, { mut u => {
         u.state.busy = true
+        u.state.cancel_requested = false
         u.state.streaming = false
         u.state.status = "thinking...".clone()
         tui_activity_start(mut u.state, "Thinking".clone(), std.sys.Clock.now() / 1_000_000)
@@ -3380,6 +3402,7 @@ priv fn tui_turn_with(
     }
     std.sync.Shared.with_mutex(ui, { mut u => {
         u.state.busy = false
+        u.state.cancel_requested = false
         u.state.streaming = false
         u.state.status = status_text.clone()
         if err_line.len() > 0 {
@@ -4552,22 +4575,37 @@ priv fn tui_open_url(url: str) -> bool needs { std.sys.Process } {
 priv fn tui_send_feedback(mut s: TuiState, mut rt: Runtime, message: str)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let env = std.sys.Env.snapshot()
+    let crash_name: str = match perf_latest_crash(perf_log_dir(env.clone(), rt.settings.global_dir.clone())) {
+        .Some(c) => c.0.clone(),
+        .None => "".clone(),
+    }
     let req = FeedbackRequest {
         project_dir: rt.settings.project_dir.clone(),
         workspace: rt.workspace.clone(),
         model: rt.model.clone(),
         message: message.clone(),
+        global_dir: rt.settings.global_dir.clone(),
     }
     let outcome = feedback_submit(req, env)
     match outcome {
         .Created { url } => {
             let l: str = "feedback sent: "
             l.push(url.clone())
+            if crash_name.len() > 0 {
+                l.push("  (with crash log ")
+                l.push(crash_name.clone())
+                l.push(")")
+            }
             s.lines.push(l)
         },
         .NeedsUser { url, saved_path } => {
             let l: str = "feedback saved to "
             l.push(saved_path.clone())
+            if crash_name.len() > 0 {
+                l.push(" (with crash log ")
+                l.push(crash_name.clone())
+                l.push(")")
+            }
             l.push(" (nothing was sent); file it at ")
             l.push(url.clone())
             s.lines.push(l)
@@ -4838,6 +4876,16 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         tui_info_open(mut s, "Cost".clone(), lines)
         return
     }
+    if cmd == "/perf" {
+        // Local performance log (#224): the last turns with durations, TTFT, tokens/s, tools and
+        // compactions, in a scrollable dialog.
+        let want_last: u64 = if parts.len() >= 2 { std.num.parse_u64(parts[1].trim().clone()) ?? 10 } else { 10 }
+        let env = std.sys.Env.snapshot()
+        let dir = perf_log_dir(env.clone(), rt.settings.global_dir.clone())
+        let lines: Vec<str> = perf_summary_lines(dir, want_last)
+        tui_info_open(mut s, "Performance".clone(), lines)
+        return
+    }
     if cmd == "/update" {
         // Self-update now (#177): the same check/download/verify/replace as `plasma update`,
         // its messages echoed in the transcript.
@@ -4854,11 +4902,14 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     }
     if cmd == "/feedback" {
         // Send feedback to the developer (#175): a GitHub issue on the repo — created with a
-        // token, else saved with a prefilled issues/new link shown in the transcript.
+        // token, else saved with a prefilled issues/new link shown in the transcript. The latest
+        // crash log is attached when there is one (#224); with no message it sends the crash log.
         let trimmed = line.trim()
         let message: str = if trimmed.len() > 9 { trimmed[9..trimmed.len()].clone().trim().clone() } else { "".clone() }
-        if message.len() == 0 {
-            s.lines.push("usage: /feedback <message> — sends your message to the Plasma developer as a GitHub issue".clone())
+        let env = std.sys.Env.snapshot()
+        let has_crash: bool = perf_latest_crash(perf_log_dir(env.clone(), rt.settings.global_dir.clone())) is .Some(_)
+        if message.len() == 0 && !has_crash {
+            s.lines.push("usage: /feedback <message> — sends your message to the Plasma developer as a GitHub issue (the latest crash log is attached when one exists)".clone())
             return
         }
         tui_send_feedback(mut s, mut rt, message.clone())
@@ -5238,7 +5289,44 @@ priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, st
 }
 
 /// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
+/// Single-instance entry point of the interactive TUI (#221): one interactive Plasma per user.
+/// The TUI holds an exclusive, non-blocking advisory lock on `<global dir>/plasma.lock` for as
+/// long as it runs, so a second launch (e.g. double-clicking the Start icon while the first
+/// window is still opening) exits at once instead of opening a second Plasma terminal. The OS
+/// drops the lock when the process ends, so a crash never leaves a stale lock behind.
 pub fn tui_run(mut rt: Runtime) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
+             terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let lock_dir = rt.settings.global_dir.clone()
+    if lock_dir.len() == 0 {
+        return tui_run_locked(mut rt)
+    }
+    let ready: bool = match try { std.sys.Fs.make_dir_all(lock_dir.clone())? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !ready {
+        return tui_run_locked(mut rt)
+    }
+    let lock_path = join_path(lock_dir, "plasma.lock".clone())
+    let res: Result<u8, std.sys.IoError> = try {
+        std.sys.Fs.with_lock(lock_path.clone(), .ExclusiveNonBlocking, { => tui_run_locked(mut rt) })?
+    }
+    match move res {
+        .Ok(code) => code,
+        .Err(e) => {
+            if e.kind is .WouldBlock {
+                std.sys.Stdio.eprintln("plasma: another Plasma window is already open — close it first (or use `plasma -p` for a one-shot run)")
+                0
+            } else {
+                std.sys.Stdio.eprintln("plasma: could not open the single-instance lock $lock_path: $e")
+                1
+            }
+        },
+    }
+}
+
+priv fn tui_run_locked(mut rt: Runtime) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let config = tui.RunConfig { title: "Plasma" }

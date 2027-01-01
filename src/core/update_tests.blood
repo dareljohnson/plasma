@@ -414,3 +414,48 @@ test "update download retries a dropped connection and reports the underlying ca
         }
     }
 }
+
+test "update_icon_path points at the stable Root icon for the bin shim (#222)" {
+    if std.os.windows() {
+        let win = update_icon_path("C:\\Users\\u\\AppData\\Local\\Programs\\Plasma\\bin\\plasma.exe".clone())
+        assert win == "C:\\Users\\u\\AppData\\Local\\Programs\\Plasma\\plasma.ico"
+    } else {
+        let unix = update_icon_path("/home/u/.local/bin/plasma".clone())
+        assert unix == "/home/u/.local/plasma.ico"
+        let flat = update_icon_path("/opt/plasma/plasma".clone())
+        assert flat == "/opt/plasma/plasma.ico"
+    }
+}
+
+test "update refreshes the stable icon and the old per-version copies (#222)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_icon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let root = join_path(join_path(ws, "programs".clone()), "plasma".clone())
+        let bin = join_path(root.clone(), "bin".clone())
+        let old_dir = join_path(root.clone(), "0.2.15".clone())
+        let dev_root = join_path(ws, "dev".clone())
+        let dev_bin = join_path(dev_root.clone(), "bin".clone())
+        for d in [bin.clone(), old_dir.clone(), dev_bin.clone()] {
+            let _ = try { std.sys.Fs.make_dir_all(d.clone())? }
+        }
+        let current = join_path(bin.clone(), "plasma.exe".clone())
+        let dev_current = join_path(dev_bin.clone(), "plasma.exe".clone())
+        let _ = try { std.sys.Fs.write(current.clone(), std.bytes.of_str("exe"))? }
+        let _ = try { std.sys.Fs.write(dev_current.clone(), std.bytes.of_str("exe"))? }
+        // an installer before #222 pinned the shortcut to <Root>\<ver>\plasma.ico with the old logo
+        let legacy = join_path(old_dir.clone(), "plasma.ico".clone())
+        let _ = try { std.sys.Fs.write(legacy.clone(), std.bytes.of_str("old"))? }
+        let dev_icon = join_path(dev_root.clone(), "plasma.ico".clone())
+        let _ = try { std.sys.Fs.write(dev_icon.clone(), std.bytes.of_str("old"))? }
+        let src = join_path(ws, "plasma.ico".clone())
+        let _ = try { std.sys.Fs.write(src.clone(), std.bytes.of_str("new-icon"))? }
+        update_refresh_icon(src.clone(), current.clone())
+        assert (fs_read_text_opt(join_path(root.clone(), "plasma.ico".clone())) ?? "") == "new-icon"
+        assert (fs_read_text_opt(legacy.clone()) ?? "") == "new-icon"
+        // a dev build (not an installer location) is left alone
+        update_refresh_icon(src.clone(), dev_current.clone())
+        assert (fs_read_text_opt(dev_icon.clone()) ?? "") == "old"
+    }
+}

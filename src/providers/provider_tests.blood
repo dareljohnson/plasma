@@ -905,7 +905,7 @@ test "activity stream: quiet slices call on_tick and the turn still completes" {
         let ticks: u64 = 0
         let (res, recorded): (Result<TurnResult, ProviderError>, Vec<str>) = scope {
             let srv = fork { test_serve(listener, replies) }
-            let r = try { provider_stream_activity(settings, test_request("gpt-test"), { t => seen.push(t) }, { => ticks += 1 }, { _t => () })? }
+            let r = try { provider_stream_activity(settings, test_request("gpt-test"), { t => seen.push(t) }, { => { ticks += 1; true } }, { _t => () })? }
             let rec = std.tasks.Task.join_ok(move srv)
             (r, rec)
         }
@@ -944,7 +944,7 @@ test "activity stream keeps the Responses fallback for the reasoning_effort conf
         let seen: str = ""
         let (res, recorded): (Result<TurnResult, ProviderError>, Vec<str>) = scope {
             let srv = fork { test_serve(listener, replies) }
-            let r = try { provider_stream_activity(settings, req, { t => seen.push(t) }, { => () }, { _t => () })? }
+            let r = try { provider_stream_activity(settings, req, { t => seen.push(t) }, { => true }, { _t => () })? }
             let rec = std.tasks.Task.join_ok(move srv)
             (r, rec)
         }
@@ -1105,5 +1105,36 @@ test "provider error events never produce an empty message (#218)" {
     match r4 {
         .Ok(.Some(e)) => assert e.message == "provider error: server_error",
         _ => assert false,
+    }
+}
+
+test "activity stream: on_tick returning false cancels the request (#223)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let replies: Vec<TestReply> = [
+            TestReply { delay_ms: 500, parts: [
+                sse_data("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}"),
+                sse_data("[DONE]"),
+            ] },
+        ]
+        let settings = test_settings("http://127.0.0.1:$port/v1", .OpenAi, .Some("sk-test"), "gpt-test")
+        let seen: str = ""
+        let (res, recorded): (Result<TurnResult, ProviderError>, Vec<str>) = scope {
+            let srv = fork { test_serve(listener, replies) }
+            let r = try { provider_stream_activity(settings, test_request("gpt-test"), { t => seen.push(t) }, { => false }, { _t => () })? }
+            let rec = std.tasks.Task.join_ok(move srv)
+            (r, rec)
+        }
+        match move res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.message.contains("cancelled")
+                assert !e.retryable
+            },
+        }
+        assert seen == ""
+        let _ = recorded
     }
 }

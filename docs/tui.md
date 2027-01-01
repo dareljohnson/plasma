@@ -6,6 +6,12 @@ startup banner (the Plasma wordmark with “written in Blood”, the alpha notic
 points at `/config`, where endpoint, API endpoint URL, model, API key, agent mode and thinking
 level can all be set from inside the app.
 
+One interactive Plasma runs per user: the TUI holds an exclusive lock on `<global dir>/plasma.lock`
+for as long as it is open, so a second launch (for example double-clicking the Start icon while the
+first window is still opening) prints `plasma: another Plasma window is already open` and exits
+instead of opening a second terminal (#221). The lock is released when the window closes or the
+process ends; `plasma -p` and the other subcommands are not limited.
+
 ## Keys
 
 | Key | Action |
@@ -14,7 +20,7 @@ level can all be set from inside the app.
 | `Tab` | complete the slash command in the prompt |
 | `Up` / `Down` | move through the slash-command list while it is shown, otherwise through the prompt history |
 | `Left` / `Right` | move the cursor in the prompt |
-| `Esc` | dismiss the command list; otherwise clear the prompt and any transcript selection |
+| `Esc` | while a turn is running: interrupt it (the turn ends as `cancelled`, the prompt stays editable — with the command list open the first `Esc` only dismisses the list); otherwise dismiss the command list, or clear the prompt and any transcript selection |
 | `Shift+Tab` | cycle the agent mode: manual → auto-edits → auto → plan |
 | `PageUp` / `PageDown` | scroll the transcript one window up / down |
 | mouse wheel | scroll the transcript; the view follows the tail again at the bottom |
@@ -53,9 +59,10 @@ complete, Enter to run the highlighted command).
 | `/resume` | `[id\|latest]` | resume a saved session by id or latest (opens the sessions list without an argument) |
 | `/cd` | `[path]` | change the workspace directory (a dialog of similar directories opens without a path or when it is not found) |
 | `/cost` | | token usage and estimated cost so far (dialog) |
+| `/perf` | `[N]` | performance log: the last N turns (default 10) with TTFT, tokens/s, tools and compactions (dialog) — see [Performance log and crash log](logs.md) |
 | `/update` | | check for a newer release and update Plasma now (then `/restart` to use it) |
 | `/restart` | | restart Plasma — close the TUI, relaunch the app with the same arguments and resume this session |
-| `/feedback` | `<message>` | send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a prefilled issue page opened in the browser) |
+| `/feedback` | `<message>` | send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a prefilled issue page opened in the browser); the latest crash log is attached when one exists, and with no message the crash log is sent alone |
 | `/quit`, `/exit` | | leave Plasma |
 
 ## Dialogs
@@ -152,7 +159,10 @@ You can keep typing while a turn streams or runs tools: the prompt edits as usua
 queues the message instead of starting a second turn. Queued messages are echoed as `queued> …`,
 counted on the activity line (`· 1 queued`), and submitted in order as soon as the turn ends.
 Bracketed paste, mouse-wheel scrolling and selection copy keep working during a turn too. The
-approval and ask dialogs still take their own keys (`y` / `a` / `n` / option number).
+approval and ask dialogs still take their own keys (`y` / `a` / `n` / option number). `Esc`
+interrupts the turn: the stream stops at the next tick (within ~0.1 s while waiting or streaming),
+the activity line ends with `cancelled`, the status bar shows `cancelled` and the prompt is ready
+for the next message — the text you were typing stays in the prompt.
 
 ## Agent modes
 

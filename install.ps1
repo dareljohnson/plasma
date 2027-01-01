@@ -8,7 +8,8 @@
     SHA-256 fail-closed, installs under <Root>\<ver> with a <Root>\bin\plasma.exe shim, sets
     the User environment idempotently: PLASMA_HOME=<Root> and <Root>\bin prepended to PATH (no
     duplicates), then broadcasts WM_SETTINGCHANGE, and creates a per-user Start Menu shortcut
-    "Plasma" (target: the shim, icon: <Root>\<ver>\plasma.ico when the archive ships it).
+    "Plasma" (target: the shim, icon: <Root>\plasma.ico - the stable copy that `plasma update`
+    refreshes on every release, #222; the archive ships plasma.ico at its root).
     Re-running is safe (the shortcut is replaced, never duplicated).
 
 .EXAMPLE
@@ -158,10 +159,16 @@ try {
         New-Item -ItemType Directory -Force -Path $legalDst | Out-Null
         Copy-Item -Path (Join-Path $legalSrc.FullName "*") -Destination $legalDst -Force
     }
-    # The Plasma icon used by the Start Menu shortcut (the archive ships it at its root; fall back to the binary).
+    # The Plasma icon used by the Start Menu shortcut (the archive ships it at its root; fall back
+    # to the binary). A stable copy at <Root>\plasma.ico is what the shortcut points at: `plasma
+    # update` refreshes it on every release, so the icon follows the current branding (#222).
     $iconPath = Join-Path $verDir "plasma.ico"
+    $rootIcon = Join-Path $Root "plasma.ico"
     $iconSrc = Get-ChildItem -Path $stage -Recurse -Filter "plasma.ico" -File | Select-Object -First 1
-    if ($iconSrc) { Copy-Item -LiteralPath $iconSrc.FullName -Destination $iconPath -Force }
+    if ($iconSrc) {
+        Copy-Item -LiteralPath $iconSrc.FullName -Destination $iconPath -Force
+        Copy-Item -LiteralPath $iconSrc.FullName -Destination $rootIcon -Force
+    }
     & $shim --version | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "the installed binary did not start ($shim --version exit $LASTEXITCODE)" }
 
@@ -204,7 +211,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         try {
             $smDir = if ($StartMenuDir) { $StartMenuDir } else { [Environment]::GetFolderPath("Programs") }
             if (-not $smDir) { $smDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs" }
-            $iconForLnk = if (Test-Path -LiteralPath $iconPath) { $iconPath } else { $shim }
+            $iconForLnk = if (Test-Path -LiteralPath $rootIcon) { $rootIcon } elseif (Test-Path -LiteralPath $iconPath) { $iconPath } else { $shim }
             New-Item -ItemType Directory -Force -Path $smDir | Out-Null
             $lnkPath = New-PlasmaShortcut -Dir $smDir -Target $shim -Icon $iconForLnk -WorkingDir $env:USERPROFILE
             Write-Host "Start Menu shortcut: $lnkPath"
