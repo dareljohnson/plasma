@@ -91,7 +91,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/think".clone(), args: "[off|low|medium|high|max]".clone(), desc: "reasoning effort for models that support thinking".clone() },
         TuiCommand { name: "/max-turns".clone(), args: "[N]".clone(), desc: "model turns allowed per prompt (default 200)".clone() },
         TuiCommand { name: "/model".clone(), args: "[name]".clone(), desc: "pick a model from the list or set one by name".clone() },
-        TuiCommand { name: "/key".clone(), args: "[value|clear]".clone(), desc: "set the API key for this session only; /key clear removes the key saved in the profile".clone() },
+        TuiCommand { name: "/key".clone(), args: "[--save] [value|clear]".clone(), desc: "set the API key for this session; --save stores it in the profile; /key clear removes the saved key".clone() },
         TuiCommand { name: "/paste-image".clone(), args: "".clone(), desc: "attach an image from the clipboard to the next prompt".clone() },
         TuiCommand { name: "/copy-image".clone(), args: "[n]".clone(), desc: "copy an attached image back to the clipboard".clone() },
         TuiCommand { name: "/copy".clone(), args: "".clone(), desc: "copy the transcript to the clipboard".clone() },
@@ -2145,7 +2145,7 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
             for line in tui_key_lines(s) {
                 v.text_untrusted(line, tui_panel_line_options(line, th))
             }
-            v.text("The key is kept in memory for this session only and never written to disk.".clone(), .{ foreground: th.quiet.foreground })
+            v.text("Enter — use for this session only  ·  Ctrl+S — save to the profile for this endpoint  ·  Esc — cancel".clone(), .{ foreground: th.quiet.foreground })
         }
     } else if s.modal == 5 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
@@ -2643,6 +2643,10 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         s.quit_armed = false
         if code == 'v' || code == 'V' || code == 22 {
             return .PasteClipboard
+        }
+        if code == 's' || code == 'S' || code == 19 {
+            // Ctrl+S saves the key typed in the API key dialog or the models view key row (#239).
+            return tui_key_save_step(mut s)
         }
         return .Idle
     }
@@ -4708,6 +4712,53 @@ pub fn tui_set_session_key(mut s: TuiState, mut rt: Runtime, value: str) {
     s.key_set = true
 }
 
+/// Apply an API key typed in the TUI (#170, #180, #239): always for this session; with `save`
+/// it is also stored in the global profile `[api_keys]` for the current endpoint, so the next
+/// start uses it without an environment variable.
+pub fn tui_apply_key(mut s: TuiState, mut rt: Runtime, value: str, save: bool) needs { std.sys.Fs } {
+    tui_set_session_key(mut s, mut rt, value.clone())
+    if save {
+        let ok = config_global_set_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone(), value.clone())
+        s.key_saved = ok
+        if ok {
+            let l: str = "API key saved for endpoint "
+            l.push(rt.settings.endpoint_name.clone())
+            l.push(" in the profile (")
+            l.push(join_path(rt.settings.global_dir.clone(), "config.toml".clone()))
+            l.push(")")
+            s.lines.push(l)
+        } else {
+            s.lines.push("API key set for this session only: the profile could not be written".clone())
+        }
+    } else {
+        s.lines.push("API key set for this session only (kept in memory, never written to disk); Ctrl+S in the key dialog, /key --save <value> or /config saves it in the profile.".clone())
+    }
+}
+
+/// Ctrl+S in the API key dialog (modal 6) or the models view's API key row: take the typed key
+/// and save it to the global profile for this endpoint (#239); `.Idle` elsewhere.
+priv fn tui_key_save_step(mut s: TuiState) -> TuiStep {
+    if s.modal == 6 {
+        let value = s.key_buf.trim().clone()
+        if value.len() == 0 {
+            return .Idle
+        }
+        s.key_buf = "".clone()
+        s.modal = 0
+        return .SetKey { value, save: true }
+    }
+    if s.modal == 4 && s.models_edit == 2 {
+        let value = s.models_buf.trim().clone()
+        if value.len() == 0 {
+            return .Idle
+        }
+        s.models_edit = 0
+        s.models_buf = "".clone()
+        return .SetKey { value, save: true }
+    }
+    .Idle
+}
+
 /// Switch the runtime to endpoint `name`, persist it and report the result in the transcript.
 priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
     needs { std.sys.Fs, std.sys.Env, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
@@ -4757,7 +4808,7 @@ priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
             if ns.key_env.len() > 0 && rt.settings.api_key.is_none() {
                 let km: str = "no API key in the environment: set "
                 km.push(ns.key_env.clone())
-                km.push(" or use /key <value> for this session")
+                km.push(" or use /key <value> for this session, or /key --save <value> (or /config) to save it in the profile")
                 s.lines.push(km)
             }
         },
@@ -4901,7 +4952,7 @@ priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) {
     if rt.settings.key_env.len() > 0 && rt.settings.api_key.is_none() {
         let hint: str = "No API key in the environment: set "
         hint.push(rt.settings.key_env.clone())
-        hint.push(" or use /key <value> for this session only.")
+        hint.push(" or use /key <value> for this session only; /key --save <value> or /config saves it in the profile.")
         s.lines.push(hint)
     }
 }
@@ -4932,6 +4983,10 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         return
     }
     if cmd == "/key" {
+        // /key                       — API key dialog (Enter: session, Ctrl+S: save to the profile)
+        // /key [--save] <value>      — set the key for the session; --save stores it in the global
+        //                              profile [api_keys] for the current endpoint (#239)
+        // /key clear                 — remove the saved profile key and the session key
         if parts.len() >= 2 && parts[1].trim() == "clear" {
             // Remove the saved profile key for the current endpoint and the session key (#180).
             let had = config_global_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone()).is_some()
@@ -4953,16 +5008,37 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
             }
             return
         }
-        if parts.len() >= 2 {
-            tui_set_session_key(mut s, mut rt, parts[1].clone())
-            let msg: str = "API key set for this session only (kept in memory, never written to disk); enter it in /config to save it in the profile."
-            s.lines.push(msg)
-        } else {
-            // No argument: open the API key dialog.
-            s.modal = 6
-            s.key_buf = "".clone()
-            s.key_env = rt.settings.key_env.clone()
+        let key_value: str = ""
+        let want_save: bool = false
+        let k: u64 = 1
+        while k < parts.len() {
+            let w = parts[k].trim().clone()
+            if w.len() == 0 {
+                k += 1
+                continue
+            }
+            if w == "--save" || w == "-s" {
+                want_save = true
+            } else if key_value.len() == 0 {
+                key_value = w
+            } else {
+                s.lines.push("usage: /key [--save] <value> | /key clear".clone())
+                return
+            }
+            k += 1
         }
+        if key_value.len() > 0 {
+            tui_apply_key(mut s, mut rt, key_value, want_save)
+            return
+        }
+        if want_save {
+            s.lines.push("usage: /key [--save] <value> | /key clear".clone())
+            return
+        }
+        // No argument: open the API key dialog.
+        s.modal = 6
+        s.key_buf = "".clone()
+        s.key_env = rt.settings.key_env.clone()
         return
     }
     if cmd == "/paste-image" {
@@ -5518,7 +5594,7 @@ pub fn tui_restart_argv(self_path: str, args: Vec<str>, workspace: str, session_
 /// Relaunch Plasma for `/restart` (#187), after the TUI host is closed and the terminal is
 /// restored: run this binary again with the `tui_restart_argv` arguments, inheriting the
 /// terminal, and wait for it. Returns the new process's exit status.
-priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let self_path: str = match update_self_path() {
         .Some(p) => p.clone(),
         .None => "".clone(),
@@ -5526,6 +5602,11 @@ priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, st
     if self_path.len() == 0 {
         std.sys.Stdio.eprintln("plasma: could not locate the running plasma binary to restart")
         return 1
+    }
+    // #238: the relaunched process starts right away — clear the double-launch debounce so the
+    // new window is admitted instead of being taken for a second click.
+    if rt.settings.global_dir.len() > 0 {
+        tui_launch_stamp_write(tui_launch_stamp_path(rt.settings.global_dir.clone()), 0)
     }
     let words = tui_restart_argv(self_path.clone(), std.os.args(), rt.workspace.clone(), rt.session_id.clone())
     let argv: Vec<std.bytes.Bytes> = []
@@ -5561,12 +5642,43 @@ pub fn tui_update_restart_now(ready_tag: str, busy: bool, modal: u8, input: str)
     ready_tag.len() > 0 && !busy && modal == 0 && input.len() == 0
 }
 
+/// A launch within this window of the previous one is the same double-click (#221, #238).
+pub fn tui_launch_debounce_ns() -> u64 {
+    2_500_000_000
+}
+
+/// True when a launch at `now_ns` follows the previous launch `last_ns` by less than the debounce
+/// window — a double-click on the Start icon rather than a deliberate second terminal (#238).
+pub fn tui_launch_too_soon(now_ns: u64, last_ns: u64) -> bool {
+    now_ns >= last_ns && now_ns - last_ns < tui_launch_debounce_ns()
+}
+
+/// Stamp file of the last interactive launch: `<global dir>/plasma.lock`.
+priv fn tui_launch_stamp_path(global_dir: str) -> str {
+    join_path(global_dir, "plasma.lock".clone())
+}
+
+/// Launch stamp in ns (0 when missing or unreadable).
+priv fn tui_launch_stamp_read(path: str) -> u64 needs { std.sys.Fs } {
+    let text = fs_read_text_opt(path.clone()) ?? ""
+    std.num.parse_u64(text.trim().clone()) ?? 0
+}
+
+priv fn tui_launch_stamp_write(path: str, ns: u64) needs { std.sys.Fs } {
+    let s: str = ""
+    std.text.push_u64(mut s, ns)
+    match try { std.sys.Fs.write(path.clone(), std.bytes.of_str(s))? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
 /// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
-/// Single-instance entry point of the interactive TUI (#221): one interactive Plasma per user.
-/// The TUI holds an exclusive, non-blocking advisory lock on `<global dir>/plasma.lock` for as
-/// long as it runs, so a second launch (e.g. double-clicking the Start icon while the first
-/// window is still opening) exits at once instead of opening a second Plasma terminal. The OS
-/// drops the lock when the process ends, so a crash never leaves a stale lock behind.
+/// Double launches count once (#221, #238): the launch time is kept in `<global dir>/plasma.lock`
+/// and a second start within `tui_launch_debounce_ns()` of the last one (a double-click on the
+/// Start icon) exits at once. After that window any number of Plasma terminals can run side by
+/// side, like other coding-agent CLIs — and `/restart` is admitted because it clears the stamp.
+/// The stamp file is only locked for the moment it is read and written.
 pub fn tui_run(mut rt: Runtime) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
@@ -5581,20 +5693,30 @@ pub fn tui_run(mut rt: Runtime) -> u8
     if !ready {
         return tui_run_locked(mut rt)
     }
-    let lock_path = join_path(lock_dir, "plasma.lock".clone())
-    let res: Result<u8, std.sys.IoError> = try {
-        std.sys.Fs.with_lock(lock_path.clone(), .ExclusiveNonBlocking, { => tui_run_locked(mut rt) })?
-    }
-    match move res {
-        .Ok(code) => code,
-        .Err(e) => {
-            if e.kind is .WouldBlock {
-                std.sys.Stdio.eprintln("plasma: another Plasma window is already open — close it first (or use `plasma -p` for a one-shot run)")
-                0
+    let stamp_path = tui_launch_stamp_path(lock_dir)
+    let gate: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.with_lock(stamp_path.clone(), .Exclusive, { =>
+            let now_ns = std.sys.Clock.now()
+            let last = tui_launch_stamp_read(stamp_path.clone())
+            if tui_launch_too_soon(now_ns, last) {
+                false
             } else {
-                std.sys.Stdio.eprintln("plasma: could not open the single-instance lock $lock_path: $e")
-                1
+                tui_launch_stamp_write(stamp_path.clone(), now_ns)
+                true
             }
+        })?
+    }
+    match move gate {
+        .Ok(admitted) => {
+            if !admitted {
+                std.sys.Stdio.eprintln("plasma: a Plasma window was just opened — wait a moment and run plasma again to open another terminal")
+                return 0
+            }
+            tui_run_locked(mut rt)
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("plasma: could not open the launch lock $stamp_path: $e")
+            1
         },
     }
 }
@@ -5680,27 +5802,10 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
                 } })
             },
             .Some(.SetKey { value, save }) => {
-                // /config API key row, the key dialog and the models view all land here (#170,
-                // #180): the config row saves the key to the global profile, the others keep it
-                // for this session only.
+                // /config API key row (save), the key dialog (Enter: session, Ctrl+S: save) and
+                // the models view all land here (#170, #180, #239).
                 std.sync.Shared.with_mutex(ui, { mut u => {
-                    tui_set_session_key(mut u.state, mut rt, value.clone())
-                    if save {
-                        let ok = config_global_set_api_key(rt.settings.global_dir.clone(), rt.settings.endpoint_name.clone(), value.clone())
-                        u.state.key_saved = ok
-                        if ok {
-                            let l: str = "API key saved for endpoint "
-                            l.push(rt.settings.endpoint_name.clone())
-                            l.push(" in the profile (")
-                            l.push(join_path(rt.settings.global_dir.clone(), "config.toml".clone()))
-                            l.push(")")
-                            u.state.lines.push(l)
-                        } else {
-                            u.state.lines.push("API key set for this session only: the profile could not be written".clone())
-                        }
-                    } else {
-                        u.state.lines.push("API key set for this session only (kept in memory, never written to disk).".clone())
-                    }
+                    tui_apply_key(mut u.state, mut rt, value.clone(), save)
                     if u.state.modal == 4 {
                         tui_models_fetch(mut u.state, rt.settings.clone())
                     }
