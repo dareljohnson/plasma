@@ -122,8 +122,8 @@ priv fn tools_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task",
-            description: "Delegate a self-contained task to a subagent with a fresh context (same workspace tools, no nesting, 20 turns). Returns the subagent final report.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\",\"description\":\"Short task label\"},\"prompt\":{\"type\":\"string\",\"description\":\"Complete instructions for the subagent\"}},\"required\":[\"description\",\"prompt\"]}",
+            description: "Delegate a self-contained task to a subagent with a fresh context and no nesting. By default waits up to 20 turns and returns its report. In interactive mode set run_in_background=true for independent long tasks to return a task ID immediately (no shell or interactive approvals).",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\",\"description\":\"Short task label\"},\"prompt\":{\"type\":\"string\",\"description\":\"Complete instructions for the subagent\"},\"run_in_background\":{\"type\":\"boolean\"}},\"required\":[\"description\",\"prompt\"]}",
         },
     ]
 }

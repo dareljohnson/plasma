@@ -62,6 +62,8 @@ digits, dots, underscores and hyphens. The list refreshes at startup, on workspa
 | `/copy-mode` | | select transcript lines with Up/Down from the keyboard and copy them — Enter copies, Esc cancels |
 | `/mcp` | `add [--transport stdio\|http] [--scope project\|user] [--header "Name: Value"] <name> <command> [args...]` · `add <name> <http(s)://url>` · `remove <name>` | MCP servers: status dialog, add a local stdio server or a remote Streamable HTTP server (saved to `.plasma/config.toml`, or the user profile with `--scope user`), remove |
 | `/memory` | | remembered rules (dialog) |
+| `/background` | `<prompt>` | start an independent background agent (a skill invocation like `/background /audit .` is supported); see [Background agents](#background-agents) |
+| `/tasks` | `[id\|cancel id\|retry id\|clear\|history]` | background agents: live dashboard when idle (Up/Down select, Enter details, `c` cancels, `r` retries, Esc closes), or a report / control command by id |
 | `/skills` | `[install\|add <source> [--skill <name>] [--force] [--user]]` | discovered skills (dialog); `/skills install owner/repo[:subdir]`, a github.com URL, a local directory or `blood` installs skills; `--skill <name>` picks one skill by name (see [Configuration](configuration.md#instructions-memory-and-skills)) |
 | `/clear` | | clear the transcript and start a new session |
 | `/compact` | `[instructions]` | summarize the conversation now to free context — all but the last six messages — optionally focused by instructions (e.g. `/compact keep the parser decisions`) |
@@ -248,3 +250,49 @@ list-price table (Anthropic Claude, OpenAI GPT-4o/4.1/5, o3/o4-mini families) or
   `GITHUB_TOKEN` / `PLASMA_GITHUB_TOKEN` set it is created automatically; without a token the
   report is saved under `.plasma/feedback/` and a prefilled issue page is opened in the browser.
   Secrets and PII patterns in the message are masked. See [Error reports](error-reports.md).
+
+## Background agents
+
+Keep typing while a model or tool runs. Enter queues normal follow-ups in submission order for
+one foreground conversation. Approval and question dialogs still take keyboard focus. Task
+commands bypass the follow-up queue, so you can start or cancel an independent job mid-turn.
+
+```text
+/background Summarize the tests covering the provider registry
+/background /audit . --focus security
+/tasks
+/tasks 1
+/tasks cancel 1
+/tasks retry 1
+/tasks clear
+/tasks history
+```
+
+The status bar counts running and queued jobs. `/tasks` opens a live dashboard when idle
+(Up/Down select, Enter shows the report, `c` cancels, `r` retries, Esc closes). During a turn
+it prints a snapshot instead, leaving the prompt available. Reports include elapsed time, tool
+count, token usage and any worktree path. The dashboard totals tokens separately from the parent.
+Task IDs are local to the process. Retry uses the original prompt and current settings. Clear
+removes finished rows in this workspace, not worktrees or archived results.
+
+Each job starts with fresh context. Set `PLASMA_BACKGROUND_LIMIT` (1–12, default 3) and
+`PLASMA_BACKGROUND_TURNS` (1–2000, default 200) before startup. The registry holds up to 100
+jobs and each prompt is limited to 128 KiB. A model can use the interactive `task` tool with
+`"run_in_background": true` to get a task ID immediately. Without the flag it waits for the
+report as before (20 turns). Print mode does not run background tasks.
+
+Plan and ask jobs are read-only. Accept-edits and yolo require a Git checkout and create a
+detached worktree at HEAD, **without uncommitted changes**. Review changes using `git -C
+<worktree> status` and `git -C <worktree> diff`. Save any changes you want before removing the
+worktree with `git worktree remove <worktree>`. Plasma never merges or deletes it automatically.
+Background jobs cannot use shell, MCP, memory, nested tasks or interactive questions. If a tool
+needs approval Plasma denies it and notifies you; run that step in the foreground instead.
+Skills needing those tools cannot complete unattended.
+
+Cancellation is cooperative: an in-flight tool may finish before the worker stops. Exiting cancels
+and joins workers; no daemon continues. `/tasks history` reads redacted reports from previously
+started jobs in `.plasma/background.log` (32 KiB per result, rotates at 512 KiB). This is not a
+resumable queue. Treat the log as private: reports may contain project information.
+
+For the offline concurrency regression run `python scripts/pty_background.py <path-to-plasma>`
+(Windows requires `pywinpty`). It uses a temporary Git repo and a loopback model server.

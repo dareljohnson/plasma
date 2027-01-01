@@ -1,0 +1,118 @@
+namespace plasma
+
+priv fn bg_row(j: BgJob, now: u64) -> str {
+    let end = if j.ended == 0 { now } else { j.ended }
+    let secs = if j.started > 0 && end > j.started { (end - j.started) / 1_000_000_000 } else { 0 }
+    let tokens = j.usage.input_tokens + j.usage.output_tokens
+    "#${j.id} ${j.status} ${secs}s ${j.tools} tools $tokens tokens ${j.detail} ${j.label}"
+}
+
+priv fn bg_control(mut b: BgBoard, rt: Runtime, text: str, now: u64) -> str {
+    let settings = rt.settings.clone()
+    settings.model = rt.model.clone()
+    if text.starts_with("/background ") {
+        let prompt = text[12..text.len()].trim()
+        return bg_enqueue(mut b, settings, rt.gate, rt.workspace, prompt, prompt).content
+    }
+    if text == "/tasks clear" {
+        let keep: Vec<BgJob> = []
+        for j in b.jobs { if bg_active(j) || j.workspace != rt.workspace { keep.push(j.clone()) } }
+        b.jobs = keep
+        return "Finished tasks cleared."
+    }
+    let retry = text.starts_with("/tasks retry ")
+    let cancel = text.starts_with("/tasks cancel ")
+    let parts = text.split(" ")
+    let key = parts.get_cloned(if retry || cancel { 2 } else { 1 }) ?? ""
+    let id = std.num.parse_u64(key) ?? 0
+    let prompt: str = ""
+    let label: str = ""
+    let rows: str = ""
+    let tokens: u64 = 0
+    for j in mut b.jobs {
+        if j.workspace != rt.workspace { continue }
+        if text == "/tasks" {
+            rows.push("\n${bg_row(j, now)}")
+            tokens += j.usage.input_tokens + j.usage.output_tokens
+        } else if j.id == id {
+            if retry && !bg_active(j) {
+                prompt = j.prompt.clone()
+                label = j.label.clone()
+            } else {
+                if cancel { bg_cancel(mut j) }
+                return "${bg_row(j, now)}\n${j.tree}\n${j.result}"
+            }
+        }
+    }
+    if text == "/tasks" { return "$tokens tokens · /tasks ID | cancel ID | retry ID | clear | history$rows" }
+    if !prompt.is_empty() { return bg_enqueue(mut b, settings, rt.gate, rt.workspace, label, prompt).content }
+    "Usage: /background <prompt> or /tasks [ID|cancel ID|retry ID|clear|history]"
+}
+
+priv fn bg_command(board: std.sync.Mutex<BgBoard>, rt: Runtime, text: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if text == "/tasks history" { return bg_history(rt.workspace, "") }
+    let now = std.sys.Clock.now()
+    board.with { mut b => bg_control(mut b, rt, text, now) }
+}
+
+priv fn bg_notify(board: std.sync.Mutex<BgBoard>, ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) {
+    let (status, notes) = board.with { mut b => {
+        let running: u64 = 0
+        let queued: u64 = 0
+        let notes: Vec<str> = []
+        for j in mut b.jobs {
+            if j.denied && !j.alerted {
+                notes.push("Background #${j.id}: tool denied; run in foreground for approval.")
+                j.alerted = true
+            }
+            if j.status == "queued" { queued += 1 }
+            else if bg_active(j) { running += 1 }
+            else if !j.notified {
+                notes.push("Background #${j.id} ${j.status} · /tasks ${j.id}")
+                j.notified = true
+            }
+        }
+        let status = if running + queued > 0 { " BG $running running / $queued queued " } else { "".clone() }
+        (status, notes)
+    } }
+    std.sync.Shared.with_mutex(ui, { mut u => {
+        u.state.background_status = status.clone()
+        if !notes.is_empty() {
+            u.state.streaming = false
+            u.state.thinking_open = false
+            for note in notes { u.state.lines.push(note.clone()) }
+        }
+    } })
+}
+
+priv fn bg_show(mut s: TuiState, text: str, msg: str) {
+    if text == "/tasks" {
+        let rows: Vec<str> = []
+        let ids: Vec<u64> = []
+        for line in msg.lines() {
+            if line.starts_with("#") {
+                let key = line.split(" ").get_cloned(0) ?? ""
+                ids.push(std.num.parse_u64(key.replace("#", "")) ?? 0)
+            }
+            rows.push(tui_sanitize(line))
+        }
+        s.bg_ids = ids
+        s.bg_index = 0
+        tui_info_open(mut s, "Tasks · arrows select · Enter details · c cancel · r retry", rows)
+    } else {
+        for line in msg.lines() { s.lines.push(tui_sanitize(line)) }
+    }
+}
+
+priv fn bg_key(mut s: TuiState, code: u32) -> TuiStep {
+    if code == terminal.KEY_UP { s.bg_index = s.bg_index.saturating_sub(1) }
+    if code == terminal.KEY_DOWN && s.bg_index + 1 < s.bg_ids.len() { s.bg_index += 1 }
+    s.info_scroll = (s.bg_index + 2).saturating_sub(tui_info_window())
+    let .Some(id) = s.bg_ids.get_cloned(s.bg_index) else { return .Idle }
+    if code == terminal.KEY_ENTER || code == 'c' || code == 'r' {
+        s.modal = 0
+        let op = if code == 'c' { "cancel " } else if code == 'r' { "retry " } else { "" }
+        return .Submit { text: "/tasks $op$id" }
+    }
+    .Idle
+}

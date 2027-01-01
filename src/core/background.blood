@@ -1,0 +1,209 @@
+namespace plasma
+
+// A single owner per running job. Never hold the registry lock across tools, model calls or terminal I/O.
+priv struct BgJob {
+    id: u64
+    workspace: str
+    label: str
+    prompt: str
+    settings: Option<Settings>
+    gate: PermissionGate
+    status: str = "queued"
+    detail: str = ""
+    result: str = ""
+    tree: str = ""
+    started: u64 = 0
+    ended: u64 = 0
+    usage: Usage = Usage {}
+    notified: bool = false
+    denied: bool = false
+    alerted: bool = false
+    tools: u64 = 0
+}
+
+priv struct BgBoard {
+    jobs: Vec<BgJob> = []
+    next_id: u64 = 1
+    closing: bool = false
+    limit: u64 = 3
+    turns: u64 = 200
+}
+
+priv fn bg_limit(key: str, fallback: u64, cap: u64) -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var(key) ?? ""
+    let n = std.num.parse_u64(raw) ?? 0
+    if n > 0 && n <= cap { n } else { fallback }
+}
+
+priv fn bg_active(j: BgJob) -> bool {
+    j.status == "queued" || j.status == "running" || j.status == "cancelling"
+}
+
+priv fn bg_enqueue(mut b: BgBoard, settings: Settings, gate: PermissionGate, ws: str, label: str, prompt: str) -> ToolOutcome {
+    if b.closing || prompt.trim().is_empty() || settings.model.is_empty() {
+        return tool_err("background: a model and prompt are required")
+    }
+    if b.jobs.len() >= 100 || prompt.len() > 131072 {
+        return tool_err("background: limit reached (128 KiB per prompt, 100 tasks; /tasks clear)")
+    }
+    let id = b.next_id
+    b.next_id += 1
+    b.jobs.push(BgJob { id, workspace: ws.clone(), label: tui_truncate_one_line(redact_text(label), 80), prompt: prompt.clone(), settings: .Some(settings.clone()), gate: gate.clone() })
+    tool_ok("Background task #$id queued. Use /tasks $id for its report.")
+}
+
+priv fn bg_claim(mut b: BgBoard, now: u64) -> Option<BgJob> {
+    let n: u64 = 0
+    for j in b.jobs {
+        if j.status == "running" || j.status == "cancelling" { n += 1 }
+    }
+    if !b.closing && n < b.limit {
+        for j in mut b.jobs {
+            if j.status == "queued" {
+                j.status = "running"
+                j.started = now
+                let job = j.clone()
+                j.settings = .None
+                return .Some(job)
+            }
+        }
+    }
+    .None
+}
+
+priv fn bg_cancel(mut j: BgJob) {
+    if j.status == "queued" {
+        j.settings = .None
+        j.status = "cancelled"
+    } else if j.status == "running" {
+        j.status = "cancelling"
+    }
+}
+
+priv fn bg_live(board: std.sync.Mutex<BgBoard>, id: u64) -> bool {
+    board.with { mut b => {
+        let live = false
+        for j in b.jobs {
+            if j.id == id && j.status == "running" { live = true }
+        }
+        live && !b.closing
+    } }
+}
+
+// Writers work only on detached HEAD; never fall back to editing the original checkout.
+priv fn bg_worktree(ws: str, tree: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["git".clone(), "-C".clone(), ws.clone(), "-c".clone(), "core.hooksPath=".clone(), "worktree".clone(), "add".clone(), "--detach".clone(), tree.clone(), "HEAD".clone()])
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 60_000_000_000
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => !o.timed_out && clipboard_ok(o),
+        .Err(_) => false,
+    }
+}
+
+priv fn bg_execute(board: std.sync.Mutex<BgBoard>, job: BgJob, turns: u64) -> ToolOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env } {
+    let .Some(settings) = job.settings.clone() else { return tool_err("missing settings") }
+    let id = job.id
+    let ws = job.workspace.clone()
+    let prompt = job.prompt.clone()
+    if prompt.starts_with("/") {
+        let skills = skills_discover(ws, skills_home(std.sys.Env.snapshot()))
+        let .Some(key) = tui_skill_name(tui_skill_commands(skills), prompt) else { return tool_err("unknown skill") }
+        let .Some(skill) = skills_find(skills, key) else { return tool_err("missing skill") }
+        prompt = tui_skill_prompt(skill, prompt)
+    }
+    let write = job.gate.mode is .AcceptEdits || job.gate.mode is .Yolo
+    if write {
+        let tree = skills_temp_dir("plasma-bg-$id-")
+        if !std.path.is_abs_in(std.path.host_flavor(), tree) || !bg_worktree(ws, tree) {
+            return tool_err("Cannot create isolated Git worktree. Use a Git checkout or read-only mode.")
+        }
+        ws = tree.clone()
+        board.with { mut b => {
+            for j in mut b.jobs { if j.id == id { j.tree = tree.clone() } }
+        } }
+    }
+    let state = agent_state_new()
+    let tools: Vec<ToolSpec> = []
+    for t in subagent_tools() {
+        if t.name != "ask_user_question" && t.name != "memory" && (tools_kind(t.name) is .ReadOnly || (write && (t.name == "write_file" || t.name == "edit_file"))) {
+            tools.push(t.clone())
+        }
+    }
+    let cfg = AgentConfig { model: settings.model.clone(), system: subagent_system_prompt(job.label.clone()), tools, max_tokens: 8192, max_turns: turns, context_window: settings.context_window, thinking: settings.thinking }
+    let res = try { agent_run_turn(mut state, cfg, prompt,
+        { req, on_text => {
+            if !bg_live(board, id) {
+                .Err(ProviderError { message: "request cancelled" })
+            } else {
+                try { provider_stream_for_activity(settings, req.clone(), on_text, { => bg_live(board, id) }, { _t => () })? }
+            }
+        } },
+        { req => {
+            let call = ToolCall { id: "bg", name: req.tool.clone(), arguments: req.arguments.clone() }
+            let permitted = tools_kind(call.name) is .ReadOnly || (write && (call.name == "write_file" || call.name == "edit_file"))
+            if permitted && call.name != "task" && call.name != "ask_user_question" && permission_evaluate(job.gate, call) is .Allow && bg_live(board, id) {
+                .AllowOnce
+            } else {
+                board.with { mut b => {
+                    for j in mut b.jobs { if j.id == id && j.status == "running" { j.denied = true } }
+                } }
+                .DeniedByPolicy { reason: "Background permission denied; request foreground approval instead." }
+            }
+        } },
+        { call, _stream => tools_run(ws.clone(), call, { _r => AskAnswer { selected: [], cancelled: true } }) },
+        { ev => {
+            board.with { mut b => {
+                for j in mut b.jobs {
+                    if j.id == id {
+                        match ev.clone() {
+                            .ToolStarted { call } => { j.detail = call.name.clone()
+                                j.tools += 1 },
+                            .Usage { total, .. } => j.usage = total.clone(),
+                            .ToolFinished { .. } => j.detail = "model".clone(),
+                            _ => (),
+                        }
+                    }
+                }
+            } }
+        } },
+    )? }
+    match move res {
+        .Ok(o) if o.stop_reason is .Cancelled => tool_err("request cancelled"),
+        .Ok(o) => tool_ok(o.text.clone()),
+        .Err(e) => tool_err(e.message.clone()),
+    }
+}
+
+priv fn bg_worker(board: std.sync.Mutex<BgBoard>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, http.HostLookup, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.tls.Live } {
+        loop {
+            let now = std.sys.Clock.now()
+            let (stop, turns, job) = board.with { mut b => (b.closing, b.turns, bg_claim(mut b, now)) }
+            if stop { break }
+            if job is .Some(j) {
+                let result = bg_execute(board, j, turns)
+                let end = std.sys.Clock.now()
+                let report = truncate_middle(redact_text(result.content), 32768)
+                let record = board.with { mut b => {
+                    let line: str = ""
+                    for item in mut b.jobs {
+                        if item.id == j.id {
+                            item.ended = end
+                            item.result = report.clone()
+                            item.status = if item.status == "cancelling" || (result.is_error && result.content == "request cancelled") { "cancelled" } else if result.is_error { "failed" } else { "completed" }
+                            item.detail = if item.denied { "foreground approval required" } else { "" }
+                            line = bg_record(item)
+                        }
+                    }
+                    line
+                } }
+                let _ = bg_history(j.workspace, record)
+            } else {
+                turn_pause(80)
+            }
+        }
+    }
+}

@@ -98,6 +98,8 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/copy-mode".clone(), args: "".clone(), desc: "select transcript lines with Up/Down and copy them (Enter copies, Esc cancels)".clone() },
         TuiCommand { name: "/mcp".clone(), args: "add <name> <command> [args...] | remove <name>".clone(), desc: "MCP servers: status, add or remove".clone() },
         TuiCommand { name: "/memory".clone(), args: "".clone(), desc: "remembered rules".clone() },
+        TuiCommand { name: "/background".clone(), args: "<prompt>".clone(), desc: "start an independent agent".clone() },
+        TuiCommand { name: "/tasks".clone(), args: "[id|cancel id|retry id|clear|history]".clone(), desc: "inspect or manage background agents".clone() },
         TuiCommand { name: "/skills".clone(), args: "".clone(), desc: "discovered skills".clone() },
         TuiCommand { name: "/clear".clone(), args: "".clone(), desc: "clear the transcript and start a new session".clone() },
         TuiCommand { name: "/compact".clone(), args: "[instructions]".clone(), desc: "summarize the conversation now to free context, optionally focused by <instructions>".clone() },
@@ -238,6 +240,10 @@ pub fn tui_history_next(mut s: TuiState) {
 pub struct TuiState {
     pub lines: Vec<str>
     pub input: str
+    pub bg_ids: Vec<u64> = []
+    pub bg_index: u64 = 0
+    pub bg_pending: Vec<str> = []
+    pub background_status: str = ""
     pub busy: bool
     pub streaming: bool
     pub thinking_open: bool
@@ -2219,6 +2225,9 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 v.span(" · ".clone(), tui.Style { foreground: th.faint.foreground })
             }
             v.span(tui_sanitize(s.status.clone()), tui.Style { foreground: tui_status_color(s.status.clone(), th) })
+            if !s.background_status.is_empty() {
+                v.span(s.background_status.clone(), tui.Style { foreground: th.accent.foreground })
+            }
             if s.update_ready_tag.len() > 0 {
                 v.span(" · update ready ".clone(), tui.Style { foreground: th.warn.foreground, bold: true })
                 v.span(tui_sanitize(s.update_ready_tag.clone()), tui.Style { foreground: th.warn.foreground })
@@ -2229,8 +2238,11 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
     if s.modal == 7 {
         v.overlay("modal", tui.Overlay { anchor: .Center, padding: .all(1), border: .Rounded, width: .Fill, max_width: dialog_w.to_u16(), border_color: th.border_focus, background: th.overlay }) { mut v =>
             v.text(tui_sanitize(s.info_title.clone()), .{ foreground: th.accent.foreground, bold: true })
+            let row = s.info_scroll
             for line in tui_info_lines(s) {
-                v.text_untrusted(line, tui_panel_line_options(line, th))
+                let label = if s.info_title.starts_with("Tasks ·") && row == s.bg_index + 1 { "> $line" } else { line.clone() }
+                v.text_untrusted(label, tui_panel_line_options(line, th))
+                row += 1
             }
             v.text("Up/Down scroll | Esc close".clone(), .{ foreground: th.quiet.foreground })
         }
@@ -2760,6 +2772,7 @@ pub fn tui_key_step(mut s: TuiState, ev: terminal.Event) -> TuiStep {
         return tui_key_dialog_key(mut s, code)
     }
     if s.modal == 7 {
+        if s.info_title.starts_with("Tasks ·") && code != terminal.KEY_ESCAPE { return bg_key(mut s, code) }
         return tui_info_key(mut s, code)
     }
     if s.modal != 0 {
@@ -3501,7 +3514,9 @@ priv fn tui_busy_input(mut u: TuiUi) -> bool needs { std.sys.Process, terminal.H
         match step {
             .Submit { text } => {
                 // Enter while busy queues the prompt instead of starting a second turn (#195).
-                tui_queue_push(mut u.state, text.clone())
+                if text.starts_with("/background ") || text == "/tasks" || text.starts_with("/tasks ") {
+                    u.state.bg_pending.push(text.clone())
+                } else { tui_queue_push(mut u.state, text.clone()) }
                 changed = true
             },
             .CopyText { text } => {
@@ -3711,13 +3726,13 @@ priv fn tui_wait_answer(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>) -> AskAnswer
     }
 }
 
-/// Run one prompt on the UI thread: repaints as events stream and prompts for approvals.
+/// Keep terminal ownership here while a scoped worker owns the foreground conversation.
 priv fn tui_turn_with(
+    board: std.sync.Mutex<BgBoard>,
     ui: std.sync.Shared<std.sync.Mutex<TuiUi>>,
     mut rt: Runtime,
     prompt: str,
-    stream: (ChatRequest, (str -> ())) -> Result<TurnResult, ProviderError>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env,
+) needs { std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Process, std.sys.Env,
           terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     std.sync.Shared.with_mutex(ui, { mut u => {
         u.state.busy = true
@@ -3728,26 +3743,52 @@ priv fn tui_turn_with(
         tui_paint(mut u)
     } })
     let ws: str = rt.workspace.clone()
-    let res: Result<TurnOutcome, AgentError> = try {
-        runtime_run_with(
-            mut rt,
-            prompt.clone(),
-            stream,
-            { ev => tui_emit_turn_event(ui, ev.clone(), ws.clone()) },
-            { req => {
+    let box = std.sync.Mutex.new(TurnMailbox {})
+    let env = std.sys.Env.snapshot()
+    let initial = rt.clone()
+    let (updated, res) = scope {
+        let worker = fork {
+            provide { std.sys.Env.Fixed(env.clone()), http.tls.Live } {
+                let local = initial.clone()
+                let result = turn_worker(box, board, mut local, prompt)
+                (local, result)
+            }
+        }
+        loop {
+            let (done, events, approval, question) = box.with { mut m => (
+                m.done, std.mem.replace(mut m.events, []), std.mem.replace(mut m.approval, .None), std.mem.replace(mut m.question, .None)
+            ) }
+            for ev in events { tui_emit_turn_event(ui, ev, ws) }
+            if approval is .Some(req) {
                 std.sync.Shared.with_mutex(ui, { mut u => tui_open_approval(mut u.state, req.tool.clone(), req.summary.clone()) })
-                tui_wait_approval(ui)
-            } },
-            { req => {
+                let decision = tui_wait_approval(ui)
+                box.with { mut m => m.decision = .Some(decision.clone()) }
+            }
+            if question is .Some(req) {
                 let labels: Vec<str> = []
-                for o in req.options {
-                    labels.push(o.label.clone())
-                }
+                for o in req.options { labels.push(o.label.clone()) }
                 std.sync.Shared.with_mutex(ui, { mut u => tui_open_ask(mut u.state, req.question.clone(), labels.clone()) })
-                tui_wait_answer(ui)
-            } },
-        )?
+                let answer = tui_wait_answer(ui)
+                box.with { mut m => m.answer = .Some(answer.clone()) }
+            }
+            bg_notify(board, ui)
+            let commands = std.sync.Shared.with_mutex(ui, { mut u => std.mem.replace(mut u.state.bg_pending, []) })
+            for command in commands {
+                let message = bg_command(board, rt, command)
+                std.sync.Shared.with_mutex(ui, { mut u => {
+                    for line in message.lines() { u.state.lines.push(tui_sanitize(line)) }
+                    u.state.streaming = false
+                } })
+            }
+            if done { break }
+            let live = tui_activity_tick(ui)
+            if !live { box.with { mut m => m.cancelled = true } }
+            if events.is_empty() { turn_pause(30) }
+        }
+        std.tasks.Task.join_ok(move worker)
     }
+    let _ = std.sync.Mutex.into_inner(move box)
+    rt = updated
     let status_text: str = ""
     let err_line: str = ""
     match move res {
@@ -5854,7 +5895,7 @@ priv fn tui_launch_stamp_write(path: str, ns: u64) needs { std.sys.Fs } {
 /// side, like other coding-agent CLIs — and `/restart` is admitted because it clears the stamp.
 /// The stamp file is only locked for the moment it is read and written.
 pub fn tui_run(mut rt: Runtime) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
+    needs { std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let lock_dir = rt.settings.global_dir.clone()
     if lock_dir.len() == 0 {
@@ -5896,7 +5937,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
 }
 
 priv fn tui_run_locked(mut rt: Runtime) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
+    needs { std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
              terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let config = tui.RunConfig { title: "Plasma" }
     let h = tui.open_host(config)
@@ -5932,9 +5973,70 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
         tui_push_history(mut state, rt)
     }
     let ui = std.sync.Shared.new_mutex<TuiUi>(TuiUi { state, r, h, wake })
+    let limit = bg_limit("PLASMA_BACKGROUND_LIMIT", 3, 12)
+    let board = std.sync.Mutex.new(BgBoard { limit, turns: bg_limit("PLASMA_BACKGROUND_TURNS", 200, 2000) })
+    let env = std.sys.Env.snapshot()
+    let restart = scope {
+        let workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..limit {
+            let worker = fork { provide { std.sys.Env.Fixed(env.clone()) } { bg_worker(board) } }
+            workers.push_linear(move worker)
+        }
+        let restart = tui_main_loop(ui, mut rt, board)
+        board.with { mut jobs => {
+            jobs.closing = true
+            for job in mut jobs.jobs { bg_cancel(mut job) }
+        } }
+        std.Vec.drain_with(move workers, { move worker => std.tasks.Task.join_ok(move worker) })
+        restart
+    }
+    let _ = std.sync.Mutex.into_inner(move board)
+    let exit_code: u8 = match std.sync.Shared.try_unwrap_mutex(move ui) {
+        .Ok(u) => {
+            let TuiUi { state, r, h, wake } = u
+            let _ = state
+            let _ = r
+            let hc = terminal.Host.close(move h)
+            terminal.WakeChannel.close(move wake)
+            if hc == 0 { 0 } else { 1 }
+        },
+        .Err(s) => {
+            std.sync.Shared.release_mutex_with(move s, { move u => {
+                let TuiUi { state, r, h, wake } = u
+                let _ = state
+                let _ = r
+                let _ = terminal.Host.close(move h)
+                terminal.WakeChannel.close(move wake)
+            } })
+            1
+        },
+    }
+    if restart {
+        // `/restart` (#187): the host is closed (the terminal is restored); run Plasma again and
+        // exit with the new process's status.
+        return tui_relaunch(rt)
+    }
+    exit_code
+}
+
+priv fn tui_main_loop(ui: std.sync.Shared<std.sync.Mutex<TuiUi>>, mut rt: Runtime, board: std.sync.Mutex<BgBoard>) -> bool
+    needs { std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env,
+             terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let quit: bool = false
     let restart: bool = false
     while !quit {
+        bg_notify(board, ui)
+        let dashboard = std.sync.Shared.with_mutex(ui, { u => u.state.modal == 7 && u.state.info_title.starts_with("Tasks ·") })
+        if dashboard {
+            let msg = bg_command(board, rt, "/tasks")
+            std.sync.Shared.with_mutex(ui, { mut u => {
+                let index = u.state.bg_index
+                let scroll = u.state.info_scroll
+                bg_show(mut u.state, "/tasks", msg)
+                u.state.bg_index = index
+                u.state.info_scroll = scroll
+            } })
+        }
         let step = std.sync.Shared.with_mutex(ui, { mut u => tui_poll_step(mut u) })
         match step {
             .None => quit = true,
@@ -6065,6 +6167,13 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
                 std.sync.Shared.with_mutex(ui, { mut u => tui_copy_result(mut u.state, text.clone()) })
             },
             .Some(.Submit { text }) => {
+                if text == "/tasks" || text.starts_with("/tasks ") || text == "/background" || text.starts_with("/background ") {
+                    let msg = bg_command(board, rt, text)
+                    std.sync.Shared.with_mutex(ui, { mut u => {
+                        bg_show(mut u.state, text, msg)
+                    } })
+                    continue
+                }
                 let prompt = text.clone()
                 if text.starts_with("/") {
                     let name = std.sync.Shared.with_mutex(ui, { u => tui_skill_name(u.state.skill_commands, text) })
@@ -6103,8 +6212,7 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
                     if !blocked {
                         let attached = rt.pending_images.len()
                         std.sync.Shared.with_mutex(ui, { mut u => tui_echo_user(mut u.state, text.clone(), attached) })
-                        let settings = rt.settings.clone()
-                        tui_turn_with(ui, mut rt, prompt, { req, on_text => try { provider_stream_for_activity(settings, req.clone(), on_text, { => tui_activity_tick(ui) }, { t => tui_emit_event(ui, AgentEvent.ThinkingDelta { text: t.clone() }) })? } })
+                        tui_turn_with(board, ui, mut rt, prompt)
                     }
                 }
             },
@@ -6131,36 +6239,11 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
                 .None => (),
             }
         }
-        let restart_now: bool = std.sync.Shared.with_mutex(ui, { u => tui_update_restart_now(u.state.update_ready_tag.clone(), u.state.busy, u.state.modal, u.state.input.clone()) })
+        let restart_now: bool = std.sync.Shared.with_mutex(ui, { u => tui_update_restart_now(u.state.update_ready_tag.clone(), u.state.busy || !u.state.background_status.is_empty(), u.state.modal, u.state.input.clone()) })
         if restart_now {
             restart = true
             quit = true
         }
     }
-    let exit_code: u8 = match std.sync.Shared.try_unwrap_mutex(move ui) {
-        .Ok(u) => {
-            let TuiUi { state, r, h, wake } = u
-            let _ = state
-            let _ = r
-            let hc = terminal.Host.close(move h)
-            terminal.WakeChannel.close(move wake)
-            if hc == 0 { 0 } else { 1 }
-        },
-        .Err(s) => {
-            std.sync.Shared.release_mutex_with(move s, { move u => {
-                let TuiUi { state, r, h, wake } = u
-                let _ = state
-                let _ = r
-                let _ = terminal.Host.close(move h)
-                terminal.WakeChannel.close(move wake)
-            } })
-            1
-        },
-    }
-    if restart {
-        // `/restart` (#187): the host is closed (the terminal is restored); run Plasma again and
-        // exit with the new process's status.
-        return tui_relaunch(rt)
-    }
-    exit_code
+    restart
 }

@@ -138,6 +138,8 @@ In the TUI: `/model`, `/mode`, `/think` and `/max-turns` edit and persist these 
 | `PLASMA_ENDPOINT`, `PLASMA_PROVIDER`, `PLASMA_MODEL`, `PLASMA_BASE_URL` | Choose the endpoint, wire protocol, model and base URL |
 | `PLASMA_PERMISSION_MODE`, `PLASMA_THINKING`, `PLASMA_MAX_TURNS`, `PLASMA_CONTEXT_WINDOW` | Agent mode, thinking level, turn budget, context window |
 | `PLASMA_AUTO_COMPACT` | `0` turns the automatic context compaction off (manual `/compact` still works) |
+| `PLASMA_BACKGROUND_LIMIT` | concurrent background agents (1–12, default 3); read at TUI startup |
+| `PLASMA_BACKGROUND_TURNS` | model turn budget per background agent (1–2000, default 200); read at TUI startup |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | OpenAI-compatible endpoint (the Ollama/Qwen launch pattern) |
 | `OPENROUTER_API_KEY`, `KINDI_API_KEY`, `OLLAMA_API_KEY` | Endpoint key variables |
 | `OLLAMA_HOST` | Infers the `ollama` endpoint and `http://<host>/v1` base URL |

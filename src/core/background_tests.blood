@@ -1,0 +1,128 @@
+namespace plasma
+
+test "background FIFO reserves cancelling slots until worker exits" {
+    provide { std.sys.MemFs } {
+        let rt = fake_runtime("/repo", .Plan)
+        let b = BgBoard { limit: 1 }
+        for text in ["one", "two", "three"] {
+            assert !bg_enqueue(mut b, rt.settings, rt.gate, rt.workspace, text, text).is_error
+        }
+        assert bg_claim(mut b, 1) is .Some(first) && first.id == 1
+        for j in mut b.jobs { if j.id <= 2 { bg_cancel(mut j) } }
+        assert bg_claim(mut b, 2) is .None
+        for j in mut b.jobs { if j.id == 1 { j.status = "cancelled" } }
+        assert bg_claim(mut b, 3) is .Some(last) && last.id == 3
+    }
+}
+
+test "background commands cancel retry and clear only finished jobs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_bg")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rt = fake_runtime(std.r#test.TempDir.path(t), .Ask)
+        let board = std.sync.Mutex.new(BgBoard {})
+        assert bg_command(board, rt, "/background check README").contains("#1")
+        assert bg_command(board, rt, "/tasks cancel 1").contains("cancelled")
+        assert bg_command(board, rt, "/tasks retry 1").contains("#2")
+        let _ = bg_command(board, rt, "/tasks clear")
+        let b = std.sync.Mutex.into_inner(move board)
+        assert b.jobs.len() == 1
+        assert b.jobs.get_cloned(0) is .Some(j) && j.id == 2 && j.prompt == "check README"
+    }
+}
+
+test "background delegation returns immediately without consuming another model turn" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_delegate")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rt = fake_runtime(std.r#test.TempDir.path(t), .Ask)
+        let fake = fake_provider([
+            fake_tool_turn("Delegating.", [ToolCall { id: "t1", name: "task", arguments: "{\"description\":\"audit\",\"prompt\":\"Inspect files\",\"run_in_background\":true}" }]),
+            fake_text_turn("Ready."),
+        ])
+        let called = false
+        let outcome = runtime_run_dispatch(mut rt, "delegate".clone(),
+            { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+            { _ev => () }, { _req => .AllowOnce }, { _r => AskAnswer { selected: [], cancelled: true } },
+            { label, prompt => {
+                called = label == "audit" && prompt == "Inspect files"
+                tool_ok("Queued")
+            } },
+        )?
+        assert called && fake.requests.len() == 2
+        assert outcome.text == "Delegating.Ready."
+    }
+}
+
+test "background history omits prompts and credentials and redacts results" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_history")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let job = BgJob { id: 4, workspace: ws.clone(), label: "private label", prompt: "private input", settings: .Some(rt.settings.clone()), gate: rt.gate.clone(), result: "Bearer abcdef123456789", status: "completed" }
+        assert bg_history(ws, bg_record(job)).is_empty()
+        let log = bg_history(ws, "")
+        assert log.contains("completed") && !log.contains("private") && !log.contains("abcdef")
+    }
+}
+
+test "background dashboard selects by task ID rather than row number" {
+    let s = tui_state_new()
+    bg_show(mut s, "/tasks", "Tasks\n#3 running\n#9 queued")
+    let _ = tui_key_step(mut s, tui_key(terminal.KEY_DOWN))
+    let step = tui_key_step(mut s, tui_key('c'))
+    assert step is .Submit { text } && text == "/tasks cancel 9"
+    assert s.modal == 0
+}
+
+test "background fake provider cannot run shell or ask interactive questions" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_permissions")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let b = BgBoard {}
+        let _ = bg_enqueue(mut b, rt.settings, rt.gate, ws, "demo", "demo")
+        let job = bg_claim(mut b, 1)
+        let board = std.sync.Mutex.new(b)
+        if job is .Some(j) {
+            let result = bg_execute(board, j, 200)
+            assert !result.is_error && result.content.contains("denied")
+        }
+        let after = std.sync.Mutex.into_inner(move board)
+        assert after.jobs.get_cloned(0) is .Some(done) && done.denied && done.tools == 0 && done.usage.input_tokens > 0
+    }
+}
+
+test "background skill invocation loads the skill and reports unknown skills" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_bgskill")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        sk_write(ws.clone(), ".claude/skills/ui-skill/SKILL.md".clone(), sk_md("ui-skill".clone(), "UI skill".clone(), "Body U".clone()))
+        let rt = fake_runtime(ws.clone(), .Plan)
+        let b = BgBoard {}
+        // a prompt starting with "/" loads the named skill, like the foreground skill commands (#249)
+        assert !bg_enqueue(mut b, rt.settings.clone(), rt.gate.clone(), ws.clone(), "skill", "/ui-skill do the thing").is_error
+        assert !bg_enqueue(mut b, rt.settings.clone(), rt.gate.clone(), ws.clone(), "missing", "/nope do the thing").is_error
+        let job1 = bg_claim(mut b, 1)
+        let board = std.sync.Mutex.new(b)
+        if job1 is .Some(j) {
+            let r1 = bg_execute(board, j, 50)
+            assert !r1.is_error
+            assert !r1.content.contains("unknown skill")
+        } else {
+            assert false
+        }
+        let job2 = board.with { mut b => bg_claim(mut b, 2) }
+        if job2 is .Some(j2) {
+            let r2 = bg_execute(board, j2, 50)
+            assert r2.is_error
+            assert r2.content.contains("unknown skill")
+        } else {
+            assert false
+        }
+        let _ = std.sync.Mutex.into_inner(move board)
+    }
+}
