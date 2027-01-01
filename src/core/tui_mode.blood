@@ -86,6 +86,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
     [
         TuiCommand { name: "/help".clone(), args: "".clone(), desc: "this list".clone() },
         TuiCommand { name: "/config".clone(), args: "".clone(), desc: "open the configuration view (endpoint, model, API key, agent mode)".clone() },
+        TuiCommand { name: "/status".clone(), args: "".clone(), desc: "what Plasma loaded: instructions, memory rules, skills, MCP servers, tools and agents".clone() },
         TuiCommand { name: "/endpoint".clone(), args: "[name]".clone(), desc: "pick an endpoint or switch to one by name".clone() },
         TuiCommand { name: "/mode".clone(), args: "[manual|auto-edits|auto|plan]".clone(), desc: "pick or change the agent mode".clone() },
         TuiCommand { name: "/think".clone(), args: "[off|low|medium|high|max]".clone(), desc: "reasoning effort for models that support thinking".clone() },
@@ -4530,7 +4531,7 @@ priv fn tui_resume_latest_other(project_dir: str, current_id: str) -> Option<str
 /// Resume a saved session in place (#162): load its messages into the runtime, switch the live
 /// session id to it (later turns append to the same file), restore its token usage and replay
 /// the conversation into the transcript. `which` is a session id or "latest".
-pub fn tui_resume_session(mut s: TuiState, mut rt: Runtime, which: str) needs { std.sys.Fs } {
+pub fn tui_resume_session(mut s: TuiState, mut rt: Runtime, which: str) needs { std.sys.Fs, std.sys.Env } {
     let target: Option<str> = if which.trim() == "latest" {
         tui_resume_latest_other(rt.settings.project_dir.clone(), rt.session_id.clone())
     } else {
@@ -4568,7 +4569,7 @@ pub fn tui_resume_session(mut s: TuiState, mut rt: Runtime, which: str) needs { 
 
 /// Resume the session named by the first token of a `/resume` picker row
 /// (`<id>  <model>  <title>`, #162).
-priv fn tui_resume_pick(mut s: TuiState, mut rt: Runtime, row: str) needs { std.sys.Fs } {
+priv fn tui_resume_pick(mut s: TuiState, mut rt: Runtime, row: str) needs { std.sys.Fs, std.sys.Env } {
     let parts = row.split(" ")
     let id: str = ""
     for i in 0..parts.len() {
@@ -5128,8 +5129,105 @@ priv fn tui_send_feedback(mut s: TuiState, mut rt: Runtime, message: str)
 }
 
 /// Handle one slash command in the TUI (configuration commands persist to `.plasma/config.toml`).
+/// Append `n` and its singular/plural noun to a summary line (#261).
+priv fn tui_loaded_count(mut line: str, n: u64, one: str, many: str) {
+    std.text.push_u64(mut line, n)
+    line.push(" ")
+    if n == 1 {
+        line.push(one)
+    } else {
+        line.push(many)
+    }
+}
+
+/// Startup and `/status` summary (#261): one `loaded:` line — instructions, memory rules,
+/// skills, MCP servers (connected/failed and their tools), total tools and agents (the task
+/// subagent plus the background worker limit) — then one `warning:` line per failed MCP
+/// server. Built from the already-loaded runtime state: no model call, no MCP handshake.
+pub fn tui_loaded_lines(rt: Runtime, env: std.sys.EnvMap) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let line: str = "loaded: "
+    let instr = context_instruction_names(rt.workspace.clone())
+    tui_loaded_count(mut line, instr.len(), "instruction".clone(), "instructions".clone())
+    if instr.len() > 0 {
+        line.push(" (")
+        line.push(std.text.join(instr, ", "))
+        line.push(")")
+    }
+    line.push(" · ")
+    let rules = memory_entries(memory_path(rt.settings.project_dir.clone(), rt.settings.global_dir.clone(), "project".clone())).len() + memory_entries(memory_path(rt.settings.project_dir.clone(), rt.settings.global_dir.clone(), "global".clone())).len()
+    tui_loaded_count(mut line, rules, "memory rule".clone(), "memory rules".clone())
+    line.push(" · ")
+    let skills = skills_discover(rt.workspace.clone(), skills_home(env.clone()))
+    let skill_count = skills.len()
+    tui_loaded_count(mut line, skill_count, "skill".clone(), "skills".clone())
+    if skill_count > 0 {
+        line.push(" (")
+        let shown: u64 = 0
+        for s in skills {
+            if shown >= 5 {
+                break
+            }
+            if shown > 0 {
+                line.push(", ")
+            }
+            line.push(s.name.clone())
+            shown += 1
+        }
+        if skill_count > shown {
+            line.push(", +")
+            std.text.push_u64(mut line, skill_count - shown)
+            line.push(" more")
+        }
+        line.push(")")
+    }
+    line.push(" · ")
+    let ok_servers: u64 = 0
+    let failed_servers: u64 = 0
+    let mcp_tools: u64 = 0
+    for c in rt.mcp.catalogs.clone() {
+        if c.ok {
+            ok_servers += 1
+            mcp_tools += c.tools.len()
+        } else {
+            failed_servers += 1
+        }
+    }
+    let servers = ok_servers + failed_servers
+    tui_loaded_count(mut line, servers, "MCP server".clone(), "MCP servers".clone())
+    if servers > 0 {
+        line.push(" (")
+        std.text.push_u64(mut line, ok_servers)
+        line.push(" connected")
+        if failed_servers > 0 {
+            line.push(", ")
+            std.text.push_u64(mut line, failed_servers)
+            line.push(" failed")
+        }
+        line.push(" · ")
+        std.text.push_u64(mut line, mcp_tools)
+        line.push(" tools)")
+    }
+    line.push(" · ")
+    std.text.push_u64(mut line, rt.tools.len())
+    line.push(" tools · agents: task subagent, ")
+    std.text.push_u64(mut line, bg_limit_of(env.clone(), "PLASMA_BACKGROUND_LIMIT".clone(), 3, 12))
+    line.push(" background workers")
+    out.push(line)
+    for c in rt.mcp.catalogs.clone() {
+        if !c.ok {
+            let w: str = "warning: MCP server '"
+            w.push(c.name.clone())
+            w.push("' failed: ")
+            w.push(c.detail.clone())
+            out.push(w)
+        }
+    }
+    out
+}
+
 /// Banner, usage hint and configuration hints: shown at startup and after `/clear`.
-priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) {
+priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) needs { std.sys.Fs, std.sys.Env } {
     for bl in tui_banner_lines() {
         s.lines.push(bl.clone())
     }
@@ -5144,6 +5242,10 @@ priv fn tui_push_start_lines(mut s: TuiState, rt: Runtime) {
         hint.push(rt.settings.key_env.clone())
         hint.push(" or use /key <value> for this session only; /key --save <value> or /config saves it in the profile.")
         s.lines.push(hint)
+    }
+    // #261: what this session loaded — instructions, memory rules, skills, MCP servers, tools and agents.
+    for l in tui_loaded_lines(rt, std.sys.Env.snapshot()) {
+        s.lines.push(l.clone())
     }
 }
 
@@ -5197,6 +5299,15 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     if cmd == "/help" {
         let rows = tui_help_lines(s.skill_commands)
         tui_info_open(mut s, "Help".clone(), rows)
+        return
+    }
+    if cmd == "/status" {
+        // #261: the startup `loaded:` summary on demand, read from the live runtime — it shows
+        // servers added with /mcp add, skills installed with /skills install and the workspace
+        // after /cd.
+        for l in tui_loaded_lines(rt, std.sys.Env.snapshot()) {
+            s.lines.push(l.clone())
+        }
         return
     }
     if cmd == "/config" || cmd == "/settings" {
