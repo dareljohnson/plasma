@@ -499,14 +499,34 @@ priv fn skills_temp_dir(prefix: str) -> str needs { std.sys.Env } {
     join_path(base, tmp)
 }
 
+/// The `tar` program repository archives are extracted with (#203). On Windows this is the OS
+/// bsdtar (`%SystemRoot%\System32\tar.exe`) when it exists: a GNU tar that comes first on PATH
+/// (e.g. Git for Windows' `/usr/bin/tar` inside Git Bash) reads a `C:\...` path as a remote host
+/// and fails with "Cannot connect to C: resolve failed". Elsewhere it is plain `tar`.
+pub fn skills_tar_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.windows() {
+        let root = match std.sys.Env.snapshot().get("SystemRoot") {
+            .Some(v) => v.trim().clone(),
+            .None => "C:\\Windows".clone(),
+        }
+        if root.len() > 0 {
+            let p = join_path(root, "System32\\tar.exe".clone())
+            if (std.sys.Fs.exists(p.clone()) ?? false) {
+                return p
+            }
+        }
+    }
+    "tar".clone()
+}
+
 /// Extract a `.tar.gz` archive into `dest_dir` with `tar` (#203). False when tar is missing,
 /// times out or fails.
-priv fn skills_extract_archive(archive: str, dest_dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+priv fn skills_extract_archive(archive: str, dest_dir: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     match try { std.sys.Fs.make_dir_all(dest_dir.clone())? } {
         .Ok(_) => (),
         .Err(_) => return false,
     }
-    let cmd = std.sys.argv_command(["tar".clone(), "-xzf".clone(), archive.clone(), "-C".clone(), dest_dir.clone()])
+    let cmd = std.sys.argv_command([skills_tar_program(), "-xzf".clone(), archive.clone(), "-C".clone(), dest_dir.clone()])
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.Capture
     cmd.timeout_ns = 60_000_000_000
