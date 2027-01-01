@@ -1709,6 +1709,61 @@ test "the /status command prints the loaded summary on demand (#261)" {
     }
 }
 
+test "End and Ctrl+End jump to the transcript end after scrolling up; Home jumps to the top (#259)" {
+    let state = tui_state_new()
+    for i in 0..60 {
+        let l: str = "row-"
+        std.text.push_u64(mut l, i)
+        state.lines.push(l)
+    }
+    // 80x24: visible = 17 rows, so the transcript can scroll back 43 rows.
+    let app = tui.TestApp.new<TuiMsg>(80, 24)
+    // Scroll to the top with PageUp; the status bar shows the scrolled-up hint.
+    for _ in 0..6 {
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_UP))
+    }
+    tui_scroll_clamp(mut state, 80, 24)
+    assert state.scroll_back == 43
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let top = app.text()
+    assert top.contains("row-0")
+    assert !top.contains("row-59")
+    assert top.contains("↑ scrolled · End jumps to end")
+    // End jumps straight back to the tail and resumes following it.
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_END))
+    assert state.scroll_back == 0
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    let tail = app.text()
+    assert tail.contains("row-59")
+    assert !tail.contains("↑ scrolled")
+    // Ctrl+End does the same: terminals deliver the same key with the Ctrl modifier.
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_UP))
+    assert state.scroll_back == 10
+    let _ = tui_key_step(mut state, terminal.Event.Key { code: terminal.KEY_END, mods: terminal.MOD_CTRL, kind: 0 })
+    assert state.scroll_back == 0
+    // Home jumps to the very top (the poll clamp pins the jump to the real maximum).
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_UP))
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_HOME))
+    tui_scroll_clamp(mut state, 80, 24)
+    assert state.scroll_back == 43
+    // Ctrl+Home after scrolling: Home/End are delivered with Ctrl as well.
+    let _ = tui_key_step(mut state, terminal.Event.Key { code: terminal.KEY_END, mods: terminal.MOD_CTRL, kind: 0 })
+    assert state.scroll_back == 0
+    let _ = tui_key_step(mut state, terminal.Event.Key { code: terminal.KEY_HOME, mods: terminal.MOD_CTRL, kind: 0 })
+    tui_scroll_clamp(mut state, 80, 24)
+    assert state.scroll_back == 43
+    // At the tail, Home and End move the prompt cursor instead of scrolling.
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_END))
+    assert state.scroll_back == 0
+    state.input = "hello world".clone()
+    state.cursor = 5
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_END))
+    assert state.cursor == 11
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_HOME))
+    assert state.cursor == 0
+    assert state.scroll_back == 0
+}
+
 test "numbered diff reads the edited file: context lines, removed then added, write_file added" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("plasma_diff")?
