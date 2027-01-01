@@ -215,6 +215,9 @@ pub struct TuiState {
     /// API key dialog (modal 6): the key being typed and the endpoint's key environment variable.
     pub key_buf: str
     pub key_env: str
+    /// Session API key typed by the user (/key or the /config API key row): kept across endpoint
+    /// switches, where the environment-derived key of the new endpoint would otherwise replace it (#170).
+    pub session_key: str
     /// Info dialog (modal 7): read-only listing (/help, /mcp, /memory, /skills, /cost) and its scroll.
     pub info_title: str
     pub info_lines: Vec<str>
@@ -331,6 +334,7 @@ pub fn tui_state_new() -> TuiState {
         pick_index: 0,
         key_buf: "",
         key_env: "",
+        session_key: "",
         info_title: "",
         info_lines: [],
         info_scroll: 0,
@@ -3851,6 +3855,15 @@ pub fn tui_set_mode(mut s: TuiState, mut rt: Runtime, name: str) needs { std.sys
     s.lines.push(msg)
 }
 
+/// Apply a session-only API key (#170): the runtime uses it from the next turn on and it is
+/// remembered in the UI state so an endpoint switch keeps it instead of falling back to the
+/// new endpoint's environment key.
+pub fn tui_set_session_key(mut s: TuiState, mut rt: Runtime, value: str) {
+    rt.settings.api_key = .Some(value.clone())
+    s.session_key = value.clone()
+    s.key_set = true
+}
+
 /// Switch the runtime to endpoint `name`, persist it and report the result in the transcript.
 priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
     needs { std.sys.Fs, std.sys.Env, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
@@ -3861,6 +3874,11 @@ priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
     match switched {
         .Ok(ns) => {
             rt.settings = ns.clone()
+            // A key the user typed for this session survives the endpoint switch (#170): the
+            // new endpoint's environment key only fills in when no session key was set.
+            if s.session_key.len() > 0 {
+                rt.settings.api_key = .Some(s.session_key.clone())
+            }
             if ns.model.len() > 0 {
                 rt.model = ns.model.clone()
             }
@@ -3877,7 +3895,7 @@ priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
             }
             s.endpoint = ns.endpoint_name.clone()
             s.model = rt.model.clone()
-            s.key_set = ns.api_key.is_some()
+            s.key_set = rt.settings.api_key.is_some()
             s.key_env = ns.key_env.clone()
             if !config_project_set(rt.settings.project_dir.clone(), "endpoint".clone(), json_quote(name.clone())) {
                 s.lines.push("warning: could not write .plasma/config.toml".clone())
@@ -3890,7 +3908,7 @@ priv fn tui_apply_endpoint(mut s: TuiState, mut rt: Runtime, name: str)
             msg.push(ns.base_url.clone())
             msg.push(")")
             s.lines.push(msg)
-            if ns.key_env.len() > 0 && ns.api_key.is_none() {
+            if ns.key_env.len() > 0 && rt.settings.api_key.is_none() {
                 let km: str = "no API key in the environment: set "
                 km.push(ns.key_env.clone())
                 km.push(" or use /key <value> for this session")
@@ -3975,8 +3993,7 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     }
     if cmd == "/key" {
         if parts.len() >= 2 {
-            rt.settings.api_key = .Some(parts[1].clone())
-            s.key_set = true
+            tui_set_session_key(mut s, mut rt, parts[1].clone())
             let msg: str = "API key set for this session only (kept in memory, never written to disk)."
             if rt.settings.key_env.len() > 0 {
                 msg.push(" To keep it, set the ")
@@ -4309,9 +4326,9 @@ pub fn tui_run(mut rt: Runtime) -> u8
                 } })
             },
             .Some(.SetKey { value }) => {
-                rt.settings.api_key = .Some(value.clone())
+                // /config API key row, the key dialog and the models view all land here (#170).
                 std.sync.Shared.with_mutex(ui, { mut u => {
-                    u.state.key_set = true
+                    tui_set_session_key(mut u.state, mut rt, value.clone())
                     u.state.lines.push("API key set for this session only (kept in memory, never written to disk).".clone())
                     if u.state.modal == 4 {
                         tui_models_fetch(mut u.state, rt.settings.clone())
