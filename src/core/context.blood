@@ -7,7 +7,26 @@ priv fn context_base_prompt() -> str {
     out.push("- Read a file before editing it; prefer edit_file for targeted changes and write_file for new files.\n")
     out.push("- Some tools require user approval. If a tool is denied, adapt instead of retrying the same call.\n")
     out.push("- Keep answers concise and report what you changed and what you verified.\n")
+    out.push("- Scratch work goes in the OS temp directory (a fresh subfolder per experiment), not in the user's home/profile directory (the home folder, Desktop, Documents or Downloads) unless the user asks you to work there.\n")
+    out.push("- Write final artifacts (source files, images, videos, documents) only to a directory the user specifies in the chat; if you are unsure where files should go, ask the user first.\n")
     out
+}
+
+/// OS temp directory of this machine from the environment (#228): TEMP, TMPDIR or TMP, or empty.
+priv fn context_temp_dir(env: std.sys.EnvMap) -> str {
+    let names: Vec<str> = ["TEMP".clone(), "TMPDIR".clone(), "TMP".clone()]
+    for n in names {
+        match env.get(n) {
+            .Some(v) => {
+                let t = v.trim().clone()
+                if t.len() > 0 {
+                    return t
+                }
+            },
+            .None => (),
+        }
+    }
+    "".clone()
 }
 
 /// Extra system prompt section for plan mode (#218): the model investigates and plans, it does
@@ -126,6 +145,12 @@ priv fn context_git_status(workspace: str) -> str needs { std.sys.Process } {
 /// Full system prompt: base instructions + PLASMA.md/AGENTS.md + git branch and status.
 priv fn context_system_prompt(workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let out: str = context_base_prompt()
+    let temp_dir = context_temp_dir(std.sys.Env.snapshot())
+    if temp_dir.len() > 0 {
+        out.push("\n# Scratch directory\nThe OS temp directory on this machine is ")
+        out.push(temp_dir)
+        out.push(" — put experiments there in a fresh subfolder.\n")
+    }
     out.push(context_instruction_files(workspace.clone()))
     out.push(memory_section(join_path(workspace.clone(), ".plasma"), config_global_dir(std.sys.Env.snapshot())))
     out.push(skills_section(skills_discover(workspace.clone(), skills_home(std.sys.Env.snapshot()))))

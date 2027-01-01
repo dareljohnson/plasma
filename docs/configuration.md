@@ -146,7 +146,9 @@ In the TUI: `/model`, `/mode`, `/think` and `/max-turns` edit and persist these 
 
 - **Instructions** — the nearest `PLASMA.md` and `AGENTS.md` found from the workspace upwards are
   added to the system prompt as project and workspace instructions, together with the git branch
-  and status.
+  and status. The base prompt also tells the model to keep scratch experiments in the OS temp
+  directory (its path is added to the prompt) and to write final artifacts only where the user
+  says — asking first when unsure (#228).
 - **Memory** — durable rules the agent should retain: project memory in
   `<workspace>/.plasma/memory.md`, global memory in `<global dir>/memory.md`. The `memory` tool
   (`list`, `add`, `remove`) writes them when the user asks the agent to remember a rule; the
