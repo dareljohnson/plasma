@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.37] - 2027-01-01
+
+### Fixed
+
+- save API keys in the global profile and allow pasting into the API key fields (#180, #181) (#185)
+
 ## [v0.2.36] - 2027-01-01
 
 ### Added
