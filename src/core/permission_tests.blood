@@ -106,3 +106,39 @@ test "global profile remembers always-allow permission keys across sessions" {
         assert !permission_allowed_add("".clone(), "run_shell:ls".clone())
     }
 }
+
+test "plan mode refuses a mutating tool with the plan-mode reason and tells the model it is planning (#218)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_planmode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Plan)
+        let fake = fake_provider([
+            fake_tool_turn("I'll write the file.", [ToolCall { id: "t1", name: "write_file", arguments: "{\"path\":\"a.txt\",\"content\":\"hi\"}" }]),
+            fake_text_turn("Plan: 1. add a.txt"),
+        ])
+        let asked: Vec<str> = []
+        let outcome = runtime_run_with(
+            mut rt,
+            "build it".clone(),
+            { req, on_text => try { fake_stream(mut fake, req, on_text)? } },
+            { _ev => () },
+            { req => {
+                asked.push(req.tool.clone())
+                .AllowOnce
+            } },
+            { _r => AskAnswer { selected: [], cancelled: true } },
+        )?
+        // plan mode refuses the write without asking the user, and the model learns why
+        assert asked.len() == 0
+        assert outcome.text == "I'll write the file.Plan: 1. add a.txt"
+        assert fake.requests.len() == 2
+        assert fake.requests[0].system.contains("Plan mode is active")
+        if fake.requests[1].messages[2] is .Tool { content, is_error, .. } {
+            assert is_error
+            assert content == "Error: plan mode: write_file is disabled; present a plan instead of changing anything"
+        } else {
+            assert false
+        }
+    }
+}
