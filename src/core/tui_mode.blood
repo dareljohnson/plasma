@@ -278,6 +278,12 @@ pub struct TuiState {
     pub sel_mode: bool
     /// Workspace root, set by tui_run: relative image paths in pasted text resolve against it (#234).
     pub workspace: str
+    /// Next time (ms, Clock.now() / 1e6) the idle TUI polls GitHub Releases for a newer release;
+    /// 0 = polling off (#237).
+    pub update_next_ms: u64
+    /// Tag of a release that has been downloaded, verified and put in place; the TUI restarts
+    /// into it when idle (#237). Empty when no update is ready.
+    pub update_ready_tag: str
 }
 
 /// Normalized transcript selection bounds: from (start) to (end), inclusive lines.
@@ -396,6 +402,8 @@ pub fn tui_state_new() -> TuiState {
         cancel_requested: false,
         sel_mode: false,
         workspace: "".clone(),
+        update_next_ms: 0,
+        update_ready_tag: "".clone(),
     }
 }
 
@@ -2116,6 +2124,10 @@ pub fn tui_draw(s: TuiState, mut v: tui.View<TuiMsg>) {
                 v.span(" · ".clone(), tui.Style { foreground: th.faint.foreground })
             }
             v.span(tui_sanitize(s.status.clone()), tui.Style { foreground: tui_status_color(s.status.clone(), th) })
+            if s.update_ready_tag.len() > 0 {
+                v.span(" · update ready ".clone(), tui.Style { foreground: th.warn.foreground, bold: true })
+                v.span(tui_sanitize(s.update_ready_tag.clone()), tui.Style { foreground: th.warn.foreground })
+            }
         }
         v.text("Enter send · Tab complete · Shift+Tab mode · /help · /quit · Ctrl-C twice quits", .{ foreground: th.quiet.foreground })
     }
@@ -5537,6 +5549,18 @@ priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, st
     }
 }
 
+/// #237: true when the TUI should poll GitHub Releases now: no turn running, no dialog open, no
+/// update already applied, polling configured (next_ms > 0) and the next check time reached.
+pub fn tui_update_poll_due(busy: bool, modal: u8, ready_tag: str, next_ms: u64, now_ms: u64) -> bool {
+    !busy && modal == 0 && ready_tag.len() == 0 && next_ms > 0 && now_ms >= next_ms
+}
+
+/// #237: true when an applied update may restart the TUI now: an update is ready, no turn is
+/// running, no dialog is open and the prompt is empty (nothing typed is lost).
+pub fn tui_update_restart_now(ready_tag: str, busy: bool, modal: u8, input: str) -> bool {
+    ready_tag.len() > 0 && !busy && modal == 0 && input.len() == 0
+}
+
 /// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
 /// Single-instance entry point of the interactive TUI (#221): one interactive Plasma per user.
 /// The TUI holds an exclusive, non-blocking advisory lock on `<global dir>/plasma.lock` for as
@@ -5593,6 +5617,10 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
     let wake = terminal.WakeChannel.open()
     let state = tui_state_new()
     state.workspace = rt.workspace.clone()
+    let poll_s = update_poll_interval_s(std.sys.Env.snapshot())
+    if poll_s > 0 {
+        state.update_next_ms = std.sys.Clock.now() / 1_000_000 + poll_s * 1000
+    }
     state.endpoint = rt.settings.endpoint_name.clone()
     state.base_url = rt.settings.base_url.clone()
     state.model = rt.model.clone()
@@ -5782,6 +5810,33 @@ priv fn tui_run_locked(mut rt: Runtime) -> u8
                     }
                 }
             },
+        }
+        // #237: poll GitHub Releases while idle. A newer release on an installed copy is
+        // downloaded, SHA-256 verified and put in place; the session then restarts into it when
+        // idle (no turn, no dialog, empty prompt). Dev builds and PLASMA_AUTO_UPDATE=0 do nothing.
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let due: bool = std.sync.Shared.with_mutex(ui, { u => tui_update_poll_due(u.state.busy, u.state.modal, u.state.update_ready_tag.clone(), u.state.update_next_ms, now_ms) })
+        if due {
+            let interval = update_poll_interval_s(std.sys.Env.snapshot())
+            std.sync.Shared.with_mutex(ui, { mut u => { u.state.update_next_ms = now_ms + interval * 1000 } })
+            match update_poll_apply(std.sys.Env.snapshot()) {
+                .Some(tag) => {
+                    std.sync.Shared.with_mutex(ui, { mut u => {
+                        u.state.update_ready_tag = tag.clone()
+                        let l: str = "update: "
+                        l.push(tag.clone())
+                        l.push(" downloaded — restarting when idle")
+                        u.state.lines.push(l)
+                        tui_paint(mut u)
+                    } })
+                },
+                .None => (),
+            }
+        }
+        let restart_now: bool = std.sync.Shared.with_mutex(ui, { u => tui_update_restart_now(u.state.update_ready_tag.clone(), u.state.busy, u.state.modal, u.state.input.clone()) })
+        if restart_now {
+            restart = true
+            quit = true
         }
     }
     let exit_code: u8 = match std.sync.Shared.try_unwrap_mutex(move ui) {

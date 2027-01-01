@@ -138,6 +138,8 @@ In the TUI: `/model`, `/mode`, `/think` and `/max-turns` edit and persist these 
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` | Anthropic endpoint and Anthropic-compatible proxies |
 | `PLASMA_AUTO_UPDATE` | `0` disables the startup auto-update |
 | `PLASMA_UPDATE_REPO`, `PLASMA_GITHUB_API` | Override the release source (repo, API base) |
+| `PLASMA_UPDATE_POLL_SECONDS` | How often the idle TUI polls for a newer release (default 900 s; `0` turns polling off) |
+| `PLASMA_AUTO_UPDATE` | `0` turns the startup auto-update and the TUI release polling off |
 | `GITHUB_TOKEN`, `PLASMA_GITHUB_TOKEN`, `PLASMA_GITHUB_REPO` | Token and repo used to create error-report and feedback issues |
 | `PLASMA_REPORT_ERRORS` | `0` turns automatic error reports off |
 | `PLASMA_PERF_LOG` | `0` turns the local performance log off (`perf-<day>.jsonl`) |

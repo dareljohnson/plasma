@@ -32,6 +32,16 @@ so the Start Menu icon follows the release without reinstalling.
   GitHub Release on startup and self-updates with the same download → SHA-256 check against
   `SHA256SUMS.txt` (fail-closed) → `tar -xf` → atomic swap of the binary. Set
   `PLASMA_AUTO_UPDATE=0` to disable.
+- **Polling in the TUI (#237):** while the TUI is idle (no turn running, no dialog open) it polls
+  `releases/latest` every `PLASMA_UPDATE_POLL_SECONDS` (default 900 = 15 minutes; `0` turns the
+  poll off). When a newer release is found on an installed copy it is downloaded, verified and put
+  in place in the background — the transcript
+  shows `update: vX.Y.Z downloaded — restarting when idle` and the status bar `update ready
+  vX.Y.Z`. As soon as the session is idle (no running turn, no dialog, empty prompt) Plasma
+  restarts itself into the new binary and resumes the conversation, exactly like `/restart`; a
+  typed prompt is never lost to the restart. Failures are silent and never break the session;
+  dev builds are never polled; `PLASMA_AUTO_UPDATE=0` disables the poll together with the startup
+  check.
 - **From the TUI:** `/update` runs the same check/download/verify/replace and echoes the result in
   the transcript — `plasma 0.2.x is already up to date` or `plasma: updated to vX.Y.Z (restart to
   use it)`, or the error line. `/restart` then closes the TUI, relaunches the app with the same
