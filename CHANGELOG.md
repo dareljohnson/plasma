@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.49] - 2027-01-01
+
+### Added
+
+- paste images from paths, clipboard image files and iTerm2 inline pastes (#234)
+
 ## [v0.2.48] - 2027-01-01
 
 ### Added
