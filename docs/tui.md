@@ -224,7 +224,11 @@ calls appear as `● description` headings with their arguments, `run_shell` sho
 under them, and `edit_file` / `write_file` results are shown as coloured numbered diffs.
 Streamed reasoning is shown as a thinking block when the model sends it. Assistant markdown
 (inline styles, headings, lists, aligned GFM tables and syntax-coloured code blocks) is rendered
-in the transcript, and long lines wrap at the terminal width. Chat turns and tool steps are
+in the transcript, and long lines wrap at the terminal width. Code blocks keep their source
+indentation exactly as written — tabs expand to the next 4-column tab stop — and a wrapped
+indented line continues on the next row under the same hanging indent, so Blood source stays
+aligned; indented prose, nested list items and indented quotes also keep their leading
+whitespace. Chat turns and tool steps are
 separated by one blank line: a `you> …` turn, an assistant text block, a thinking block, a
 `● …` tool heading and the result of a tool that never ran (denied) each start a new block after a
 blank line. The transcript keeps following the tail as new output arrives; scrolling up with the

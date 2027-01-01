@@ -827,16 +827,23 @@ pub fn tui_code_width() -> u64 {
     90
 }
 
-/// Flatten one line of source code for the transcript: tabs become two spaces (Prettier's
-/// default tab width) and CR/LF are dropped. Leading indentation is kept — code printed on
-/// screen must look the way it was written (#139).
+/// Flatten one line of source code for the transcript: each tab expands to the next 4-column
+/// tab stop (#253) so tab-indented source lines up with 4-space indentation, CR/LF are
+/// dropped. Leading indentation is kept — code printed on screen must look the way it was
+/// written (#139). Wide characters advance the column by their display width.
 pub fn tui_code_flatten(s: str) -> str {
     let flat: str = ""
+    let col: u64 = 0
     for c in s.chars() {
         if c == '\t' {
-            flat.push("  ")
+            let pad: u64 = 4 - (col % 4)
+            for _ in 0..pad {
+                flat.push(" ")
+            }
+            col += pad
         } else if c != '\r' && c != '\n' {
             std.text.push_char(mut flat, c)
+            col += ui.tokens.scalar_width(c)
         }
     }
     flat
@@ -850,9 +857,21 @@ priv fn tui_chars_range(cs: Vec<std.text.Char>, from: u64, to: u64) -> str {
     s
 }
 
-/// Wrap one code line to `width` display columns: leading indentation is kept, trailing
-/// whitespace dropped, the line breaks at the last space that fits so comments and words stay
-/// whole, and an over-long token is split hard. Always returns at least one chunk.
+/// One wrapped row: the line's hanging `indent` followed by the characters `cs[from..to]`.
+priv fn tui_code_row(indent: str, cs: Vec<std.text.Char>, from: u64, to: u64) -> str {
+    let row: str = ""
+    row.push(indent)
+    for i in from..to {
+        std.text.push_char(mut row, cs[i])
+    }
+    row
+}
+
+/// Wrap one code line to `width` display columns: leading indentation is kept and every
+/// wrapped row is prefixed with that same indentation (hanging indent, #253) so wrapped Blood
+/// source stays aligned; trailing whitespace is dropped, the line breaks at the last space
+/// that fits so comments and words stay whole, and an over-long token is split hard. Always
+/// returns at least one chunk.
 pub fn tui_wrap_code(text: str, width: u64) -> Vec<str> {
     let flat = tui_code_flatten(text.clone())
     let end_trim = flat.len()
@@ -860,30 +879,42 @@ pub fn tui_wrap_code(text: str, width: u64) -> Vec<str> {
         end_trim -= 1
     }
     let line: str = flat[0..end_trim].clone()
+    let out: Vec<str> = []
+    if line.len() == 0 {
+        out.push("".clone())
+        return out
+    }
+    // The leading run of spaces (tabs are already expanded) is the hanging indent.
+    let lead: u64 = 0
+    while lead < line.len() && line.byte(lead) == 32 {
+        lead += 1
+    }
+    if lead == line.len() {
+        out.push("".clone())
+        return out
+    }
+    let indent: view str = line[0..lead]
     let cs: Vec<std.text.Char> = []
     for c in line.chars() {
         cs.push(c)
     }
-    let out: Vec<str> = []
-    if cs.len() == 0 {
-        out.push("".clone())
-        return out
-    }
     let w_max: u64 = if width < 8 { 8 } else { width }
-    let start: u64 = 0
+    // Content columns left after the indent; a very deep indent still gets 8 content columns.
+    let bw: u64 = if w_max > lead + 8 { w_max - lead } else { 8 }
+    let start: u64 = lead
     while start < cs.len() {
         let w: u64 = 0
         let end = start
         while end < cs.len() {
             let cw = ui.tokens.scalar_width(cs[end])
-            if w + cw > w_max && end > start {
+            if w + cw > bw && end > start {
                 break
             }
             w += cw
             end += 1
         }
         if end >= cs.len() {
-            out.push(tui_chars_range(cs, start, cs.len()))
+            out.push(tui_code_row(indent, cs, start, cs.len()))
             break
         }
         // Prefer the last space that fits; an over-long token is split at the width.
@@ -900,7 +931,7 @@ pub fn tui_wrap_code(text: str, width: u64) -> Vec<str> {
         while chunk_end > start && cs[chunk_end - 1] == ' ' {
             chunk_end -= 1
         }
-        out.push(tui_chars_range(cs, start, chunk_end))
+        out.push(tui_code_row(indent, cs, start, chunk_end))
         // Skip the spaces at the break so the continuation starts with content.
         let next = brk
         while next < cs.len() && cs[next] == ' ' {

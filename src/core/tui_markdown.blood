@@ -666,7 +666,9 @@ pub fn tui_md_table_rule(widths: Vec<u64>, left: str, mid: str, right: str) -> s
 }
 
 /// Draw one non-code transcript line as markdown: headings, lists, blockquotes, tables,
-/// horizontal rules, otherwise inline markdown.
+/// horizontal rules, otherwise inline markdown. Structure is detected on the trimmed line,
+/// but the line's own leading indentation is kept on every structured row (#253) so nested
+/// list items and indented quotes stay where they were written.
 pub fn tui_md_text_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme) {
     let t = line.trim()
     if t.len() == 0 {
@@ -686,9 +688,19 @@ pub fn tui_md_text_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme) {
         }
         return
     }
+    // Leading whitespace of the original line (tabs are already expanded to spaces by the
+    // wrap step), kept in front of structured rows so nested items stay indented.
+    let lw: u64 = 0
+    while lw < line.len() && line.byte(lw) == 32 {
+        lw += 1
+    }
+    let lead: view str = line[0..lw]
     if t.starts_with("- ") || t.starts_with("* ") {
         let rest = t[2..t.len()].trim().clone()
         v.rich(tui.TextOptions {}) { mut v =>
+            if lead.len() > 0 {
+                tui_md_span(mut v, lead.to_owned(), tui.Style {})
+            }
             tui_md_span(mut v, "• ".clone(), tui.Style { foreground: th.accent.foreground, bold: true })
             tui_md_inline_spans(mut v, rest.clone(), th, false)
         }
@@ -700,6 +712,9 @@ pub fn tui_md_text_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme) {
         let marker = t[0..ne].clone()
         let rest = t[ne..t.len()].trim().clone()
         v.rich(tui.TextOptions {}) { mut v =>
+            if lead.len() > 0 {
+                tui_md_span(mut v, lead.to_owned(), tui.Style {})
+            }
             tui_md_span(mut v, marker.clone(), tui.Style { foreground: th.accent.foreground, bold: true })
             tui_md_inline_spans(mut v, rest.clone(), th, false)
         }
@@ -712,6 +727,9 @@ pub fn tui_md_text_line(mut v: tui.View<TuiMsg>, line: str, th: tui.Theme) {
             "".clone()
         }
         v.rich(tui.TextOptions {}) { mut v =>
+            if lead.len() > 0 {
+                tui_md_span(mut v, lead.to_owned(), tui.Style {})
+            }
             tui_md_span(mut v, "│ ".clone(), tui.Style { foreground: th.faint.foreground })
             tui_md_inline_spans(mut v, rest.clone(), th, false)
         }

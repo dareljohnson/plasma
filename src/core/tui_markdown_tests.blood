@@ -92,6 +92,41 @@ test "tui markdown renders headings, inline styles, lists, quotes, tables and co
     assert text.contains("after the block")
 }
 
+test "fenced Blood code keeps its indentation and wrapped rows hang under it (#253)" {
+    let state = tui_state_new()
+    state.lines.push("```blood".clone())
+    state.lines.push("pub fn f() -> u64 {".clone())
+    state.lines.push("    let g = |x| {".clone())
+    state.lines.push("        if x > 0 { // a long indented comment that has to wrap at the transcript width".clone())
+    state.lines.push("            return x".clone())
+    state.lines.push("        }".clone())
+    state.lines.push("    }".clone())
+    state.lines.push("}".clone())
+    state.lines.push("```".clone())
+    state.lines.push("    indented prose stays indented".clone())
+    state.lines.push("    - nested bullet".clone())
+    state.lines.push("  > nested quote".clone())
+    let app = tui.TestApp.new<TuiMsg>(60, 30)
+    app.draw { mut v => tui_draw(state.clone(), mut v) }
+    // Screen rows carry one column of root padding before the transcript text.
+    assert app.row(1) == "   ── blood ──"
+    // Every Blood line renders with exactly the indentation it was written with.
+    assert app.row(2) == " pub fn f() -> u64 {"
+    assert app.row(3) == "     let g = |x| {"
+    assert app.row(4) == "         if x > 0 { // a long indented comment that has"
+    // The long 8-space line wraps; the continuation row hangs under the same indent.
+    assert app.row(5) == "         to wrap at the transcript width"
+    assert app.row(6) == "             return x"
+    assert app.row(7) == "         }"
+    assert app.row(8) == "     }"
+    assert app.row(9) == " }"
+    assert app.row(10) == "   ──"
+    // Indented prose, a nested bullet and an indented quote keep their leading whitespace.
+    assert app.row(11) == "     indented prose stays indented"
+    assert app.row(12) == "     • nested bullet"
+    assert app.row(13) == "   │ nested quote"
+}
+
 test "tui markdown tables align columns per the GFM delimiter row and count wide characters" {
     assert tui_md_width("abc".clone()) == 3
     assert tui_md_width("🔵x".clone()) == 3
