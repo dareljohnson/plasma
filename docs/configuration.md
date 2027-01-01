@@ -84,6 +84,10 @@ Anthropic protocol → the key saved in the profile under `[api_keys] <endpoint>
   `set (environment)` or `not set`.
 - `/key <value>` sets a key for this session only (kept in memory, never written to disk); the
   session key is kept across endpoint switches.
+- `/key --save <value>` also saves the key in the profile (`[api_keys]`) for the current endpoint
+  — the same place the `/config` row writes (#239).
+- In the `/key` dialog Enter keeps the key for the session only and `Ctrl+S` saves it in the
+  profile; the `/model` view's API key row works the same way.
 - `/key clear` removes the saved profile key for the endpoint (and the session key).
 - An endpoint launched through a base-URL environment variable (`OPENAI_BASE_URL`,
   `ANTHROPIC_BASE_URL`) does not require a key.

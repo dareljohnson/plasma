@@ -46,7 +46,7 @@ complete, Enter to run the highlighted command).
 | `/think` | `[off\|low\|medium\|high\|max]` | reasoning effort for models that support thinking; saved to `.plasma/config.toml` |
 | `/max-turns` | `[N]` | model turns allowed per prompt (default 200); saved to `.plasma/config.toml` |
 | `/model` | `[name]` | pick a model from the endpoint's `/models` list or set one by name; saved to `.plasma/config.toml` |
-| `/key` | `[value\|clear]` | set the API key for this session only (kept in memory); `/key clear` removes the key saved in the profile for the endpoint and the session key |
+| `/key` | `[--save] [value\|clear]` | set the API key for this session (kept in memory); `--save <value>` also stores it in the profile (`[api_keys]`) for the endpoint; `/key clear` removes the key saved in the profile for the endpoint and the session key |
 | `/paste-image` | | attach an image from the clipboard to the next prompt |
 | `/copy-image` | `[n]` | copy an attached image back to the clipboard |
 | `/copy` | | copy the transcript to the clipboard |
@@ -73,8 +73,9 @@ complete, Enter to run the highlighted command).
   Enter applies, Esc closes.
 - **Pickers** (`/endpoint`, `/think`, `/mode` without an argument; `/sessions`; the `/cd`
   navigator) — Up/Down moves the highlighted `> ` row, Enter applies, Esc closes.
-- **`/key` dialog** — type or paste the key; Enter sets it for the session only. The dialog shows
-  the endpoint's key environment variable.
+- **`/key` dialog** — type or paste the key; `Enter` sets it for the session only, `Ctrl+S`
+  saves it in the profile for this endpoint (`[api_keys]`), `Esc` cancels. The dialog shows the
+  endpoint's key environment variable.
 - **Read-only dialogs** (`/help`, `/mcp`, `/memory`, `/skills`, `/cost`) — Up/Down scroll one row,
   PageUp/PageDown a window, Esc closes.
 - **Approval modal** — when a tool needs permission: `y` allow once, `a` always allow (remembered
@@ -109,7 +110,8 @@ that line.
 |---|---|
 | Endpoint, model, permission mode (via `/mode`), thinking, max turns | `<workspace>/.plasma/config.toml` |
 | API key entered on the `/config` → API key row | `[api_keys]` in the global profile `config.toml` — `%APPDATA%\plasma\config.toml` (Windows), `$XDG_CONFIG_HOME/plasma/config.toml` or `~/.config/plasma/config.toml` (macOS, Linux) |
-| `/key <value>` and the `/model` view's API key row | session memory only — never written to disk |
+| `/key <value>` (without `--save`), Enter in the `/key` dialog and the `/model` view's Enter on its API key row | session memory only — never written to disk |
+| `/key --save <value>`, Ctrl+S in the `/key` dialog or the `/model` view's API key row (same as the `/config` → API key row) | `[api_keys]` in the global profile `config.toml` (#239) |
 | API endpoint (base URL) set on the `/config` → API endpoint row | `[endpoint_urls]` in the global profile `config.toml` |
 | “Always allow” tool permissions | `<global dir>/permissions.txt` |
 | MCP servers added with `/mcp add` | `[[mcp]]` in `<workspace>/.plasma/config.toml`, or in the global profile `config.toml` with `--scope user` |
