@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.56] - 2027-01-01
+
+### Fixed
+
+- alert before updating and ask before restarting into a polled update (#265)
+
 ## [v0.2.55] - 2027-01-01
 
 ### Added
