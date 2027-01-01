@@ -2224,3 +2224,59 @@ test "tui /cd changes the workspace, creates a session there and echoes the new 
         assert std.path.normalize_in(std.path.host_flavor(), state.pick_values[0].clone()) == root_norm
     }
 }
+
+test "session API key set in the config view or /key survives an endpoint switch (#170)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_key170")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws.clone(), .Ask)
+        let state = tui_state_new()
+        // /key sets the session key and remembers it
+        tui_command(mut state, mut rt, "/key sk-ant-api03-session-key".clone())
+        assert rt.settings.api_key == .Some("sk-ant-api03-session-key".clone())
+        assert state.key_set
+        assert state.session_key == "sk-ant-api03-session-key"
+        // switching endpoint keeps the session key and does not claim it is missing
+        tui_command(mut state, mut rt, "/endpoint anthropic".clone())
+        assert rt.settings.endpoint_name == "anthropic"
+        assert rt.settings.api_key == .Some("sk-ant-api03-session-key".clone())
+        assert state.key_set
+        let text: str = ""
+        for l in state.lines {
+            text.push(l.clone())
+            text.push("\n")
+        }
+        assert text.contains("endpoint: anthropic")
+        assert !text.contains("no API key in the environment")
+        // the /config API key row produces SetKey; applying it (tui_set_session_key) keeps it too
+        let rt2 = fake_runtime(ws.clone(), .Ask)
+        let state2 = tui_state_new()
+        state2.modal = 3
+        let _ = tui_settings_key(mut state2, terminal.KEY_DOWN)
+        let _ = tui_settings_key(mut state2, terminal.KEY_DOWN)
+        assert state2.settings_index == 2
+        let _ = tui_settings_key(mut state2, terminal.KEY_ENTER)
+        assert state2.settings_edit == 2
+        for ch in "sk-ant-api03-config-key".chars() {
+            let _ = tui_settings_key(mut state2, ch)
+        }
+        let applied = tui_settings_key(mut state2, terminal.KEY_ENTER)
+        let .SetKey { value: k } = applied else {
+            assert false
+            return
+        }
+        assert k == "sk-ant-api03-config-key"
+        tui_set_session_key(mut state2, mut rt2, k.clone())
+        assert state2.session_key == "sk-ant-api03-config-key"
+        tui_command(mut state2, mut rt2, "/endpoint anthropic".clone())
+        assert rt2.settings.api_key == .Some("sk-ant-api03-config-key".clone())
+        assert state2.key_set
+        // without a session key an endpoint switch still resolves the endpoint normally
+        let rt3 = fake_runtime(ws, .Ask)
+        let state3 = tui_state_new()
+        tui_command(mut state3, mut rt3, "/endpoint anthropic".clone())
+        assert rt3.settings.endpoint_name == "anthropic"
+        assert state3.session_key.len() == 0
+    }
+}
