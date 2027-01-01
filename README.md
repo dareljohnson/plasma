@@ -51,7 +51,9 @@ to move to the newest release, `/feedback` to report an issue and `/quit` to lea
 Keys: `Enter` submits, `Tab` completes slash commands, `Up`/`Down` moves through the command list
 or prompt history, `Shift+Tab` cycles the agent mode (manual → auto-edits → auto → plan),
 `PageUp`/`PageDown` and the mouse wheel scroll the transcript, dragging selects text (`Ctrl+C`
-copies it; with no selection `Ctrl+C` quits), and `Ctrl+V` pastes text or a clipboard image.
+copies it; with no selection a second `Ctrl+C` quits, and `/copy-mode` selects lines from the
+keyboard), and `Ctrl+V` pastes text or a clipboard image. You can keep typing while a turn is
+running — `Enter` queues the message and it is sent when the turn ends.
 
 Everything — slash commands, dialogs, keys and what is saved where — is documented in
 [docs/tui.md](docs/tui.md).

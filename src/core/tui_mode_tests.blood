@@ -118,6 +118,9 @@ test "tui key handling edits the input and submits commands; mode switching work
         }
         let q = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
         assert q is .Quit
+        // Ctrl+C quits on the second press (#196): the first only arms the quit
+        let cc1 = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
+        assert cc1 is .Idle
         let cc = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
         assert cc is .Quit
     }
@@ -957,6 +960,12 @@ test "tui /help, /mcp, /memory, /skills and /cost open info dialogs" {
         let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
         assert state.info_scroll == 1
         let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_DOWN))
+        let after_pd = if 1 + tui_info_window() > max_start { max_start } else { 1 + tui_info_window() }
+        assert state.info_scroll == after_pd
+        // PageDown repeated reaches the last page, clamped at max_start.
+        while state.info_scroll < max_start {
+            let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_DOWN))
+        }
         assert state.info_scroll == max_start
         // PageUp moves one window up; the catalogue is more than two windows long, so a second
         // PageUp is needed to reach the top (#187 added /restart to the list).
@@ -2296,7 +2305,18 @@ test "Ctrl+C copies a selected transcript range instead of quitting (#172)" {
     state.lines.push("alpha".clone())
     state.lines.push("beta".clone())
     state.lines.push("gamma".clone())
-    // no selection: Ctrl+C still quits
+    // no selection: the first Ctrl+C only arms the quit (#196); typing another key cancels it
+    let cc_arm = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
+    assert cc_arm is .Idle
+    assert state.quit_armed
+    let _ = tui_key_step(mut state, tui_key('x'))
+    assert !state.quit_armed
+    assert state.input == "x"
+    let _ = tui_key_step(mut state, tui_key(terminal.KEY_BACKSPACE))
+    assert state.input == ""
+    // two Ctrl+C presses in a row quit
+    let cc_again = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
+    assert cc_again is .Idle
     let cc_quit = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
     assert cc_quit is .Quit
     // a mouse drag selects text; Ctrl+C copies it instead of quitting
@@ -2315,9 +2335,13 @@ test "Ctrl+C copies a selected transcript range instead of quitting (#172)" {
         .CopyText { text } => assert text == "pha\nbe",
         _ => assert false,
     }
-    // Esc clears the selection; Ctrl+C quits again
+    // Esc clears the selection; Ctrl+C then needs the double press again to quit
     let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
     assert tui_selection_text(state.clone()) == ""
+    assert !state.quit_armed
+    let cc2_first = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
+    assert cc2_first is .Idle
+    assert state.quit_armed
     let cc2 = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
     assert cc2 is .Quit
 }
@@ -2681,4 +2705,147 @@ test "tui /config API endpoint URL is saved in the profile and used on endpoint 
         tui_command(mut state, mut rt2, "/endpoint openrouter".clone())
         assert state.base_url == "https://openrouter.ai/api/v1"
     }
+}
+
+test "prompts typed while a turn runs are queued and submitted in order (#195)" {
+    let state = tui_state_new()
+    state.busy = true
+    // typing still edits the prompt while busy, and Enter produces a Submit step the tick queues
+    for ch in "next".chars() {
+        let _ = tui_key_step(mut state, tui_key(ch))
+    }
+    assert state.input == "next"
+    let st = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+    let .Submit { text } = st else {
+        assert false
+        return
+    }
+    assert text == "next"
+    tui_queue_push(mut state, text.clone())
+    tui_queue_push(mut state, "later".clone())
+    assert state.queue.len() == 2
+    assert state.lines[state.lines.len() - 2] == "queued> next"
+    assert state.lines[state.lines.len() - 1] == "queued> later"
+    // the activity line shows how many prompts are waiting
+    tui_activity_start(mut state, "Thinking".clone(), 0)
+    assert tui_activity_line(state.clone()).contains("2 queued")
+    // the queue is taken first in, first out; an empty queue yields nothing
+    assert tui_queue_take(mut state) == .Some("next".clone())
+    assert state.queue.len() == 1
+    assert tui_queue_take(mut state) == .Some("later".clone())
+    assert tui_queue_take(mut state) is .None
+    assert state.queue.len() == 0
+    // Ctrl+C mid-turn never quits: the armed quit step is ignored by the busy input path
+    state.busy = true
+    let cc1 = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
+    assert cc1 is .Idle
+    let cc2 = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
+    assert cc2 is .Quit
+}
+
+test "copy mode selects transcript lines from the keyboard and copies them (#196)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let t = std.r#test.TempDir.with_prefix("plasma_copymode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let rt = fake_runtime(ws, .Ask)
+        let state = tui_state_new()
+        state.lines.push("alpha".clone())
+        state.lines.push("beta".clone())
+        state.lines.push("gamma".clone())
+        // the command enters copy mode with the last line selected
+        tui_command(mut state, mut rt, "/copy-mode".clone())
+        assert state.sel_mode
+        assert tui_selection_text(state.clone()) == "gamma"
+        // Up extends the selection to the previous lines; PageUp jumps ten lines
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+        assert tui_selection_text(state.clone()) == "beta\ngamma"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_PAGE_UP))
+        assert tui_selection_text(state.clone()) == "alpha\nbeta\ngamma"
+        // the top is a hard limit; Down shrinks the selection again from the top
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_UP))
+        assert tui_selection_text(state.clone()) == "alpha\nbeta\ngamma"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+        assert tui_selection_text(state.clone()) == "beta\ngamma"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_DOWN))
+        assert tui_selection_text(state.clone()) == "gamma"
+        // Enter returns the selected text for the clipboard and leaves copy mode
+        let st = tui_key_step(mut state, tui_key(terminal.KEY_ENTER))
+        let .CopyText { text } = st else {
+            assert false
+            return
+        }
+        assert text == "gamma"
+        assert !state.sel_mode
+        assert state.status == "ready"
+        // the selection stays highlighted until Esc clears it
+        assert tui_selection_text(state.clone()) == "gamma"
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert tui_selection_text(state.clone()) == ""
+        // Esc in copy mode cancels and clears the selection
+        tui_command(mut state, mut rt, "/copy-mode".clone())
+        assert state.sel_mode
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        assert !state.sel_mode
+        assert tui_selection_text(state.clone()) == ""
+        // Ctrl+C in copy mode cancels it instead of arming a quit
+        tui_command(mut state, mut rt, "/copy-mode".clone())
+        let cc = tui_key_step(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: 0 })
+        assert cc is .Idle
+        assert !state.sel_mode
+        assert !state.quit_armed
+        // typing does not reach the prompt while copy mode is active
+        tui_command(mut state, mut rt, "/copy-mode".clone())
+        let _ = tui_key_step(mut state, tui_key('x'))
+        assert state.input == ""
+        assert state.sel_mode
+        let _ = tui_key_step(mut state, tui_key(terminal.KEY_ESCAPE))
+        // a mouse press does not start a drag selection while copy mode is active
+        tui_command(mut state, mut rt, "/copy-mode".clone())
+        let _ = tui_mouse_select(mut state, terminal.MOUSE_PRESS, 0, 3, 1, 80, 24)
+        assert !state.sel_dragging
+        assert tui_selection_text(state.clone()) == "gamma"
+    }
+}
+
+test "copy mode keeps the selected line in view when it moves above the viewport (#196)" {
+    let state = tui_state_new()
+    for i in 0..80 {
+        let l: str = "row-"
+        std.text.push_u64(mut l, i)
+        state.lines.push(l)
+    }
+    // 80x24: visible 17 rows; the tail shows rows 63..79 of the 80-row transcript.
+    state.sel_mode = true
+    state.sel_anchor_line = 79
+    state.sel_anchor_col = 0
+    state.sel_head_line = 79
+    state.sel_head_col = state.lines[79].len().to_i64()
+    state.scroll_back = 0
+    tui_copy_mode_reveal(mut state, 80, 24)
+    assert state.scroll_back == 0
+    // 17 lines up: the head reaches row 62, one above the viewport top (63) -> scroll back 1
+    tui_copy_mode_move(mut state, -17)
+    assert state.sel_head_line == 62
+    tui_copy_mode_reveal(mut state, 80, 24)
+    assert state.scroll_back == 1
+    // PageUp ten more lines: row 52 -> the head becomes the top row (tail 63 - 52 = 11 back)
+    tui_copy_mode_move(mut state, -10)
+    assert state.sel_head_line == 52
+    tui_copy_mode_reveal(mut state, 80, 24)
+    assert state.scroll_back == 11
+    // the selected text spans whole lines from the head up to the anchor at the bottom
+    assert tui_selection_text(state.clone()) == "row-52\nrow-53\nrow-54\nrow-55\nrow-56\nrow-57\nrow-58\nrow-59\nrow-60\nrow-61\nrow-62\nrow-63\nrow-64\nrow-65\nrow-66\nrow-67\nrow-68\nrow-69\nrow-70\nrow-71\nrow-72\nrow-73\nrow-74\nrow-75\nrow-76\nrow-77\nrow-78\nrow-79"
+    // moving back to the anchor shrinks the selection to that line and follows the tail again
+    tui_copy_mode_move(mut state, 100)
+    assert state.sel_head_line == 79
+    tui_copy_mode_reveal(mut state, 80, 24)
+    assert state.scroll_back == 0
+    assert tui_selection_text(state.clone()) == "row-79"
+    // the catalogue and the help list offer /copy-mode
+    let names: Vec<str> = []
+    for c in tui_commands() {
+        names.push(c.name.clone())
+    }
+    assert names.contains("/copy-mode".clone())
 }
