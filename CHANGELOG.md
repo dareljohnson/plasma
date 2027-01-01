@@ -13,6 +13,12 @@ current `package.blood` version has no section.
 
 ## [Unreleased]
 
+## [v0.2.53] - 2027-01-01
+
+### Added
+
+- run background agents without blocking prompt entry (#252)
+
 ## [v0.2.52] - 2027-01-01
 
 ### Added
