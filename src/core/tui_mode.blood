@@ -97,6 +97,7 @@ pub fn tui_commands() -> Vec<TuiCommand> {
         TuiCommand { name: "/cd".clone(), args: "[path]".clone(), desc: "change the workspace directory (a dialog of similar directories opens without a path or when it is not found)".clone() },
         TuiCommand { name: "/cost".clone(), args: "".clone(), desc: "token usage and estimated cost so far".clone() },
         TuiCommand { name: "/update".clone(), args: "".clone(), desc: "check for a newer release and update Plasma now (restart to use it)".clone() },
+        TuiCommand { name: "/restart".clone(), args: "".clone(), desc: "restart Plasma — relaunch the app and resume this session (e.g. after /update)".clone() },
         TuiCommand { name: "/feedback".clone(), args: "<message>".clone(), desc: "send feedback to the Plasma developer (GitHub issue; without a token a saved copy and a link)".clone() },
         TuiCommand { name: "/quit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
         TuiCommand { name: "/exit".clone(), args: "".clone(), desc: "leave Plasma".clone() },
@@ -253,6 +254,8 @@ pub struct TuiState {
     pub sel_head_line: i64
     pub sel_head_col: i64
     pub sel_dragging: bool
+    /// Set by `/restart`: the run loop closes the terminal host and relaunches Plasma (#187).
+    pub restart: bool
 }
 
 /// Normalized transcript selection bounds: from (start) to (end), inclusive lines.
@@ -363,7 +366,9 @@ pub fn tui_state_new() -> TuiState {
         sel_anchor_col: 0,
         sel_head_line: -1,
         sel_head_col: 0,
-        sel_dragging: false,    }
+        sel_dragging: false,
+        restart: false,
+    }
 }
 
 /// Append streamed assistant text, splitting on newlines; consecutive deltas share one block.
@@ -4415,6 +4420,14 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
         tui_run_update(mut s)
         return
     }
+    if cmd == "/restart" {
+        // Restart the app (#187): the run loop closes the terminal host and relaunches this
+        // binary with the same arguments, resuming the current session — after /update replaced
+        // the binary, the new release is the one that runs.
+        s.restart = true
+        s.lines.push("restarting plasma...".clone())
+        return
+    }
     if cmd == "/feedback" {
         // Send feedback to the developer (#175): a GitHub issue on the repo — created with a
         // token, else saved with a prefilled issues/new link shown in the transcript.
@@ -4514,6 +4527,69 @@ priv fn tui_command(mut s: TuiState, mut rt: Runtime, line: str)
     s.lines.push(msg)
 }
 
+/// Arguments for the Plasma process a `/restart` launches (#187): the running binary, the current
+/// arguments with any `--cwd`/`--resume` removed (both the `--flag value` and the `--flag=value`
+/// forms), then `--cwd <workspace>` and `--resume <session_id>` so the new process continues in the
+/// same workspace and conversation.
+pub fn tui_restart_argv(self_path: str, args: Vec<str>, workspace: str, session_id: str) -> Vec<str> {
+    let out: Vec<str> = [self_path.clone()]
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--resume" || a == "--cwd" {
+            i += 2
+            continue
+        }
+        if a.starts_with("--resume=") || a.starts_with("--cwd=") {
+            i += 1
+            continue
+        }
+        out.push(a.clone())
+        i += 1
+    }
+    out.push("--cwd".clone())
+    out.push(workspace.clone())
+    if session_id.len() > 0 {
+        out.push("--resume".clone())
+        out.push(session_id.clone())
+    }
+    out
+}
+
+/// Relaunch Plasma for `/restart` (#187), after the TUI host is closed and the terminal is
+/// restored: run this binary again with the `tui_restart_argv` arguments, inheriting the
+/// terminal, and wait for it. Returns the new process's exit status.
+priv fn tui_relaunch(rt: Runtime) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let self_path: str = match update_self_path() {
+        .Some(p) => p.clone(),
+        .None => "".clone(),
+    }
+    if self_path.len() == 0 {
+        std.sys.Stdio.eprintln("plasma: could not locate the running plasma binary to restart")
+        return 1
+    }
+    let words = tui_restart_argv(self_path.clone(), std.os.args(), rt.workspace.clone(), rt.session_id.clone())
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words {
+        let b = std.bytes.Bytes.new()
+        b.push_str(w.clone())
+        argv.push(move b)
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    std.sys.RawCommand.in_dir(mut cmd, rt.workspace.clone())
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    match try { std.sys.run_raw_inherit(cmd, opts)? } {
+        .Ok(exit) => match exit {
+            .Code { code } => code,
+            _ => 1,
+        },
+        .Err(_) => {
+            std.sys.Stdio.eprintln("plasma: could not restart")
+            1
+        },
+    }
+}
+
 /// Interactive full-screen TUI: owns the terminal host and drives the render/poll loop.
 pub fn tui_run(mut rt: Runtime) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Process, std.sys.Env, std.sys.Stdio,
@@ -4546,6 +4622,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
     }
     let ui = std.sync.Shared.new_mutex<TuiUi>(TuiUi { state, r, h, wake })
     let quit: bool = false
+    let restart: bool = false
     while !quit {
         let step = std.sync.Shared.with_mutex(ui, { mut u => tui_poll_step(mut u) })
         match step {
@@ -4650,13 +4727,20 @@ pub fn tui_run(mut rt: Runtime) -> u8
             },
             .Some(.Submit { text }) => {
                 if text.starts_with("/") {
-                    std.sync.Shared.with_mutex(ui, { mut u => {
+                    let want_restart: bool = std.sync.Shared.with_mutex(ui, { mut u => {
                         // Echo the command line into the transcript, then run it.
                         let echo: str = "> "
                         echo.push(text.clone())
                         u.state.lines.push(echo)
                         tui_command(mut u.state, mut rt, text.clone())
+                        u.state.restart
                     } })
+                    if want_restart {
+                        // `/restart` (#187): leave the loop; the host is closed below and Plasma
+                        // is launched again outside it.
+                        restart = true
+                        quit = true
+                    }
                 } else {
                     let blocked = std.sync.Shared.with_mutex(ui, { mut u => tui_guard_model(mut u.state, rt.model.clone()) })
                     if !blocked {
@@ -4684,7 +4768,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
             },
         }
     }
-    match std.sync.Shared.try_unwrap_mutex(move ui) {
+    let exit_code: u8 = match std.sync.Shared.try_unwrap_mutex(move ui) {
         .Ok(u) => {
             let TuiUi { state, r, h, wake } = u
             let _ = state
@@ -4704,4 +4788,10 @@ pub fn tui_run(mut rt: Runtime) -> u8
             1
         },
     }
+    if restart {
+        // `/restart` (#187): the host is closed (the terminal is restored); run Plasma again and
+        // exit with the new process's status.
+        return tui_relaunch(rt)
+    }
+    exit_code
 }
