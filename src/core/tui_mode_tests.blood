@@ -150,9 +150,13 @@ test "tui applies streamed engine events to the transcript" {
     tui_apply_event(mut state, AgentEvent.TextDelta { text: "done".clone() })
     assert state.lines[0] == "hello world"
     assert state.lines[1] == "second"
-    assert state.lines[2] == "● Read"
-    assert state.lines[3] == "ok read_file · 1 lines"
-    assert state.lines[4] == "done"
+    // one blank line of space before a tool heading and before the next text block (#206)
+    assert state.lines[2] == ""
+    assert state.lines[3] == "● Read"
+    assert state.lines[4] == "ok read_file · 1 lines"
+    assert state.lines[5] == ""
+    assert state.lines[6] == "done"
+    assert state.lines.len() == 7
 }
 
 priv fn rt38_settings(ws: str) -> Settings {
@@ -1402,16 +1406,19 @@ test "tool lines show an argument summary and a result preview" {
     assert state.lines[0] == "● Read(src/core/x.blood)"
     assert state.lines[1] == "ok read_file · 3 lines"
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() } })
+    // one blank line of space before every new tool block (#206)
+    assert state.lines[2] == ""
     // run_shell prints the command as `  L $ command` under its heading (#146)
-    assert state.lines[2] == "● Bash(ls -la)"
-    assert state.lines[3] == "  L $ ls -la"
+    assert state.lines[3] == "● Bash(ls -la)"
+    assert state.lines[4] == "  L $ ls -la"
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "run_shell".clone(), arguments: "{\"command\":\"ls -la\"}".clone() }, content: "exit 1\nerror: boom".clone(), is_error: false })
-    assert state.lines[4] == "ok run_shell · exit 1 · 1 lines"
+    assert state.lines[5] == "ok run_shell · exit 1 · 1 lines"
     tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "grep".clone(), arguments: "{\"pattern\":\"TODO\"}".clone() } })
     tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "grep".clone(), arguments: "{\"pattern\":\"TODO\"}".clone() }, content: "grep: cannot read 'x'".clone(), is_error: true })
-    assert state.lines[5] == "● Grep(TODO)"
-    assert state.lines[6] == "x grep · grep: cannot read 'x'"
-    assert state.lines.len() == 7
+    assert state.lines[6] == ""
+    assert state.lines[7] == "● Grep(TODO)"
+    assert state.lines[8] == "x grep · grep: cannot read 'x'"
+    assert state.lines.len() == 9
 }
 
 test "run_shell description becomes the heading and the command wraps under it (#146)" {
@@ -1509,8 +1516,10 @@ test "thinking deltas render as a dim italic block and close when the answer sta
     assert state.thinking_open
     tui_apply_event(mut state, AgentEvent.TextDelta { text: "answer".clone() })
     assert !state.thinking_open
-    assert state.lines[2] == "answer"
-    assert state.lines.len() == 3
+    // one blank line of space between the thinking block and the answer (#206)
+    assert state.lines[2] == ""
+    assert state.lines[3] == "answer"
+    assert state.lines.len() == 4
     let th = tui.Theme.dark(std.sys.ColorDepth.Truecolor)
     let l0 = tui_line_options(state.lines[0].clone(), th)
     assert l0.italic
@@ -2109,7 +2118,9 @@ test "tui /sessions lists saved sessions and /resume restores one into the runti
         // replaying messages directly: user, assistant text and a tool result line
         let lines = tui_history_lines([Message.User { text: "hi".clone() }, Message.Assistant { text: "hello".clone(), tool_calls: [] }])
         assert lines[0] == "you> hi"
-        assert lines[1] == "hello"
+        // replayed history keeps the one blank line between turns (#206)
+        assert lines[1] == ""
+        assert lines[2] == "hello"
     }
 }
 
@@ -2724,8 +2735,10 @@ test "prompts typed while a turn runs are queued and submitted in order (#195)" 
     tui_queue_push(mut state, text.clone())
     tui_queue_push(mut state, "later".clone())
     assert state.queue.len() == 2
-    assert state.lines[state.lines.len() - 2] == "queued> next"
-    assert state.lines[state.lines.len() - 1] == "queued> later"
+    assert state.lines[0] == "queued> next"
+    assert state.lines[1] == ""
+    assert state.lines[2] == "queued> later"
+    assert state.lines.len() == 3
     // the activity line shows how many prompts are waiting
     tui_activity_start(mut state, "Thinking".clone(), 0)
     assert tui_activity_line(state.clone()).contains("2 queued")
@@ -2987,4 +3000,73 @@ test "tui /skills install installs a local skill directory and reports usage err
         assert errs.contains("unknown option '--bogus'")
         assert errs.contains("unknown scope 'nowhere'")
     }
+}
+
+test "transcript puts one blank line of space between chat turns (#206)" {
+    let state = tui_state_new()
+    // the first turn has no leading blank line
+    tui_echo_user(mut state, "Create a FizzBuzz program".clone(), 0)
+    assert state.lines.len() == 1
+    assert state.lines[0] == "you> Create a FizzBuzz program"
+    // the first assistant text block is separated by one blank line
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "I'll check.".clone() })
+    assert state.lines[1] == ""
+    assert state.lines[2] == "I'll check."
+    // a tool heading is separated by a blank line; its result line is not
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t".clone(), name: "read_file".clone(), arguments: "{}".clone() } })
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t".clone(), name: "read_file".clone(), arguments: "{}".clone() }, content: "ok".clone(), is_error: false })
+    assert state.lines[3] == ""
+    assert state.lines[4] == "● Read"
+    assert state.lines[5] == "ok read_file · 1 lines"
+    // streamed text after a tool result gets its own blank line
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "Working on it.".clone() })
+    assert state.lines[6] == ""
+    assert state.lines[7] == "Working on it."
+    // the next tool step is separated from the text again
+    tui_apply_event(mut state, AgentEvent.ToolStarted { call: ToolCall { id: "t2".clone(), name: "read_file".clone(), arguments: "{}".clone() } })
+    assert state.lines[8] == ""
+    assert state.lines[9] == "● Read"
+    tui_apply_event(mut state, AgentEvent.ToolFinished { call: ToolCall { id: "t2".clone(), name: "read_file".clone(), arguments: "{}".clone() }, content: "ok".clone(), is_error: false })
+    // the next user turn, after the finished turn, is separated by one blank line
+    tui_echo_user(mut state, "thanks".clone(), 0)
+    assert state.lines[10] == "ok read_file · 1 lines"
+    assert state.lines[11] == ""
+    assert state.lines[12] == "you> thanks"
+    // and the reply after another
+    tui_apply_event(mut state, AgentEvent.TextDelta { text: "Done.".clone() })
+    assert state.lines[13] == ""
+    assert state.lines[14] == "Done."
+    assert state.lines.len() == 15
+    // no double blank lines: a turn that starts after a blank line adds none
+    let s2 = tui_state_new()
+    s2.lines.push("existing".clone())
+    s2.lines.push("".clone())
+    tui_echo_user(mut s2, "hi".clone(), 0)
+    assert s2.lines.len() == 3
+    assert s2.lines[2] == "you> hi"
+    // a thinking block is separated too
+    let s3 = tui_state_new()
+    tui_echo_user(mut s3, "q".clone(), 0)
+    tui_apply_event(mut s3, AgentEvent.ThinkingDelta { text: "hmm".clone() })
+    assert s3.lines[1] == ""
+    assert s3.lines[2] == "✻ thinking: hmm"
+    tui_apply_event(mut s3, AgentEvent.TextDelta { text: "a".clone() })
+    assert s3.lines[3] == ""
+    assert s3.lines[4] == "a"
+    // a tool that never started (the user denied it) has no heading and starts its own block
+    let s4 = tui_state_new()
+    tui_echo_user(mut s4, "q".clone(), 0)
+    tui_apply_event(mut s4, AgentEvent.TextDelta { text: "let me run this".clone() })
+    tui_apply_event(mut s4, AgentEvent.ToolFinished { call: ToolCall { id: "d".clone(), name: "run_shell".clone(), arguments: "{}".clone() }, content: "User denied this tool call.".clone(), is_error: true })
+    assert s4.lines[2] == "let me run this"
+    assert s4.lines[3] == ""
+    assert s4.lines[4].starts_with("x run_shell")
+    // replayed session history separates the same way
+    let hist = tui_history_lines([Message.User { text: "q".clone() }, Message.Assistant { text: "a".clone(), tool_calls: [ToolCall { id: "c".clone(), name: "read_file".clone(), arguments: "{}".clone() }] }, Message.Tool { call_id: "c".clone(), name: "read_file".clone(), content: "ok".clone(), is_error: false }])
+    assert hist[0] == "you> q"
+    assert hist[1] == ""
+    assert hist[2] == "a"
+    assert hist[3] == ""
+    assert hist[4] == "● Read"
+    assert hist[5] == "ok read_file · ok"
 }

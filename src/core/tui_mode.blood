@@ -387,9 +387,53 @@ pub fn tui_state_new() -> TuiState {
     }
 }
 
+/// Echo a submitted prompt as the `you> ...` transcript line (#206): one blank line of space
+/// before the turn when the line above is not blank; attached images are named in a prefix.
+pub fn tui_echo_user(mut s: TuiState, text: str, attached: u64) {
+    let l: str = ""
+    if attached > 0 {
+        l.push("[")
+        std.text.push_u64(mut l, attached)
+        l.push(" image")
+        if attached > 1 {
+            l.push("s")
+        }
+        l.push("] ")
+    }
+    l.push("you> ")
+    l.push(text.clone())
+    tui_block_gap(mut s)
+    s.lines.push(l)
+    s.scroll_back = 0
+}
+
+/// Insert a blank spacer line before a new transcript block (#206) — a user prompt, an
+/// assistant text block, a thinking block or a tool heading — when the line before it is not
+/// already blank. Turns and tool steps are then separated by one line of space.
+priv fn tui_block_gap(mut s: TuiState) {
+    if s.lines.len() == 0 {
+        return
+    }
+    if s.lines[s.lines.len() - 1].trim().len() > 0 {
+        s.lines.push("".clone())
+    }
+}
+
+/// The same blank spacer line for a list of output lines being assembled (#206).
+priv fn tui_out_gap(mut out: Vec<str>) {
+    if out.len() == 0 {
+        return
+    }
+    if out[out.len() - 1].trim().len() > 0 {
+        out.push("".clone())
+    }
+}
+
 /// Append streamed assistant text, splitting on newlines; consecutive deltas share one block.
 priv fn tui_append_delta(mut s: TuiState, text: str) {
     if !s.streaming {
+        // a new text block: one blank line of space after what came before (#206)
+        tui_block_gap(mut s)
         s.lines.push("".clone())
         s.streaming = true
     }
@@ -948,6 +992,7 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
             }
             if !s.thinking_open {
                 s.streaming = false
+                tui_block_gap(mut s)
                 s.lines.push("✻ thinking: ".clone())
                 s.thinking_open = true
             }
@@ -963,6 +1008,7 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
         .ToolStarted { call } => {
             s.streaming = false
             s.thinking_open = false
+            tui_block_gap(mut s)
             let l: str = tui_tool_heading(call.clone())
             s.lines.push(l)
             // run_shell prints its command as `  L $ command` under the heading (#146)
@@ -977,6 +1023,14 @@ pub fn tui_apply_event(mut s: TuiState, ev: AgentEvent) {
         .ToolFinished { call, content, is_error } => {
             s.streaming = false
             s.thinking_open = false
+            // A tool that never started — the user denied it before it ran — has no heading, so
+            // its result is its own block with one blank line above it (#206).
+            if s.lines.len() > 0 {
+                let prev: str = s.lines[s.lines.len() - 1].clone()
+                if !prev.starts_with("● ") && !prev.starts_with("  L ") {
+                    tui_block_gap(mut s)
+                }
+            }
             // The numbered diff is computed by the emit bridge (it needs the workspace file);
             // fall back to the plain argument diff when it is absent (tests, unreadable file).
             let diff_lines: Vec<str> = if s.pending_diff.len() > 0 {
@@ -2497,7 +2551,11 @@ pub fn tui_queue_push(mut s: TuiState, text: str) {
     s.queue.push(text.clone())
     let l: str = "queued> "
     l.push(text.clone())
+    // the echo is its own block; text streamed after it starts a new one (#206)
+    tui_block_gap(mut s)
     s.lines.push(l)
+    s.streaming = false
+    s.thinking_open = false
 }
 
 /// Take the next prompt queued while a turn was running (#195); `.None` when the queue is empty.
@@ -3917,6 +3975,7 @@ pub fn tui_history_lines(messages: Vec<Message>) -> Vec<str> {
         match m {
             .User { text, images } => {
                 let _ = images
+                tui_out_gap(mut out)
                 let lines = text.lines()
                 if lines.len() == 0 {
                     out.push("you> ".clone())
@@ -3934,10 +3993,15 @@ pub fn tui_history_lines(messages: Vec<Message>) -> Vec<str> {
                 }
             },
             .Assistant { text, tool_calls, .. } => {
-                for line in text.lines() {
-                    out.push(line.clone())
+                let lines = text.lines()
+                if lines.len() > 0 {
+                    tui_out_gap(mut out)
+                    for line in lines {
+                        out.push(line.clone())
+                    }
                 }
                 for c in tool_calls {
+                    tui_out_gap(mut out)
                     out.push(tui_tool_heading(c.clone()))
                     for extra in tui_tool_command_lines(c.clone()) {
                         out.push(extra.clone())
@@ -5328,22 +5392,7 @@ pub fn tui_run(mut rt: Runtime) -> u8
                     let blocked = std.sync.Shared.with_mutex(ui, { mut u => tui_guard_model(mut u.state, rt.model.clone()) })
                     if !blocked {
                         let attached = rt.pending_images.len()
-                        std.sync.Shared.with_mutex(ui, { mut u => {
-                            let l: str = ""
-                            if attached > 0 {
-                                l.push("[")
-                                std.text.push_u64(mut l, attached)
-                                l.push(" image")
-                                if attached > 1 {
-                                    l.push("s")
-                                }
-                                l.push("] ")
-                            }
-                            l.push("you> ")
-                            l.push(text.clone())
-                            u.state.lines.push(l)
-                            u.state.scroll_back = 0
-                        } })
+                        std.sync.Shared.with_mutex(ui, { mut u => tui_echo_user(mut u.state, text.clone(), attached) })
                         let settings = rt.settings.clone()
                         tui_turn_with(ui, mut rt, text.clone(), { req, on_text => try { provider_stream_for_activity(settings, req.clone(), on_text, { => tui_activity_tick(ui) }, { t => tui_emit_event(ui, AgentEvent.ThinkingDelta { text: t.clone() }) })? } })
                     }
