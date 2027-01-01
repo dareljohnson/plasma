@@ -81,7 +81,10 @@ test "update_replace_binary swaps the executable and keeps a .old copy on Window
         let fresh = join_path(ws, "plasma-new.bin")
         let _ = try { std.sys.Fs.write(current.clone(), std.bytes.of_str("old-binary"))? }
         let _ = try { std.sys.Fs.write(fresh.clone(), std.bytes.of_str("new-binary"))? }
-        assert update_replace_binary(current.clone(), fresh)
+        match update_replace_binary(current.clone(), fresh) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
         assert (fs_read_text_opt(current.clone()) ?? "") == "new-binary"
         let old_p: str = current.clone()
         old_p.push(".old")
@@ -105,6 +108,8 @@ priv struct UpReply {
     pub status: u16 = 200,
     pub body: str = "",
     pub location: str = "",
+    /// Close the connection without replying (a transient failure, #210).
+    pub drop: bool = false,
 }
 
 priv fn up_serve(listener: std.os.Fd, replies: Vec<UpReply>) -> Vec<str> needs { std.sys.Net } {
@@ -130,6 +135,10 @@ priv fn up_serve(listener: std.os.Fd, replies: Vec<UpReply>) -> Vec<str> needs {
         }
         recorded.push(buf.to_str() ?? "")
         let r = replies[i].clone()
+        if r.drop {
+            std.sys.Net.close_quiet(move conn)
+            continue
+        }
         let head: str = "HTTP/1.1 "
         std.text.push_u64(mut head, r.status.to_u64())
         head.push(" X\r\n")
@@ -306,5 +315,102 @@ test "update_run_lines collects the messages instead of printing them (#177)" {
         assert code_same == 0
         assert msg_new.contains("latest release v0.2.0")
         assert msg_same.contains("already up to date")
+    }
+}
+
+test "update_replace_binary falls back to a unique .old name when the stale .old cannot be removed (#210)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_upd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let current = join_path(ws, "plasma-test.bin")
+        let fresh = join_path(ws, "plasma-new.bin")
+        let _ = try { std.sys.Fs.write(current.clone(), std.bytes.of_str("old-binary"))? }
+        let _ = try { std.sys.Fs.write(fresh.clone(), std.bytes.of_str("new-binary"))? }
+        if std.os.windows() {
+            // a stale .old that cannot be removed (locked in real life; a non-empty directory here)
+            let old_p: str = current.clone()
+            old_p.push(".old")
+            let _ = try { std.sys.Fs.make_dir_all(old_p.clone())? }
+            let blocker = join_path(old_p.clone(), "keep.txt".clone())
+            let _ = try { std.sys.Fs.write(blocker.clone(), std.bytes.of_str("x"))? }
+            match update_replace_binary(current.clone(), fresh) {
+                .Ok(_) => (),
+                .Err(_) => assert false,
+            }
+            assert (fs_read_text_opt(current.clone()) ?? "") == "new-binary"
+            // the replaced binary was renamed aside to a unique .old.<n> name
+            let names: Vec<str> = []
+            let entries: Vec<std.sys.DirEntry> = match try { std.sys.Fs.list(ws.clone())? } {
+                .Ok(v) => v,
+                .Err(_) => [],
+            }
+            for e in entries {
+                if e.kind is .File && e.name.starts_with("plasma-test.bin.old.".clone()) {
+                    names.push(e.name.clone())
+                }
+            }
+            assert names.len() == 1
+            let aside = join_path(ws.clone(), names[0].clone())
+            assert (fs_read_text_opt(aside.clone()) ?? "") == "old-binary"
+            // the next start's cleanup removes the unique old file
+            update_cleanup_old(current.clone())
+            assert !(std.sys.Fs.exists(aside) ?? true)
+        }
+    }
+}
+
+test "update_cleanup_old removes the plain and unique old binaries (#210)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plasma_upd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = std.r#test.TempDir.path(t)
+        let current = join_path(ws, "plasma-test.bin")
+        let _ = try { std.sys.Fs.write(current.clone(), std.bytes.of_str("cur"))? }
+        let plain: str = current.clone()
+        plain.push(".old")
+        let uniq: str = current.clone()
+        uniq.push(".old.12345")
+        let other = join_path(ws, "plasma-test.bin.backup")
+        let _ = try { std.sys.Fs.write(plain.clone(), std.bytes.of_str("p"))? }
+        let _ = try { std.sys.Fs.write(uniq.clone(), std.bytes.of_str("u"))? }
+        let _ = try { std.sys.Fs.write(other.clone(), std.bytes.of_str("o"))? }
+        update_cleanup_old(current.clone())
+        assert !(std.sys.Fs.exists(plain) ?? true)
+        assert !(std.sys.Fs.exists(uniq) ?? true)
+        assert (std.sys.Fs.exists(other) ?? false)
+        assert (fs_read_text_opt(current) ?? "") == "cur"
+    }
+}
+
+test "update download retries a dropped connection and reports the underlying cause (#210)" {
+    provide { http.Client.Host, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:$port"
+        let t = std.r#test.TempDir.with_prefix("plasma_upd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dest = join_path(std.r#test.TempDir.path(t), "asset.bin".clone())
+        // the first connection is closed without a reply (a transient failure), the second works
+        let replies: Vec<UpReply> = [UpReply { drop: true }, UpReply { status: 200, body: "retried-bytes".clone() }]
+        let (err, recorded): (Option<str>, Vec<str>) = scope {
+            let srv = fork { up_serve(listener, replies) }
+            let e = update_download("$base/asset.bin".clone(), dest.clone())
+            let rec = std.tasks.Task.join_ok(move srv)
+            (e, rec)
+        }
+        assert err is .None
+        assert recorded.len() == 2
+        assert (fs_read_text_opt(dest.clone()) ?? "") == "retried-bytes"
+        // a target that cannot be reached at all reports the address and the underlying cause
+        let err2 = update_download("http://127.0.0.1:1/none".clone(), dest.clone())
+        match err2 {
+            .Some(m) => {
+                assert m.starts_with("could not reach http://127.0.0.1:1/none: ")
+                assert m.len() > "could not reach http://127.0.0.1:1/none: ".len()
+            },
+            .None => assert false,
+        }
     }
 }

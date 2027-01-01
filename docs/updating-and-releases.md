@@ -11,9 +11,17 @@ plasma update           # download, verify SHA-256 and replace the installed bin
 `plasma-<version>-<target>` asset for this platform (`windows-x64`, `macos-arm64`, `macos-x64`,
 `linux-x64`, `linux-arm64`), downloads the archive and `SHA256SUMS.txt` (following GitHub's `302`
 redirect to the release-assets host, up to five hops), checks the SHA-256 (fail-closed), extracts the
-archive with `tar` and swaps the binary (`plasma.old.exe` on Windows, removed on the next start). Dev
-builds are never replaced. `PLASMA_UPDATE_REPO` (default `dareljohnson/plasma`) and
-`PLASMA_GITHUB_API` override the source.
+archive with `tar` and swaps the binary. A connection failure or an interrupted transfer is retried
+up to 3 times, and a failed step reports the underlying cause (e.g. `download failed: could not
+reach <url>: …`, `could not replace <path>: …`). Dev builds are never replaced. `PLASMA_UPDATE_REPO`
+(default `dareljohnson/plasma`) and `PLASMA_GITHUB_API` override the source.
+
+On Windows the running executable cannot be overwritten, so the current `plasma.exe` is renamed to
+`plasma.exe.old` before the new binary is put in place; when a stale `.old` from an earlier update is
+still locked (an older plasma is still running from it), the binary is renamed to a unique
+`plasma.exe.old.<n>` instead and the update still succeeds — if putting the new binary in place
+fails, the old one is restored. Old binaries (`plasma.exe.old` and `plasma.exe.old.<n>`) are
+removed on a later start once they are no longer in use.
 
 - **Automatic delivery:** an installed copy (from `install.ps1` / `install.sh`) checks the latest
   GitHub Release on startup and self-updates with the same download → SHA-256 check against
