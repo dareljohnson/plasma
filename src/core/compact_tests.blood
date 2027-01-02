@@ -112,6 +112,94 @@ test "compaction is a no-op for short transcripts and reports summarizer failure
     }
 }
 
+test "compaction keeps a tool result together with the assistant call it answers (#275)" {
+    let history: Vec<Message> = []
+    for i in 0..4 {
+        history.push(compact_msg(i))
+    }
+    let call = ToolCall { id: "c0".clone(), name: "run_shell".clone(), arguments: "{}".clone() }
+    history.push(Message.Assistant { text: "".clone(), tool_calls: [call] })
+    history.push(Message.Tool { call_id: "c0".clone(), name: "run_shell".clone(), content: "ok".clone(), is_error: false })
+    for i in 0..5 {
+        history.push(compact_msg(100 + i))
+    }
+    // n = 11, keep = 6: the naive cut (index 5) is the tool result whose assistant call sits at
+    // index 4 — the cut moves back so the pair is kept together.
+    let split = compact_split(history.clone(), 6)
+    let old = split.0
+    let recent = split.1
+    assert old.len() == 4
+    assert recent.len() == 7
+    let first_is_assistant = match recent[0].clone() {
+        .Assistant { .. } => true,
+        _ => false,
+    }
+    assert first_is_assistant
+    let second_is_tool = match recent[1].clone() {
+        .Tool { call_id, .. } => call_id == "c0",
+        _ => false,
+    }
+    assert second_is_tool
+    // the transcript the provider receives starts with the summary, then the kept assistant
+    // call and its tool result — never an orphaned tool output
+    let fake = fake_provider([fake_text_turn("SUMMARY-OF-EARLIER")])
+    let cres = compact_transcript(history.clone(), { req, on_text => try { fake_stream(mut fake, req, on_text)? } }, "m".clone(), 6, "".clone())
+    let out = match move cres {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert out.len() == 8
+    assert out[0] is .User { text: "Summary of the earlier conversation:\nSUMMARY-OF-EARLIER" }
+    let kept_assistant = match out[1].clone() {
+        .Assistant { tool_calls, .. } => tool_calls.len() == 1 && tool_calls[0].id == "c0",
+        _ => false,
+    }
+    assert kept_assistant
+    let kept_tool = match out[2].clone() {
+        .Tool { call_id, .. } => call_id == "c0",
+        _ => false,
+    }
+    assert kept_tool
+}
+
+test "compaction walk-back covers several tool results of one assistant message (#275)" {
+    let history: Vec<Message> = []
+    for i in 0..3 {
+        history.push(compact_msg(i))
+    }
+    let c1 = ToolCall { id: "c1".clone(), name: "task".clone(), arguments: "{}".clone() }
+    let c2 = ToolCall { id: "c2".clone(), name: "task".clone(), arguments: "{}".clone() }
+    history.push(Message.Assistant { text: "".clone(), tool_calls: [c1, c2] })
+    history.push(Message.Tool { call_id: "c1".clone(), name: "task".clone(), content: "a".clone(), is_error: false })
+    history.push(Message.Tool { call_id: "c2".clone(), name: "task".clone(), content: "b".clone(), is_error: false })
+    for i in 0..5 {
+        history.push(compact_msg(200 + i))
+    }
+    // n = 11, keep = 6: the cut at index 5 lands on the second tool result and walks back over
+    // both results to the assistant message that made the calls.
+    let split = compact_split(history.clone(), 6)
+    assert split.0.len() == 3
+    assert split.1.len() == 8
+    let two_calls = match split.1[0].clone() {
+        .Assistant { tool_calls, .. } => tool_calls.len() == 2,
+        _ => false,
+    }
+    assert two_calls
+    let first_result = match split.1[1].clone() {
+        .Tool { call_id, .. } => call_id == "c1",
+        _ => false,
+    }
+    assert first_result
+    let second_result = match split.1[2].clone() {
+        .Tool { call_id, .. } => call_id == "c2",
+        _ => false,
+    }
+    assert second_result
+}
+
 test "runtime auto-compacts before a prompt when the transcript exceeds the window" {
     provide { http.Client.Host, http.tls.Live } {
         let t = std.r#test.TempDir.with_prefix("plasma_compact")?
