@@ -47,11 +47,25 @@ priv fn compact_needed(messages: Vec<Message>, context_window: u64) -> bool {
 }
 
 /// Split into the older messages to summarize and the last `keep` messages to keep verbatim.
+/// The kept tail never starts with a tool result: the assistant message that made the call
+/// stays with it. Providers reject a tool output whose call was summarized away ("No tool call
+/// found for function call output with call_id …"), so the cut moves back over leading tool
+/// results, keeping whole call/result groups together (usually one or two more messages).
 priv fn compact_split(messages: Vec<Message>, keep: u64) -> (Vec<Message>, Vec<Message>) {
     let old: Vec<Message> = []
     let recent: Vec<Message> = []
     let n = messages.len()
     let cut: u64 = if n > keep { n - keep } else { 0 }
+    while cut > 0 {
+        let first_is_tool = match messages[cut].clone() {
+            .Tool { .. } => true,
+            _ => false,
+        }
+        if !first_is_tool {
+            break
+        }
+        cut -= 1
+    }
     for i in 0..n {
         if i < cut {
             old.push(messages[i].clone())
@@ -118,6 +132,11 @@ priv fn compact_transcript(
     let split = compact_split(messages.clone(), keep)
     let old = split.0
     let recent = split.1
+    if old.len() == 0 {
+        // The kept tail covers the whole transcript after the call/result walk-back: nothing to
+        // summarize, leave the conversation as it is.
+        return .Ok(messages.clone())
+    }
     let transcript = compact_transcript_text(old)
     let user_text: str = "Summarize the earlier part of this coding-agent conversation so the agent can continue with limited context. Use these sections: Goal; Decisions; Files changed; Commands run and results; Open issues; Next steps. Keep file paths, exact commands, errors and pending work; drop chit-chat. Do not call tools.\n\n"
     let focus = instructions.trim()

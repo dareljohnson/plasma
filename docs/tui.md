@@ -101,6 +101,8 @@ digits, dots, underscores and hyphens. The list refreshes at startup, on workspa
 When the conversation approaches the model's context window Plasma compacts it automatically.
 Between model requests — never mid-stream — it summarizes all but the last six messages
 through a tools-free model call and continues with the summary plus the recent messages. The
+kept tail is extended back over leading tool results, so a tool output is never left without the
+assistant message that made its call (providers reject an orphaned tool result). The
 prompt-size pressure is the larger of a chars/4 estimate and the provider-reported usage of
 the last response; compaction triggers when that plus a 20 % reserve exceeds the context
 window. The transcript shows a notice such as
